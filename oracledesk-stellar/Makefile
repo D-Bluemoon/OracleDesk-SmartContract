@@ -35,15 +35,7 @@ setup:
 # error, not a silent old interface).
 build:
 	cargo build --workspace
-	stellar contract build
-	./scripts/sync-vendored-wasm.sh
-	stellar contract build
-	cp target/wasm32v1-none/release/market_core.wasm contracts/integration-tests/wasm/
-	cp target/wasm32v1-none/release/resolver.wasm contracts/integration-tests/wasm/
-	cp target/wasm32v1-none/release/treasury.wasm contracts/integration-tests/wasm/
-	cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/integration-tests/wasm/
-	cp target/wasm32v1-none/release/router.wasm contracts/integration-tests/wasm/
-	cp target/wasm32v1-none/release/timelock.wasm contracts/integration-tests/wasm/
+	./scripts/ci/build-and-sync-wasm.sh
 
 .PHONY: build-local-short
 build-local-short:
@@ -59,20 +51,58 @@ verify-wasm:
 
 # Same check, but only against the current target dir (no clean rebuild).
 check-wasm:
-	./scripts/sync-vendored-wasm.sh
-	git diff --exit-code -- \
-		contracts/resolver/market_core.wasm contracts/treasury/market_core.wasm \
-		contracts/resolver/reasoning_registry.wasm \
-		contracts/resolver/market_core.wasm.sha256 \
-		contracts/treasury/market_core.wasm.sha256 \
-		contracts/resolver/reasoning_registry.wasm.sha256
+	./scripts/ci/build-and-sync-wasm.sh
+	./scripts/ci/assert-vendored-wasm-clean.sh
 
-test: build
-	cargo test --workspace
+# --- CI stages (#352) -------------------------------------------------------
+# .github/workflows/ci.yml calls exactly these targets, so `make ci-build
+# ci-test ci-cross` reproduces CI locally. Order matters: ci-test and ci-cross
+# assume ci-build has produced target/wasm32v1-none/release/*.wasm from this
+# commit (budget-tests contractimport!s it by relative path).
+FUZZ_TOOLCHAIN ?= nightly
+FUZZ_TARGETS ?= $(shell sed -n 's/^name = "\(fuzz_[a-z_]*\)"/\1/p' fuzz/Cargo.toml)
+FUZZ_RUNS ?= 20000
+FUZZ_SECONDS ?= 60
+# The system-model proptest is bounded and deterministic in CI.
+export PROPTEST_CASES ?= 12
+
+.PHONY: ci-build ci-test ci-cross ci-fuzz-smoke
+ci-build:
+	cargo fmt --check
+	cargo fmt --manifest-path scripts/interface-manifest/Cargo.toml --check
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+	CARGO_TARGET_DIR=target cargo clippy --locked --manifest-path scripts/interface-manifest/Cargo.toml --all-targets -- -D warnings
+	./scripts/ci/build-and-sync-wasm.sh
+	./scripts/ci/assert-vendored-wasm-clean.sh
+	./scripts/ci/assert-stale-wasm-fails.sh
+
+ci-test:
+	cargo test --locked --workspace
+	./scripts/check-no-mock-all-auths.sh
+	cargo test --locked --manifest-path contracts/budget-tests/Cargo.toml -- --test-threads=1
+	CARGO_TARGET_DIR=target cargo test --locked --manifest-path scripts/spec-hash/Cargo.toml
 	CARGO_TARGET_DIR=target cargo test --locked --manifest-path scripts/interface-manifest/Cargo.toml
-	CARGO_TARGET_DIR=target cargo test --manifest-path scripts/spec-hash/Cargo.toml
+
+# Needs agents/node_modules (fpmm-diff runs ts-oracle.ts through tsx).
+ci-cross:
+	cargo build --release --locked --manifest-path scripts/fpmm-diff/oracle/Cargo.toml
+	python3 scripts/fpmm-diff/diff.py --self-test
+	python3 scripts/fpmm-diff/diff.py --seed 1 --count 20000 --no-build
 	python3 model/fpmm_model.py
 	python3 model/fpmm_bounds.py --quick
+	python3 model/system_model.py --selftest
+
+# Fuzzes a copy of each committed corpus so the run never rewrites it.
+ci-fuzz-smoke:
+	@for t in $(FUZZ_TARGETS); do \
+		echo "== $$t =="; \
+		work=$$(mktemp -d); cp -r fuzz/corpus/$$t/. $$work/ 2>/dev/null || true; \
+		(cd fuzz && cargo +$(FUZZ_TOOLCHAIN) fuzz run $$t $$work -- \
+			-runs=$(FUZZ_RUNS) -max_total_time=$(FUZZ_SECONDS) -max_len=4096) || exit 1; \
+		rm -rf $$work; \
+	done
+
+test: build ci-test ci-cross
 	python3 scripts/coverage-tools.py --self-test
 	python3 scripts/coverage-gate.py --self-test
 	cd x402 && npm test
