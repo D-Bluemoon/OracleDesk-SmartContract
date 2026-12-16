@@ -1058,6 +1058,15 @@ pub struct AdminTransferred {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminTransferCancelled {}
 
+/// `accept_market_core_role` completed the authenticated wiring handshake
+/// with the active market-core (#357).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WiringAccepted {
+    #[topic]
+    pub core: Address,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TradeAuthorized {
@@ -1816,6 +1825,116 @@ impl Treasury {
         Ok(())
     }
 
+    // ----- admin handover (ADR 0007) -------------------------------------------
+
+    /// Starts a two-step handover of the admin role. Overwrites any pending
+    /// proposal. The new admin must call `accept_admin` itself, so a typo
+    /// cannot hand control to an address nobody holds.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let current: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if new_admin == current {
+            return Err(Error::InvalidConfig);
+        }
+        let expires_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(ADMIN_PROPOSAL_TTL_SECS)
+            .ok_or(Error::InvalidConfig)?;
+        let storage = env.storage().instance();
+        storage.set(
+            &DataKey::PendingAdmin,
+            &PendingAdmin {
+                address: new_admin.clone(),
+                expires_at,
+            },
+        );
+        storage.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        AdminTransferProposed { new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Completes a handover. Only the proposed address signs; the outgoing
+    /// admin is not asked. Fails with `PendingAdminExpired` once
+    /// `expires_at <= now` (ADR 0007).
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let pending = Self::load_pending(&env).ok_or(Error::NoPendingAdmin)?;
+        if pending.expires_at <= env.ledger().timestamp() {
+            return Err(Error::PendingAdminExpired);
+        }
+        pending.address.require_auth();
+        let storage = env.storage().instance();
+        let old: Address = storage.get(&DataKey::Admin).ok_or(Error::NotInitialized)?;
+        storage.set(&DataKey::Admin, &pending.address);
+        storage.remove(&DataKey::PendingAdmin);
+        storage.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        AdminTransferred {
+            old,
+            new: pending.address,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Clears a pending handover, expired or not.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::load_pending(&env).is_none() {
+            return Err(Error::NoPendingAdmin);
+        }
+        let storage = env.storage().instance();
+        storage.remove(&DataKey::PendingAdmin);
+        storage.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        AdminTransferCancelled {}.publish(&env);
+        Ok(())
+    }
+
+    pub fn admin(env: Env) -> Result<Address, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)
+    }
+
+    /// The pending handover, if any. An expired proposal stays readable until
+    /// it is accepted (which fails) or cancelled.
+    pub fn pending_admin(env: Env) -> Option<PendingAdmin> {
+        Self::load_pending(&env)
+    }
+
+    // ----- market-core wiring (#61, #357) -----------------------------------------
+
+    /// The active market-core. A pure read: market-core calls it from
+    /// `accept_treasury` to check that this treasury points back at it.
+    pub fn market_core(env: Env) -> Result<Address, Error> {
+        Ok(Self::load_global(&env)?.market_core)
+    }
+
+    /// Accepts the active market-core's pending `propose_treasury`, completing
+    /// the authenticated wiring handshake. Admin-only, so nobody else can
+    /// complete a handshake the operator has not finished configuring.
+    ///
+    /// The core switch order is: `propose_config(new core)`, wait
+    /// `config_delay`, `execute_config` (marks the old core legacy),
+    /// `new_core.propose_treasury(treasury)`, then this call.
+    ///
+    /// A legacy or retired core is refused: its namespaced exposure keys
+    /// would otherwise alias the accounting of the core that replaced it.
+    pub fn accept_market_core_role(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let core = Self::load_global(&env)?.market_core;
+        if Self::is_legacy_core(&env, &core) || Self::core_state(&env, &core).retired {
+            return Err(Error::LegacyCoreUnknown);
+        }
+        core_call(MarketCoreWiringClient::new(&env, &core).try_accept_treasury())?;
+        WiringAccepted { core }.publish(&env);
+        Ok(())
+    }
+
     // ----- agent registry ------------------------------------------------------
     // Every agent entrypoint names its acting agent, which must sign, be
     // active and hold the entrypoint's role. Changes that only narrow an
@@ -2145,7 +2264,8 @@ impl Treasury {
     /// stay where they are (recover them with `legacy_redeem` /
     /// `legacy_claim_pool_remainder`), and exposure for the new core is kept
     /// under keys namespaced by core so market ids cannot collide. The new
-    /// core must be pointed at this treasury with its own `set_treasury`.
+    /// core is then wired with `new_core.propose_treasury(treasury)` followed
+    /// by this treasury's `accept_market_core_role`.
     pub fn execute_config(env: Env) -> Result<(), Error> {
         let pending: PendingConfig = env
             .storage()
@@ -4645,6 +4765,18 @@ impl Treasury {
             .timestamp()
             .checked_add(Self::config_delay(env.clone()))
             .ok_or(Error::InvalidConfig)
+    }
+
+    fn load_pending(env: &Env) -> Option<PendingAdmin> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// True once `execute_config` has switched away from `core`.
+    fn is_legacy_core(env: &Env, core: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::LegacyCore(core.clone()))
+            .unwrap_or(false)
     }
 
     fn require_legacy(env: &Env, core: &Address) -> Result<(), Error> {
@@ -12177,5 +12309,202 @@ mod test {
             f.treasury.retire_core(&old_core);
             assert!(f.treasury.core_status(&old_core).retired);
         });
+    }
+
+    // ----- admin handover and wiring (#357) ------------------------------------
+
+    fn no_auth_except(
+        f: &Fixture,
+        who: &Address,
+        fn_name: &'static str,
+        args: soroban_sdk::Vec<soroban_sdk::Val>,
+    ) {
+        f.env.set_auths(&[]);
+        f.env.mock_auths(&[MockAuth {
+            address: who,
+            invoke: &MockAuthInvoke {
+                contract: &f.treasury_id,
+                fn_name,
+                args,
+                sub_invokes: &[],
+            },
+        }]);
+    }
+
+    #[test]
+    fn admin_handover_happy_path() {
+        let f = fixture();
+        let next = Address::generate(&f.env);
+        assert_eq!(f.treasury.admin(), f.admin);
+        assert_eq!(f.treasury.pending_admin(), None);
+        f.treasury.propose_admin(&next);
+        assert_eq!(
+            f.treasury.pending_admin(),
+            Some(PendingAdmin {
+                address: next.clone(),
+                expires_at: 1_000 + ADMIN_PROPOSAL_TTL_SECS,
+            })
+        );
+        f.treasury.accept_admin();
+        assert_eq!(f.treasury.admin(), next);
+        assert_eq!(f.treasury.pending_admin(), None);
+        // A second accept has nothing to accept.
+        assert_eq!(
+            f.treasury.try_accept_admin(),
+            Err(Ok(Error::NoPendingAdmin))
+        );
+        // The old admin lost the role; the new one can propose again.
+        f.treasury.propose_admin(&f.admin);
+        assert_eq!(f.treasury.pending_admin().unwrap().address, f.admin);
+    }
+
+    #[test]
+    fn propose_admin_rejects_the_current_admin() {
+        let f = fixture();
+        assert_eq!(
+            f.treasury.try_propose_admin(&f.admin),
+            Err(Ok(Error::InvalidConfig))
+        );
+    }
+
+    #[test]
+    fn propose_admin_overwrites_a_pending_proposal() {
+        let f = fixture();
+        let first = Address::generate(&f.env);
+        let second = Address::generate(&f.env);
+        f.treasury.propose_admin(&first);
+        f.treasury.propose_admin(&second);
+        assert_eq!(f.treasury.pending_admin().unwrap().address, second);
+    }
+
+    #[test]
+    fn accept_admin_expiry_boundary_is_expires_at() {
+        let f = fixture();
+        let next = Address::generate(&f.env);
+        f.treasury.propose_admin(&next);
+        let expires_at = f.treasury.pending_admin().unwrap().expires_at;
+
+        f.env.ledger().set_timestamp(expires_at);
+        assert_eq!(
+            f.treasury.try_accept_admin(),
+            Err(Ok(Error::PendingAdminExpired))
+        );
+        // Still readable and clearable after expiry.
+        assert_eq!(f.treasury.pending_admin().unwrap().address, next);
+        f.treasury.cancel_admin_transfer();
+        assert_eq!(f.treasury.pending_admin(), None);
+
+        f.treasury.propose_admin(&next);
+        let expires_at = f.treasury.pending_admin().unwrap().expires_at;
+        f.env.ledger().set_timestamp(expires_at - 1);
+        f.treasury.accept_admin();
+        assert_eq!(f.treasury.admin(), next);
+    }
+
+    #[test]
+    fn cancel_admin_transfer_requires_a_pending_proposal() {
+        let f = fixture();
+        assert_eq!(
+            f.treasury.try_cancel_admin_transfer(),
+            Err(Ok(Error::NoPendingAdmin))
+        );
+        f.treasury.propose_admin(&Address::generate(&f.env));
+        f.treasury.cancel_admin_transfer();
+        assert_eq!(
+            f.treasury.try_accept_admin(),
+            Err(Ok(Error::NoPendingAdmin))
+        );
+    }
+
+    #[test]
+    fn admin_handover_auth() {
+        let f = fixture();
+        let next = Address::generate(&f.env);
+        let stranger = Address::generate(&f.env);
+
+        no_auth_except(
+            &f,
+            &stranger,
+            "propose_admin",
+            (next.clone(),).into_val(&f.env),
+        );
+        assert!(f.treasury.try_propose_admin(&next).is_err());
+
+        f.env.mock_all_auths();
+        f.treasury.propose_admin(&next);
+
+        // Only the proposed address can accept; the current admin cannot.
+        no_auth_except(&f, &f.admin, "accept_admin", ().into_val(&f.env));
+        assert!(f.treasury.try_accept_admin().is_err());
+        no_auth_except(&f, &stranger, "accept_admin", ().into_val(&f.env));
+        assert!(f.treasury.try_accept_admin().is_err());
+
+        no_auth_except(&f, &stranger, "cancel_admin_transfer", ().into_val(&f.env));
+        assert!(f.treasury.try_cancel_admin_transfer().is_err());
+
+        no_auth_except(&f, &next, "accept_admin", ().into_val(&f.env));
+        f.treasury.accept_admin();
+        assert_eq!(f.treasury.admin(), next);
+    }
+
+    #[test]
+    fn market_core_view_follows_execute_config() {
+        let f = fixture();
+        assert_eq!(f.treasury.market_core(), f.market_core.address);
+        let (_, new_core, _) = switched(&f);
+        assert_eq!(f.treasury.market_core(), new_core);
+    }
+
+    #[test]
+    fn accept_market_core_role_requires_the_admin() {
+        let f = fixture();
+        let stranger = Address::generate(&f.env);
+        no_auth_except(
+            &f,
+            &stranger,
+            "accept_market_core_role",
+            ().into_val(&f.env),
+        );
+        assert!(f.treasury.try_accept_market_core_role().is_err());
+    }
+
+    #[test]
+    fn accept_market_core_role_rejects_a_legacy_core() {
+        let f = fixture();
+        let (old_core, _, _) = switched(&f);
+        // Switch back to the core `execute_config` marked legacy.
+        f.treasury
+            .propose_config(&global_with(&f, |g| g.market_core = old_core.clone()));
+        f.env.ledger().set_timestamp(1_000 + 2 * DELAY);
+        f.treasury.execute_config();
+        assert_eq!(f.treasury.market_core(), old_core);
+        assert_eq!(
+            f.treasury.try_accept_market_core_role(),
+            Err(Ok(Error::LegacyCoreUnknown))
+        );
+    }
+
+    #[test]
+    fn accept_market_core_role_without_a_proposal_fails_typed() {
+        let f = fixture();
+        // market-core has no pending treasury, so its `accept_treasury`
+        // fails and the treasury returns a typed error instead of panicking.
+        assert!(matches!(
+            f.treasury.try_accept_market_core_role(),
+            Err(Ok(_))
+        ));
+    }
+
+    /// Known limitation (#357, companion wiring-redesign issue): with a real
+    /// pending `propose_treasury`, market-core's `accept_treasury` calls back
+    /// into this treasury's `market_core()` while `accept_market_core_role` is
+    /// still on the stack. Soroban forbids that re-entry, so the handshake
+    /// fails today. This test pins the current behaviour; flip it once the
+    /// handshake no longer re-enters the accepting peer.
+    #[test]
+    fn accept_market_core_role_hits_the_reentry_limitation() {
+        let f = fixture();
+        f.market_core.propose_treasury(&f.treasury_id);
+        assert!(f.treasury.try_accept_market_core_role().is_err());
     }
 }
