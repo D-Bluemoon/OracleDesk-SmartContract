@@ -354,3 +354,31 @@ export function sellWithinLimit(collateralOut: bigint, sharesIn: bigint, limitBp
   if (collateralOut < 0n || sharesIn <= 0n) throw new MathError("invalid input");
   return collateralOut * BPS >= sharesIn * limitBps;
 }
+
+const U32_MAX = (1n << 32n) - 1n;
+
+/**
+ * Mirror of math.rs::breaker_allows: market-core `check_breakers` under the
+ * `LedgerOpen` band anchor. Rejects a trade that moves the YES price
+ * strictly more than `maxImpactBps` from `preBps`, or lands strictly more
+ * than `bandBps` from the ledger's band reference `refBps`. A zero limit
+ * disables that check; exact equality passes.
+ */
+export function breakerAllows(
+  preBps: bigint,
+  postBps: bigint,
+  refBps: bigint,
+  maxImpactBps: bigint,
+  bandBps: bigint,
+): boolean {
+  for (const p of [preBps, postBps, refBps]) {
+    if (p < 0n || p > BPS) throw new MathError("invalid input");
+  }
+  for (const c of [maxImpactBps, bandBps]) {
+    if (c < 0n || c > U32_MAX) throw new MathError("invalid input");
+  }
+  const abs = (x: bigint) => (x < 0n ? -x : x);
+  if (maxImpactBps > 0n && abs(postBps - preBps) > maxImpactBps) return false;
+  if (bandBps > 0n && abs(postBps - refBps) > bandBps) return false;
+  return true;
+}

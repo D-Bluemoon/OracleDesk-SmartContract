@@ -85,6 +85,7 @@ PY_FUNCS: dict[str, Callable[[list[Any]], Any]] = {
     "settle_upper": lambda a: {"value": model.settle_upper(str(a[0]), int(a[1]), int(a[2]))},
     "merge_max": lambda a: {"value": model.merge_max(int(a[0]), int(a[1]))},
     "isqrt": lambda a: {"value": model.isqrt(int(a[0]))},
+    "breaker_allows": lambda a: {"value": model.breaker_allows(*(int(x) for x in a[:5]))},
     # Deprecated off-chain inverse: compared Python-vs-TS only (INVERSE_FNS).
     "gross_for_shares": lambda a: {
         "gross": model.gross_for_shares(int(a[0]), int(a[1]), int(a[2]), int(a[3]))
@@ -284,6 +285,13 @@ def expected_rust_error(fn: str, a: list[Any]) -> str | None:
             return "InvalidInput" if int(a[0]) < 0 or int(a[1]) < 0 else None
         if fn == "isqrt":
             return "InvalidInput" if int(a[0]) < 0 else None
+        if fn == "breaker_allows":
+            vals = [int(x) for x in a[:5]]
+            if any(v < 0 or v > BPS for v in vals[:3]):
+                return "InvalidInput"
+            if any(v < 0 or v > (1 << 32) - 1 for v in vals[3:]):
+                return "InvalidInput"
+            return None
         if fn in ("buy_within_limit", "sell_within_limit"):
             x, y, z = int(a[0]), int(a[1]), int(a[2])
             if x < 0 or y <= 0:
@@ -500,6 +508,7 @@ def gen_case(rng: random.Random, klass: str | None = None) -> tuple[str, list[An
         "merge_max",
         "inverse",
         "limit",
+        "breaker",
     ]
     klass = klass or rng.choice(kinds)
     if klass == "mul_div":
@@ -610,6 +619,19 @@ def gen_case(rng: random.Random, klass: str | None = None) -> tuple[str, list[An
         if fn == "price_after":
             return fn, [rng.choice([True, False]), str(log_uniform(rng)), str(log_uniform(rng))], klass
         return fn, [str(log_uniform(rng)), str(log_uniform(rng) or 1), str(rng.choice(FEES))], klass
+    if klass == "breaker":
+        # Prices cluster near each other so both the impact and the band
+        # boundaries (strict `>`) are hit; a few fall outside [0, BPS].
+        pre = rng.randint(0, BPS)
+        post = min(BPS, max(0, pre + rng.randint(-1200, 1200)))
+        ref = min(BPS, max(0, pre + rng.randint(-600, 600)))
+        impact = rng.choice([0, 1, 100, 200, 500, 1000, abs(post - pre), abs(post - pre) + 1])
+        band = rng.choice([0, 1, 500, 1000, 2000, abs(post - ref), max(0, abs(post - ref) - 1)])
+        if rng.random() < 0.05:
+            post = rng.choice([-1, BPS + 1])
+        if rng.random() < 0.03:
+            impact = (1 << 32) + rng.randint(0, 3)
+        return "breaker_allows", [str(pre), str(post), str(ref), str(impact), str(band)], klass
     raise AssertionError(klass)
 
 

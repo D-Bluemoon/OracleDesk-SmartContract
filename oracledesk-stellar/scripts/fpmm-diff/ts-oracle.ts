@@ -28,6 +28,7 @@ import {
   settleUpper,
   settleValue,
   splitFee,
+  breakerAllows,
   type Settlement,
 } from "../../agents/core/fpmm.js";
 
@@ -121,6 +122,10 @@ function run(req: Req): { ok: Out } | { err: string } {
           ok: {
             collateral_out: collateralOutForShares(bi(a[0]), bi(a[1]), bi(a[2]), bi(a[3])).toString(),
           },
+        };
+      case "breaker_allows":
+        return {
+          ok: { value: breakerAllows(bi(a[0]), bi(a[1]), bi(a[2]), bi(a[3]), bi(a[4])).toString() },
         };
       case "isqrt":
         return { ok: { value: isqrt(bi(a[0])).toString() } };
