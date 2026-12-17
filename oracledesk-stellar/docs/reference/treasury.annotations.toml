@@ -222,6 +222,13 @@ caller = "admin (require_auth)"
 caller = "anyone (permissionless)"
 notes = "Recovers treasury positions and LP remainders on resolved markets without hot agent keys."
 
+[functions.sweep_closed_markets]
+caller = "anyone (permissionless)"
+notes = "Settles up to 5 finalized markets per call and frees their index slots; repeat while it returns 5."
+
+[functions.protocol_windfall]
+caller = "anyone (read-only)"
+
 [functions.shares_of]
 caller = "anyone (read-only)"
 

@@ -719,7 +719,9 @@ any, claims the LP remainder if the treasury created the market, marks market ex
 closed (`open = false`), and records realized proceeds under `Realized(market_id)`.
 Calls to `market-core` use generated `try_` client methods so expected core errors
 (`NothingToRedeem`, `AlreadyClaimed`, `NotFinal`) map cleanly to 0 or distinct treasury
-errors without unhandled transaction aborts. Settlement operates in every operating mode
+errors without unhandled transaction aborts. A market already closed by `finalize_market` is
+settled from market-core's `finalize_receipt`; `sweep_closed_markets()` does that for every such
+market and frees its index slot (#351, ADR 0005 "Finalized markets"). Settlement operates in every operating mode
 (stopping trading, not fund recovery).
 
 **Realized PnL & auto-pause on drawdown (#46).** Cumulative losses across markets
