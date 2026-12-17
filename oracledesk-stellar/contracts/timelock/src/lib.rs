@@ -24,8 +24,8 @@
 //!   so the emergency key cannot become an instant admin.
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, Env, Symbol,
-    TryFromVal, Val, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, Env,
+    Symbol, TryFromVal, Val, Vec,
 };
 
 const BUMP_THRESHOLD: u32 = 30 * 17_280;
@@ -118,6 +118,7 @@ pub enum DataKey {
     EmergencyUse(Address, Symbol),
     EmergencyRuleCount,
     EmergencyRuleAt(u32),
+    PendingRecovery,
 }
 
 #[contracterror]
@@ -143,6 +144,11 @@ pub enum Error {
     EmergencyRateLimited = 16,
     InvalidEmergencyRule = 17,
     TooManyEmergencyRules = 18,
+    RequiresSchedule = 19,
+    NoAdmin = 20,
+    InvalidRoles = 21,
+    NoPendingRecovery = 22,
+    RecoveryNotReady = 23,
 }
 
 #[contractevent]
@@ -179,6 +185,13 @@ pub struct EmergencyExecuted {
     pub total: u64,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingRecovery {
+    pub new_proposer: Address,
+    pub eta: u64,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RolesSet {
@@ -186,6 +199,31 @@ pub struct RolesSet {
     pub canceller: Address,
     pub executor: Option<Address>,
     pub emergency: Option<Address>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminRenounced {
+    pub previous_admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryProposed {
+    pub new_proposer: Address,
+    pub eta: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryVetoed {
+    pub by: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryApplied {
+    pub new_proposer: Address,
 }
 
 #[contractevent]
@@ -236,8 +274,10 @@ impl Timelock {
     ) {
         #[cfg(feature = "local-short-windows")]
         {
-            let standalone =
-                env.crypto().sha256(&Bytes::from_slice(&env, b"Standalone Network ; February 2017"));
+            let standalone = env.crypto().sha256(&Bytes::from_slice(
+                &env,
+                b"Standalone Network ; February 2017",
+            ));
             if env.ledger().network_id() != standalone.to_bytes() {
                 soroban_sdk::panic_with_error!(&env, Error::InvalidConfig);
             }
@@ -245,17 +285,18 @@ impl Timelock {
         if !(MIN_DELAY..=MAX_DELAY).contains(&default_delay) {
             soroban_sdk::panic_with_error!(&env, Error::InvalidConfig);
         }
+        let initial_roles = Roles {
+            proposer,
+            canceller,
+            executor,
+            emergency,
+        };
+        if Self::check_roles_invariants(&env, &initial_roles).is_err() {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidRoles);
+        }
         let s = env.storage().instance();
         s.set(&DataKey::Admin, &admin);
-        s.set(
-            &DataKey::Roles,
-            &Roles {
-                proposer,
-                canceller,
-                executor,
-                emergency,
-            },
-        );
+        s.set(&DataKey::Roles, &initial_roles);
         s.set(&DataKey::DefaultDelay, &default_delay);
         s.set(&DataKey::NextId, &0u64);
         s.set(&DataKey::EmergencyRuleCount, &0u32);
@@ -330,13 +371,59 @@ impl Timelock {
         if op.target == env.current_contract_address() {
             // Soroban forbids contract re-entry, so a self-call is applied
             // in-process rather than through `invoke_contract`.
-            let set_delay = Symbol::new(&env, "set_default_delay");
+            let set_default_delay_sym = Symbol::new(&env, "set_default_delay");
+            let set_roles_sym = Symbol::new(&env, "set_roles");
+            let set_delay_sym = Symbol::new(&env, "set_delay");
+            let propose_admin_sym = Symbol::new(&env, "propose_admin");
             let set_rule = Symbol::new(&env, "set_emergency_rule");
             let renew_rule = Symbol::new(&env, "renew_emergency_rule");
-            if op.fn_name == set_delay {
-                let delay = u64::try_from_val(&env, &op.args.get_unchecked(0))
-                    .map_err(|_| Error::InvalidConfig)?;
+            if op.fn_name == set_default_delay_sym {
+                let raw = op.args.get(0).ok_or(Error::InvalidConfig)?;
+                let delay = u64::try_from_val(&env, &raw).map_err(|_| Error::InvalidConfig)?;
                 Self::apply_default_delay(&env, delay, true)?;
+            } else if op.fn_name == set_roles_sym {
+                let proposer =
+                    Address::try_from_val(&env, &op.args.get(0).ok_or(Error::InvalidConfig)?)
+                        .map_err(|_| Error::InvalidConfig)?;
+                let canceller =
+                    Address::try_from_val(&env, &op.args.get(1).ok_or(Error::InvalidConfig)?)
+                        .map_err(|_| Error::InvalidConfig)?;
+                let executor = Option::<Address>::try_from_val(
+                    &env,
+                    &op.args.get(2).ok_or(Error::InvalidConfig)?,
+                )
+                .map_err(|_| Error::InvalidConfig)?;
+                let emergency = Option::<Address>::try_from_val(
+                    &env,
+                    &op.args.get(3).ok_or(Error::InvalidConfig)?,
+                )
+                .map_err(|_| Error::InvalidConfig)?;
+                Self::apply_roles(
+                    &env,
+                    Roles {
+                        proposer,
+                        canceller,
+                        executor,
+                        emergency,
+                    },
+                    true,
+                )?;
+            } else if op.fn_name == set_delay_sym {
+                let target =
+                    Address::try_from_val(&env, &op.args.get(0).ok_or(Error::InvalidConfig)?)
+                        .map_err(|_| Error::InvalidConfig)?;
+                let fn_name =
+                    Symbol::try_from_val(&env, &op.args.get(1).ok_or(Error::InvalidConfig)?)
+                        .map_err(|_| Error::InvalidConfig)?;
+                let delay =
+                    Option::<u64>::try_from_val(&env, &op.args.get(2).ok_or(Error::InvalidConfig)?)
+                        .map_err(|_| Error::InvalidConfig)?;
+                Self::apply_delay(&env, target, fn_name, delay, true)?;
+            } else if op.fn_name == propose_admin_sym {
+                let new_admin =
+                    Address::try_from_val(&env, &op.args.get(0).ok_or(Error::InvalidConfig)?)
+                        .map_err(|_| Error::InvalidConfig)?;
+                Self::apply_propose_admin(&env, new_admin, true)?;
             } else if op.fn_name == set_rule {
                 let rule = EmergencyRule::try_from_val(&env, &op.args.get_unchecked(0))
                     .map_err(|_| Error::InvalidEmergencyRule)?;
@@ -397,15 +484,15 @@ impl Timelock {
         }
 
         let use_key = DataKey::EmergencyUse(target.clone(), fn_name.clone());
-        let mut emergency_use: EmergencyUse = env
-            .storage()
-            .persistent()
-            .get(&use_key)
-            .unwrap_or(EmergencyUse {
-                window_start: now,
-                count: 0,
-                total: 0,
-            });
+        let mut emergency_use: EmergencyUse =
+            env.storage()
+                .persistent()
+                .get(&use_key)
+                .unwrap_or(EmergencyUse {
+                    window_start: now,
+                    count: 0,
+                    total: 0,
+                });
         if now >= emergency_use.window_start + rule.window_secs {
             emergency_use.window_start = now;
             emergency_use.count = 0;
@@ -440,24 +527,16 @@ impl Timelock {
         executor: Option<Address>,
         emergency: Option<Address>,
     ) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        env.storage().instance().set(
-            &DataKey::Roles,
-            &Roles {
-                proposer: proposer.clone(),
-                canceller: canceller.clone(),
-                executor: executor.clone(),
-                emergency: emergency.clone(),
+        Self::apply_roles(
+            &env,
+            Roles {
+                proposer,
+                canceller,
+                executor,
+                emergency,
             },
-        );
-        RolesSet {
-            proposer,
-            canceller,
-            executor,
-            emergency,
-        }
-        .publish(&env);
-        Ok(())
+            false,
+        )
     }
 
     /// Sets or clears a `(target, fn_name)` delay override.
@@ -467,24 +546,7 @@ impl Timelock {
         fn_name: Symbol,
         delay: Option<u64>,
     ) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        let key = DataKey::Delay(target.clone(), fn_name.clone());
-        match delay {
-            Some(d) => {
-                Self::check_delay_bounds(d)?;
-                env.storage().instance().set(&key, &d);
-                DelaySet {
-                    target,
-                    fn_name,
-                    delay: d,
-                }
-                .publish(&env);
-            }
-            None => {
-                env.storage().instance().remove(&key);
-            }
-        }
-        Ok(())
+        Self::apply_delay(&env, target, fn_name, delay, false)
     }
 
     /// Sets the global delay floor. Increasing it must go through the timelock
@@ -513,11 +575,7 @@ impl Timelock {
 
     /// Removes a rule immediately. Only the canceller or admin may narrow
     /// emergency permissions this way.
-    pub fn remove_emergency_rule(
-        env: Env,
-        target: Address,
-        fn_name: Symbol,
-    ) -> Result<(), Error> {
+    pub fn remove_emergency_rule(env: Env, target: Address, fn_name: Symbol) -> Result<(), Error> {
         let roles = Self::roles(env.clone())?;
         roles.canceller.require_auth();
         let key = DataKey::EmergencyRule(target, fn_name);
@@ -528,14 +586,86 @@ impl Timelock {
     // ----- admin (two-step, same shape as the other contracts) ------------
 
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        Self::require_admin(&env)?;
+        Self::apply_propose_admin(&env, new_admin, false)
+    }
+
+    /// Renounces the admin key permanently (tightening change, immediate).
+    pub fn renounce_admin(env: Env) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NoAdmin)?;
+        admin.require_auth();
         let s = env.storage().instance();
-        s.set(&DataKey::PendingAdmin, &new_admin);
-        s.set(
-            &DataKey::PendingAdminAt,
-            &(env.ledger().timestamp() + ADMIN_TRANSFER_TTL),
+        s.remove(&DataKey::Admin);
+        s.remove(&DataKey::PendingAdmin);
+        s.remove(&DataKey::PendingAdminAt);
+        AdminRenounced {
+            previous_admin: admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Delayed recovery for a lost proposer key: callable by the canceller,
+    /// waits `MAX_DELAY` and can be vetoed by the current proposer or emergency role.
+    pub fn propose_recovery(env: Env, new_proposer: Address) -> Result<(), Error> {
+        let roles = Self::roles(env.clone())?;
+        roles.canceller.require_auth();
+        let candidate = Roles {
+            proposer: new_proposer.clone(),
+            canceller: roles.canceller,
+            executor: roles.executor,
+            emergency: roles.emergency,
+        };
+        Self::check_roles_invariants(&env, &candidate)?;
+        let eta = env.ledger().timestamp() + MAX_DELAY;
+        env.storage().instance().set(
+            &DataKey::PendingRecovery,
+            &PendingRecovery {
+                new_proposer: new_proposer.clone(),
+                eta,
+            },
         );
-        AdminTransferProposed { new_admin }.publish(&env);
+        RecoveryProposed { new_proposer, eta }.publish(&env);
+        Ok(())
+    }
+
+    pub fn veto_recovery(env: Env, caller: Address) -> Result<(), Error> {
+        caller.require_auth();
+        let roles = Self::roles(env.clone())?;
+        let is_proposer = caller == roles.proposer;
+        let is_emergency = roles.emergency.as_ref().is_some_and(|e| *e == caller);
+        if !is_proposer && !is_emergency {
+            return Err(Error::Unauthorized);
+        }
+        if !env.storage().instance().has(&DataKey::PendingRecovery) {
+            return Err(Error::NoPendingRecovery);
+        }
+        env.storage().instance().remove(&DataKey::PendingRecovery);
+        RecoveryVetoed { by: caller }.publish(&env);
+        Ok(())
+    }
+
+    pub fn apply_recovery(env: Env) -> Result<(), Error> {
+        let pending: PendingRecovery = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingRecovery)
+            .ok_or(Error::NoPendingRecovery)?;
+        if env.ledger().timestamp() < pending.eta {
+            return Err(Error::RecoveryNotReady);
+        }
+        let mut roles = Self::roles(env.clone())?;
+        roles.proposer = pending.new_proposer.clone();
+        Self::check_roles_invariants(&env, &roles)?;
+        env.storage().instance().set(&DataKey::Roles, &roles);
+        env.storage().instance().remove(&DataKey::PendingRecovery);
+        RecoveryApplied {
+            new_proposer: pending.new_proposer,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -660,18 +790,16 @@ impl Timelock {
                 ArgConstraint::U32Eq(expected) => {
                     u32::try_from_val(env, &value).ok().as_ref() == Some(expected)
                 }
-                ArgConstraint::UnitVariant(expected) => {
-                    Vec::<Val>::try_from_val(env, &value)
-                        .ok()
-                        .and_then(|variant| {
-                            if variant.len() != 1 {
-                                return None;
-                            }
-                            let symbol = Symbol::try_from_val(env, &variant.get_unchecked(0)).ok()?;
-                            Some(symbol == *expected)
-                        })
-                        .unwrap_or(false)
-                }
+                ArgConstraint::UnitVariant(expected) => Vec::<Val>::try_from_val(env, &value)
+                    .ok()
+                    .and_then(|variant| {
+                        if variant.len() != 1 {
+                            return None;
+                        }
+                        let symbol = Symbol::try_from_val(env, &variant.get_unchecked(0)).ok()?;
+                        Some(symbol == *expected)
+                    })
+                    .unwrap_or(false),
                 ArgConstraint::AddressEq(expected) => {
                     Address::try_from_val(env, &value).ok().as_ref() == Some(expected)
                 }
@@ -734,10 +862,16 @@ impl Timelock {
             if count >= MAX_EMERGENCY_RULES {
                 return Err(Error::TooManyEmergencyRules);
             }
-            env.storage().instance().set(&DataKey::EmergencyRuleAt(count), &rule);
+            env.storage()
+                .instance()
+                .set(&DataKey::EmergencyRuleAt(count), &rule);
             env.storage().instance().set(&count_key, &(count + 1));
         } else {
-            let count: u32 = env.storage().instance().get(&DataKey::EmergencyRuleCount).unwrap_or(0);
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::EmergencyRuleCount)
+                .unwrap_or(0);
             for i in 0..count {
                 let at = DataKey::EmergencyRuleAt(i);
                 if let Some(existing) = env.storage().instance().get::<_, EmergencyRule>(&at) {
@@ -780,15 +914,125 @@ impl Timelock {
     /// `scheduled` is true when this runs from `execute` for a timelocked
     /// self-call: raising the floor is only allowed then, and no admin auth is
     /// needed because `schedule` already authenticated the proposer.
+    fn check_roles_invariants(env: &Env, roles: &Roles) -> Result<(), Error> {
+        let this = env.current_contract_address();
+        if roles.proposer == this {
+            return Err(Error::InvalidRoles);
+        }
+        if roles.canceller == roles.proposer {
+            return Err(Error::InvalidRoles);
+        }
+        if roles.executor.as_ref().is_some_and(|e| *e == this) {
+            return Err(Error::InvalidRoles);
+        }
+        if roles
+            .emergency
+            .as_ref()
+            .is_some_and(|e| *e == roles.proposer)
+        {
+            return Err(Error::InvalidRoles);
+        }
+        Ok(())
+    }
+
+    fn require_tighten_auth(env: &Env) -> Result<(), Error> {
+        let roles = Self::roles(env.clone())?;
+        if env.storage().instance().has(&DataKey::Admin) {
+            Self::require_admin(env)?;
+        } else {
+            roles.canceller.require_auth();
+        }
+        Ok(())
+    }
+
+    fn apply_roles(env: &Env, next: Roles, scheduled: bool) -> Result<(), Error> {
+        Self::check_roles_invariants(env, &next)?;
+        if !scheduled {
+            let current = Self::roles(env.clone())?;
+            let same_core =
+                next.proposer == current.proposer && next.canceller == current.canceller;
+            let revoking_emergency = same_core
+                && next.executor == current.executor
+                && current.emergency.is_some()
+                && next.emergency.is_none();
+            let narrowing_executor = same_core
+                && next.emergency == current.emergency
+                && current.executor.is_none()
+                && next.executor.is_some();
+            if !(revoking_emergency || narrowing_executor) {
+                return Err(Error::RequiresSchedule);
+            }
+            Self::require_tighten_auth(env)?;
+        }
+        env.storage().instance().set(&DataKey::Roles, &next);
+        RolesSet {
+            proposer: next.proposer,
+            canceller: next.canceller,
+            executor: next.executor,
+            emergency: next.emergency,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    fn apply_delay(
+        env: &Env,
+        target: Address,
+        fn_name: Symbol,
+        delay: Option<u64>,
+        scheduled: bool,
+    ) -> Result<(), Error> {
+        let key = DataKey::Delay(target.clone(), fn_name.clone());
+        let current = Self::effective_delay(env, &target, &fn_name);
+        let is_self = target == env.current_contract_address();
+        let is_tighten = !is_self && delay.is_some_and(|d| d > current);
+        if !scheduled {
+            if !is_tighten {
+                return Err(Error::RequiresSchedule);
+            }
+            Self::require_tighten_auth(env)?;
+        }
+        match delay {
+            Some(d) => {
+                Self::check_delay_bounds(d)?;
+                env.storage().instance().set(&key, &d);
+                DelaySet {
+                    target,
+                    fn_name,
+                    delay: d,
+                }
+                .publish(env);
+            }
+            None => {
+                env.storage().instance().remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_propose_admin(env: &Env, new_admin: Address, scheduled: bool) -> Result<(), Error> {
+        if !scheduled {
+            return Err(Error::RequiresSchedule);
+        }
+        let s = env.storage().instance();
+        s.set(&DataKey::PendingAdmin, &new_admin);
+        s.set(
+            &DataKey::PendingAdminAt,
+            &(env.ledger().timestamp() + ADMIN_TRANSFER_TTL),
+        );
+        AdminTransferProposed { new_admin }.publish(env);
+        Ok(())
+    }
+
     fn apply_default_delay(env: &Env, delay: u64, scheduled: bool) -> Result<(), Error> {
         Self::check_delay_bounds(delay)?;
         let current = Self::default_delay(env.clone());
-        if delay > current {
+        if delay < current {
             if !scheduled {
-                return Err(Error::FloorRaiseRequiresTimelock);
+                return Err(Error::RequiresSchedule);
             }
         } else if !scheduled {
-            Self::require_admin(env)?;
+            Self::require_tighten_auth(env)?;
         }
         env.storage().instance().set(&DataKey::DefaultDelay, &delay);
         Ok(())
@@ -820,7 +1064,11 @@ impl Timelock {
     }
 
     fn require_admin(env: &Env) -> Result<(), Error> {
-        let admin: Address = Self::instance_get(env, &DataKey::Admin)?;
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NoAdmin)?;
         admin.require_auth();
         Ok(())
     }
