@@ -429,6 +429,38 @@ reporter; admin flags are untouched. x402 does **not** run a monitor: the old
 `x402/trace-availability-monitor.ts` scanner was dead code with no integrity
 check and no bytes to re-pin, and has been removed in favour of this task.
 
+## RPC endpoints (#359)
+
+`STELLAR_RPC_URLS` lists RPC endpoints in priority order, comma-separated
+(http(s) only, duplicates dropped). It takes precedence over
+`STELLAR_RPC_URL`, which still works for a single endpoint; `rpcUrl` in the
+config is the first entry.
+
+At startup every endpoint's network passphrase is checked. An endpoint
+serving another network always stops a live start. An unreachable endpoint is
+logged as a warning while at least one other endpoint answers, and stops a
+live start only when none do. The contract-instance check runs on the first
+endpoint that answered.
+
+`stellar/rpc-pool.ts` provides the pool the adapter, state reader and event
+subscriber will route through:
+
+- **High-water mark.** The pool keeps the highest `latestLedger` it has
+  accepted and refuses (`StaleResponseError`) any response more than
+  `maxLagLedgers` (default 1) behind it. Persist it through a
+  `HighWaterStore` so a restart onto a lagging provider cannot move decisions
+  back in time.
+- **Scoring.** `pick()` prefers endpoints that are up, then not lagging, then
+  the lowest latency EWMA plus an error-rate penalty. A failed endpoint is
+  skipped with exponential backoff and retried afterwards.
+- **Sticky sessions.** `session()` pins one endpoint for a simulate-then-submit
+  pair. On failure before signing, `failover()` moves to an untried endpoint
+  and the caller re-simulates there; a simulation from another provider is
+  never reused.
+
+Wiring the pool into the adapter, submission polling, cross-checked reads and
+the event subscriber follows separately.
+
 ## State archival
 
 Soroban persistent entries can archive while a market's redemption window is

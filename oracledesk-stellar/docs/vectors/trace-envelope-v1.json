@@ -1,0 +1,23 @@
+{
+  "description": "oracledesk-trace-enc-v1 envelope vectors (#358). AAD = \"oracledesk-trace-enc-v1\" || traceHash || kid (UTF-8). ct = base64(ciphertext || 16-byte GCM tag). Fixed IVs are for vectors only.",
+  "cases": [
+    {
+      "name": "buy trace",
+      "plaintext": "{\"action\":\"buy\",\"confidence\":0.72,\"marketId\":7}",
+      "key": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "iv": "a0a1a2a3a4a5a6a7a8a9aaab",
+      "kid": "k1",
+      "traceHash": "9dde122a8a3df1c959e2b188098ea4589ceaba15d674d47659e71a316102b708",
+      "envelope": "{\"alg\":\"A256GCM\",\"ct\":\"wvNcBYncNWpdNIAJhPwCqHW033c+AQThSTiw32h+9gID/buljqDbUVk/pLucATOEVB1UzSg0IcW8nwFUK/v8\",\"iv\":\"oKGio6Slpqeoqaqr\",\"kid\":\"k1\",\"traceHash\":\"9dde122a8a3df1c959e2b188098ea4589ceaba15d674d47659e71a316102b708\",\"v\":1}"
+    },
+    {
+      "name": "unicode trace with second kid",
+      "plaintext": "{\"action\":\"skip\",\"note\":\"résumé ✓\"}",
+      "key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "iv": "000000000000000000000001",
+      "kid": "agent-2026-12",
+      "traceHash": "2e82581a4299eb6db9a5334bbe41e1155a431312a6bb128e65dfb78cb1175420",
+      "envelope": "{\"alg\":\"A256GCM\",\"ct\":\"IDCCtwJoKqWi8Yza4A3OdgiJ/Az2E5x+fYAcjTKkBzY/5ZHnohXzwzCsw9Z0KJoiyTgvYeihIg==\",\"iv\":\"AAAAAAAAAAAAAAAB\",\"kid\":\"agent-2026-12\",\"traceHash\":\"2e82581a4299eb6db9a5334bbe41e1155a431312a6bb128e65dfb78cb1175420\",\"v\":1}"
+    }
+  ]
+}

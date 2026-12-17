@@ -204,6 +204,47 @@ test("live mode fails when the RPC cannot be reached", async () => {
   assert.ok(issues.some((i) => i.includes("timed out")));
 });
 
+test("STELLAR_RPC_URLS lists every endpoint and the first becomes rpcUrl", async () => {
+  const cfg = await load({ STELLAR_RPC_URLS: "https://a.example/rpc, https://b.example/rpc" }).run();
+  assert.deepEqual(cfg.rpcUrls, ["https://a.example/rpc", "https://b.example/rpc"]);
+  assert.equal(cfg.rpcUrl, "https://a.example/rpc");
+  const single = await load({}).run();
+  assert.deepEqual(single.rpcUrls, [NETWORKS.testnet.rpcUrl]);
+});
+
+test("STELLAR_RPC_URLS rejects a non-http entry", async () => {
+  const issues = await issuesOf(load({ STELLAR_RPC_URLS: "https://a.example, ftp://b.example" }).run());
+  assert.ok(issues.some((i) => i.includes("STELLAR_RPC_URLS")), issues.join(" | "));
+});
+
+test("live startup checks every endpoint's passphrase", async () => {
+  const probe: NetworkProbe = {
+    passphrase: async (url) => (url.includes("b.example") ? NETWORKS.futurenet.passphrase : NETWORKS.testnet.passphrase),
+    contractsExist: async () => ({ missing: [], archived: [] }),
+  };
+  const issues = await issuesOf(
+    load({ ...LIVE, STELLAR_RPC_URLS: "https://a.example, https://b.example" }, { probe }).run(),
+  );
+  assert.ok(issues.some((i) => i.includes("https://b.example") && i.includes(NETWORKS.futurenet.passphrase)), issues.join(" | "));
+});
+
+test("live startup tolerates an unreachable endpoint while another one works", async () => {
+  const probe: NetworkProbe = {
+    passphrase: async (url) => {
+      if (url.includes("a.example")) throw new Error("connect ECONNREFUSED");
+      return NETWORKS.testnet.passphrase;
+    },
+    contractsExist: async (url) => {
+      assert.ok(url.includes("b.example"), "contracts are checked on a reachable endpoint");
+      return { missing: [], archived: [] };
+    },
+  };
+  const { run, logs } = load({ ...LIVE, STELLAR_RPC_URLS: "https://a.example, https://b.example" }, { probe });
+  const cfg = await run();
+  assert.equal(cfg.mode, "live");
+  assert.ok(logs.some((l) => l.includes("ECONNREFUSED")));
+});
+
 test("an explicit passphrase that disagrees with STELLAR_NETWORK is rejected", async () => {
   const issues = await issuesOf(load({ STELLAR_NETWORK_PASSPHRASE: NETWORKS.mainnet.passphrase }).run());
   assert.ok(issues.some((i) => i.startsWith("STELLAR_NETWORK_PASSPHRASE")));

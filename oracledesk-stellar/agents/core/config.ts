@@ -21,6 +21,7 @@ import { Address, Keypair, StrKey, rpc, xdr } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { ConfigError, type AgentMode } from "../runtime/config.js";
 import type { AgentRole, Deployments } from "../stellar/adapter.js";
+import { parseRpcUrls } from "../stellar/rpc-pool.js";
 import { DEFAULT_FEE_POLICY, type ActionClass, type FeePercentile, type FeePolicy, type FeeRule } from "../stellar/fees.js";
 
 /** The watcher signs with its own key and is not a treasury agent. */
@@ -226,6 +227,18 @@ export const EnvSchema = z.object({
   STELLAR_NETWORK: z.enum(NETWORK_NAMES, { error: (i) => `must be one of ${NETWORK_NAMES.join(", ")}, got ${JSON.stringify(i.input)}` }).default("testnet"),
   STELLAR_NETWORK_PASSPHRASE: z.string().min(1, "must not be empty").optional(),
   STELLAR_RPC_URL: z.url({ protocol: /^https?$/, error: "must be an http(s) URL" }).optional(),
+  /** Ordered, comma-separated RPC endpoints (#359). Takes precedence over STELLAR_RPC_URL. */
+  STELLAR_RPC_URLS: z
+    .string()
+    .optional()
+    .superRefine((value, ctx) => {
+      if (value === undefined) return;
+      try {
+        parseRpcUrls(value);
+      } catch (err) {
+        ctx.addIssue({ code: "custom", message: err instanceof Error ? err.message : String(err) });
+      }
+    }),
   AGENT_SECRET_KEY: secretField,
   AGENT_LEASE: z.enum(["none", "file", "pg"]).default("file"),
   AGENT_LEASE_PG_URL: z.string().url().optional(),
@@ -580,7 +593,10 @@ export interface MakerConfig {
 
 /** The settings a trader or maker run needs that do not depend on a deployment. */
 export interface Tunables {
+  /** The first of `rpcUrls`, kept for callers that use one endpoint. */
   rpcUrl: string;
+  /** Every configured endpoint, in priority order (#359). */
+  rpcUrls: string[];
   traceStoreDir: string;
   fee: FeePolicy;
   trading: TradingConfig;
@@ -635,8 +651,12 @@ export function parseTunables(env: NodeJS.ProcessEnv): Tunables {
 }
 
 function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
+  const rpcUrls = e.STELLAR_RPC_URLS
+    ? parseRpcUrls(e.STELLAR_RPC_URLS)
+    : [e.STELLAR_RPC_URL ?? NETWORKS[e.STELLAR_NETWORK].rpcUrl ?? ""];
   return {
-    rpcUrl: e.STELLAR_RPC_URL ?? NETWORKS[e.STELLAR_NETWORK].rpcUrl ?? "",
+    rpcUrl: rpcUrls[0]!,
+    rpcUrls,
     traceStoreDir: e.TRACE_STORE_DIR ?? "./.traces",
     fee: feePolicyFromEnv(e),
     trading: {
@@ -746,7 +766,9 @@ export function mainnetInterlock(e: ParsedEnv, deploymentsFile: string, deployme
   if (basename(deploymentsFile) === "testnet.json") unmet.push(`deployment file must not be testnet.json (got ${deploymentsFile})`);
   if (deployments?.network !== "mainnet") unmet.push(`deployment record must declare "network": "mainnet"`);
   if (e.AGENT_ALLOW_MAINNET !== MAINNET_OPT_IN) unmet.push(`AGENT_ALLOW_MAINNET must be exactly ${MAINNET_OPT_IN}`);
-  if (!e.STELLAR_RPC_URL) unmet.push("STELLAR_RPC_URL must be set explicitly (mainnet has no default)");
+  if (!e.STELLAR_RPC_URL && !e.STELLAR_RPC_URLS) {
+    unmet.push("STELLAR_RPC_URL or STELLAR_RPC_URLS must be set explicitly (mainnet has no default)");
+  }
   return unmet.map((m) => `mainnet refused: ${m}`);
 }
 
@@ -890,18 +912,31 @@ export async function loadAgentConfig(o: LoadAgentConfigOptions): Promise<AgentC
 /** Live: any failure is fatal. Dry-run: failures are reported and startup continues. */
 async function verifyNetwork(cfg: AgentConfig, probe: NetworkProbe, log: (m: string) => void): Promise<void> {
   const problems: string[] = [];
-  try {
-    const actual = await probe.passphrase(cfg.rpcUrl);
-    if (actual !== cfg.networkPassphrase) {
-      problems.push(`RPC ${cfg.rpcUrl} serves "${actual}", but STELLAR_NETWORK=${cfg.network} expects "${cfg.networkPassphrase}"`);
+  // Every endpoint must serve the expected network: a wrong passphrase is
+  // always a problem. Unreachable endpoints are only a problem when none of
+  // them can be reached; otherwise the pool routes around them.
+  const urls = cfg.rpcUrls?.length ? cfg.rpcUrls : [cfg.rpcUrl];
+  const unreachable: string[] = [];
+  const reachable: string[] = [];
+  for (const url of urls) {
+    try {
+      const actual = await probe.passphrase(url);
+      if (actual !== cfg.networkPassphrase) {
+        problems.push(`RPC ${url} serves "${actual}", but STELLAR_NETWORK=${cfg.network} expects "${cfg.networkPassphrase}"`);
+      } else {
+        reachable.push(url);
+      }
+    } catch (err) {
+      unreachable.push(`could not read the network passphrase from ${url}: ${err instanceof Error ? err.message : String(err)}`);
     }
-  } catch (err) {
-    problems.push(`could not read the network passphrase from ${cfg.rpcUrl}: ${err instanceof Error ? err.message : String(err)}`);
   }
+  if (reachable.length === 0) problems.push(...unreachable);
+  else for (const u of unreachable) log(`[config] warning: ${u}`);
+  const rpcUrl = reachable[0] ?? cfg.rpcUrl;
   if (problems.length === 0) {
     const names = Object.fromEntries(Object.entries(cfg.deployments.contracts).map(([k, v]) => [v, k]));
     try {
-      const { missing, archived } = await probe.contractsExist(cfg.rpcUrl, Object.values(cfg.deployments.contracts));
+      const { missing, archived } = await probe.contractsExist(rpcUrl, Object.values(cfg.deployments.contracts));
       for (const id of missing) {
         problems.push(`contracts.${names[id]} ${id} does not exist on ${cfg.network}: the deployment record ${cfg.deploymentsFile} is stale (network reset or wrong file). Redeploy with scripts/deploy-testnet.sh or set DEPLOYMENTS_FILE`);
       }
@@ -909,7 +944,7 @@ async function verifyNetwork(cfg: AgentConfig, probe: NetworkProbe, log: (m: str
         problems.push(`contracts.${names[id]} ${id} is archived on ${cfg.network}: restore it (stellar contract restore --id ${id}) before running the agent`);
       }
     } catch (err) {
-      problems.push(`could not check contract instances on ${cfg.rpcUrl}: ${err instanceof Error ? err.message : String(err)}`);
+      problems.push(`could not check contract instances on ${rpcUrl}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   if (problems.length === 0) return;

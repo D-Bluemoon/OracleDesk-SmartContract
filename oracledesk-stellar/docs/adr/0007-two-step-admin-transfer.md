@@ -85,3 +85,20 @@ implementation rejects only `now > expires_at`, so a proposal can be accepted
 **at** `expires_at`. One side must change; `governance_admin_aligned.cfg` is the
 configuration for the ADR's boundary, and
 `model_trace_admin_accept_at_expiry_boundary` pins the current behaviour.
+
+The treasury's entrypoints (#357) follow this ADR's rule: `accept_admin`
+returns `PendingAdminExpired` once `expires_at <= now`, and
+`accept_admin_expiry_boundary_is_expires_at` tests the boundary. `market-core`,
+`resolver` and `reasoning-registry` still use `now > expires_at` until they are
+aligned (that needs their vendored wasm rebuilt).
+
+### Treasury
+
+The treasury also exposes `market_core()` (the active
+`GlobalConfig.market_core`, a pure read used by market-core's
+`accept_treasury`) and `accept_market_core_role()`, which is admin-only and
+refuses a legacy or retired core. The core-switch order is `propose_config`,
+`execute_config`, `new_core.propose_treasury(treasury)`, then
+`treasury.accept_market_core_role()`. Until the wiring handshake stops
+re-entering the accepting peer, that last call fails on Soroban's re-entry
+guard; `accept_market_core_role_hits_the_reentry_limitation` pins this.
