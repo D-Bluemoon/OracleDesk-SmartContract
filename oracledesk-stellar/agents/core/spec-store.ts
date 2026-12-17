@@ -13,18 +13,22 @@ import { exec } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { canonicalizeSpec, type SpecJson } from "./spec.js";
+import { canonicalizeSpec, type SpecJson, type SpecV2Json } from "./spec.js";
 
 export interface StoredSpec {
   /** Unique per create attempt: the same spec may be committed to by
    * several markets, so the commitment alone is not a key. */
   id: string;
+  version?: 1 | 2;
   commitment: string;
   spec: SpecJson;
+  salt?: string;
+  specV2?: SpecV2Json;
   questionHash: string;
-  state: "pending_create" | "created" | "revealed" | "abandoned";
+  state: "pending_create" | "submitted" | "created" | "revealed" | "abandoned";
   marketId?: string;
   createdTx?: string;
+  createTxHash?: string;
   /** close_time sent with the create, so recovery can match it exactly. */
   closeTime?: string;
   /** Unix milliseconds. */

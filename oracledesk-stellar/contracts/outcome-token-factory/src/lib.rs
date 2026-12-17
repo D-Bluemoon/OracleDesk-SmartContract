@@ -289,8 +289,8 @@ mod test {
                 &collateral,
                 &treasury,
                 &resolver,
-                100u32,
-                10_000u32,
+                &100u32,
+                &10_000u32,
             ),
         );
         let core = MarketCoreClient::new(&env, &core_id);

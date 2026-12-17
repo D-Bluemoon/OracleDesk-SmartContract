@@ -11,6 +11,7 @@
  */
 
 import { calcBuy, priceAfterBuy, priceYesBps } from "./fpmm.js";
+import type { ManipulationSignal } from "./manipulation.js";
 import { sizeBuyDetailed, type Belief, type CapsView, type Holdings, type PoolView, type SizedBuy, type SizingParams, type SizingReport } from "./sizing.js";
 
 export interface MarketSignal {
@@ -135,15 +136,47 @@ export function decideTradeSized(
   belief: Belief,
   params: SizingParams,
   minEdgeBps = 0,
+  manipulation?: ManipulationSignal,
 ): SizedTraderDecision {
-  const edge = Number(belief.fairYesBps) - market.yesBps;
-  if (Math.abs(edge) < minEdgeBps) {
+  if (manipulation && (manipulation.verdict === "refuse" || manipulation.verdict === "insufficient_history")) {
     return {
       action: "skip",
-      reasoning: `edge ${edge}bps on market ${market.marketId} is below the ${minEdgeBps}bps threshold`,
+      reasoning: `manipulation detector verdict=${manipulation.verdict}: ${manipulation.reason}`,
     };
   }
-  const result = sizeBuyDetailed(pool, holdings, caps, belief, params);
+  const spotEdge = Number(belief.fairYesBps) - market.yesBps;
+  const anchorBps = manipulation?.anchorBps ?? null;
+  if (anchorBps !== null) {
+    const anchorEdge = Number(belief.fairYesBps) - anchorBps;
+    if ((spotEdge > 0 && anchorEdge <= 0) || (spotEdge < 0 && anchorEdge >= 0)) {
+      return {
+        action: "skip",
+        reasoning: `spot edge ${spotEdge}bps disagrees with TWAP anchor edge ${anchorEdge}bps on market ${market.marketId}`,
+      };
+    }
+    if (Math.abs(anchorEdge) < minEdgeBps) {
+      return {
+        action: "skip",
+        reasoning: `anchor edge ${anchorEdge}bps on market ${market.marketId} is below the ${minEdgeBps}bps threshold`,
+      };
+    }
+  }
+  if (Math.abs(spotEdge) < minEdgeBps) {
+    return {
+      action: "skip",
+      reasoning: `edge ${spotEdge}bps on market ${market.marketId} is below the ${minEdgeBps}bps threshold`,
+    };
+  }
+  let effectiveParams = params;
+  if (manipulation?.verdict === "shrink" && Math.abs(manipulation.deviationBps) > 0) {
+    const ratio = manipulation.thresholdBps / Math.abs(manipulation.deviationBps);
+    const scale = Math.min(1, ratio * ratio);
+    effectiveParams = {
+      ...params,
+      kellyFractionBps: BigInt(Math.max(1, Math.floor(Number(params.kellyFractionBps) * scale))),
+    };
+  }
+  const result = sizeBuyDetailed(pool, holdings, caps, belief, effectiveParams);
   const sizedBuy = result.buy;
   if (!sizedBuy) {
     return {

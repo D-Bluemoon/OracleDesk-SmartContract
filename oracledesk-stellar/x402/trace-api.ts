@@ -16,8 +16,16 @@ import type { PaymentPayload, PaymentRequirements } from "@x402/core/types";
 import { ExpressAdapter } from "@x402/express";
 import { validateStellarDestinationAddress } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/server";
+import { GatewayPool } from "./gateway-pool.js";
 import {
-  ipfsUrl,
+  fetchVerified,
+  GatewaysExhaustedError,
+  MemoryLruStore,
+  TraceTooLargeError,
+  VerifiedTraceCache,
+  type FetchVerifiedOptions,
+} from "./trace-cache.js";
+import {
   verifyTraceHash,
   type TraceRecord,
   type TraceVerdict,
@@ -123,7 +131,18 @@ export interface TraceApiOptions {
   registryRepository?: RegistryTraceRepository;
   /** Verdict policy loaded from X402_VERDICT_POLICY (#306). */
   verdictPolicy?: VerdictPolicy;
+  /** The only gateway when `gateways` is not set. */
   ipfsGateway: string;
+  /** Ordered gateways for failover (`IPFS_GATEWAY_URLS`, #350). */
+  gateways?: string[];
+  /** Verified trace bytes; defaults to a 32 MiB memory cache per API. */
+  cache?: VerifiedTraceCache;
+  /** Largest trace accepted from a gateway (default 256 KiB). */
+  traceMaxBytes?: number;
+  /** Time one gateway gets to answer (default 4 s). */
+  gatewayTimeoutMs?: number;
+  /** Wait before also asking the next gateway (default 300 ms). */
+  gatewayHedgeMs?: number;
   price: string;
   networks: TracePaymentNetwork[];
   fetchImpl?: typeof fetch;
@@ -179,6 +198,7 @@ function parseAgent(value: unknown): string | undefined {
   return typeof value === "string" && /^G[A-Z2-7]+$/.test(value) ? value : undefined;
 }
 
+export const DEFAULT_TRACE_CACHE_BYTES = 32 * 1024 * 1024;
 const REFUNDED_STATES = new Set(["refund_pending", "refunding", "refunded"]);
 export class MapTraceRepository implements TraceRepository {
   constructor(private readonly records: ReadonlyMap<string, TraceRecord>) {}
@@ -305,14 +325,22 @@ async function timedUpstream<T>(
   } catch (error) {
     metrics.observeUpstream(
       upstream,
-      (error as { name?: unknown })?.name === "AbortError" ? "timeout" : "error",
+      (error as { name?: unknown })?.name === "AbortError" ||
+        (error instanceof GatewaysExhaustedError && error.commonReason === "timeout")
+        ? "timeout"
+        : "error",
       since(start),
     );
     throw error;
   }
 }
+interface TraceSource {
+  cache: VerifiedTraceCache;
+  fetch: Omit<FetchVerifiedOptions, "cid" | "expectedHash" | "signal">;
+}
 async function loadVerifiedTrace(
   options: TraceApiOptions,
+  traces: TraceSource,
   metrics: X402Metrics,
   traceId: string,
   signal: AbortSignal,
@@ -321,26 +349,31 @@ async function loadVerifiedTrace(
     options.repository.get(traceId),
   );
   if (!record) return undefined;
-  let response: globalThis.Response;
+  let bytes: Uint8Array;
   try {
-    response = await timedUpstream(metrics, "ipfs", () =>
-      (options.fetchImpl ?? fetch)(ipfsUrl(options.ipfsGateway, record.ipfsCid), {
-        signal,
-      }),
-    );
+    bytes = await traces.cache.get(record.traceHash, {
+      source: record.ipfsCid,
+      signal,
+      // Shared between requests, so it has its own deadline, not `signal`.
+      load: () =>
+        timedUpstream(metrics, "ipfs", () =>
+          fetchVerified({
+            ...traces.fetch,
+            cid: record.ipfsCid,
+            expectedHash: record.traceHash,
+          }),
+        ),
+    });
   } catch (e) {
-    throw new X402Error("gateway_unavailable", undefined, e);
-  }
-  if (!response.ok)
+    if (e instanceof TraceTooLargeError) throw new X402Error("trace_too_large", undefined, e);
     throw new X402Error(
-      "gateway_unavailable",
+      e instanceof GatewaysExhaustedError && e.commonReason === "mismatch"
+        ? "trace_hash_mismatch"
+        : "gateway_unavailable",
       undefined,
-      undefined,
-      `IPFS gateway returned HTTP ${response.status}`,
+      e,
     );
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (!verifyTraceHash(bytes, record.traceHash))
-    throw new X402Error("trace_hash_mismatch");
+  }
   let content: unknown;
   try {
     content = JSON.parse(new TextDecoder().decode(bytes));
@@ -435,6 +468,29 @@ export function createTraceApi(options: TraceApiOptions): Express {
       countByState: () => baseLedger.countByState(),
     });
   const ledger = instrumentLedger(baseLedger, metrics);
+  const traces: TraceSource = {
+    cache:
+      options.cache ??
+      new VerifiedTraceCache([new MemoryLruStore(DEFAULT_TRACE_CACHE_BYTES)], metrics.trace),
+    fetch: {
+      pool: new GatewayPool({
+        gateways: options.gateways ?? [options.ipfsGateway],
+        failureThreshold: 3,
+        openMs: 30_000,
+        halfOpenProbes: 1,
+      }),
+      maxBytes: options.traceMaxBytes ?? 262_144,
+      timeoutMs: options.gatewayTimeoutMs ?? 4000,
+      deadlineMs: loadTimeout,
+      hedgeDelayMs: options.gatewayHedgeMs ?? 300,
+      fetchImpl: options.fetchImpl,
+      metrics: metrics.trace,
+    },
+  };
+  // A NaN limit would compare false against every size and disable it.
+  for (const key of ["maxBytes", "timeoutMs", "hedgeDelayMs"] as const)
+    if (!Number.isSafeInteger(traces.fetch[key]) || traces.fetch[key] <= 0)
+      throw new Error(`Trace gateway ${key} must be a positive integer`);
   const signer = options.receiptSigner;
   const app = express();
   const cursorKeys = options.cursorKeys ?? parseCursorKeys() ?? {
@@ -756,7 +812,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
     try {
       const payment = await ready;
       if (!payment) {
-        const trace = await loadVerifiedTrace(options, metrics, traceId, AbortSignal.timeout(loadTimeout));
+        const trace = await loadVerifiedTrace(options, traces, metrics, traceId, AbortSignal.timeout(loadTimeout));
         if (!trace) {
           fail(res, "trace_not_found");
           return;
@@ -931,7 +987,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
       let prepared: Awaited<ReturnType<typeof loadVerifiedTrace>>;
       try {
         prepared = await Promise.race([
-          loadVerifiedTrace(options, metrics, traceId, controller.signal),
+          loadVerifiedTrace(options, traces, metrics, traceId, controller.signal),
           timeout,
         ]);
       } finally {

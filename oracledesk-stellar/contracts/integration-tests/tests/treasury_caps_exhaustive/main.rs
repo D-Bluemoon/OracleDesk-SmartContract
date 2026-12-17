@@ -6,7 +6,7 @@
 //! Every interleaving of the alphabet in `sim::Sim::ops` (buys, sells,
 //! creations, closes, clock advances, pause toggles) is applied to the real
 //! treasury and market-core up to the configured depth, and `sim` asserts
-//! invariants I1..I9 / A1 after each operation. Breadth-first order makes the
+//! invariants I1..I10 / A1 after each operation. Breadth-first order makes the
 //! first violation a *shortest* counterexample, printed as a replayable test
 //! body. See docs/architecture.md, "Treasury cap guarantees".
 
@@ -99,7 +99,7 @@ fn run_exhaustive() {
     }
     println!(
         "treasury_caps_exhaustive: {total_states} states, {total_ops} operations, depth {depth}, {:.1}s total; \
-         I1-I9 and atomicity hold (I4 holds: the daily window is a sliding window)",
+         I1-I10 and atomicity hold (I4 holds: the daily window is a sliding window)",
         start.elapsed().as_secs_f64()
     );
 }
