@@ -21,7 +21,7 @@
  */
 import { buildTraceAttestationMessage } from "../../core/signing.js";
 import { registryErrorName, TERMINAL_TRACE_ERRORS } from "../../core/trace.js";
-import type { ChainHeadRead, StellarAdapter } from "../../stellar/adapter.js";
+import { ChainUnsupportedError, type ChainHeadRead, type StellarAdapter } from "../../stellar/adapter.js";
 import type { TraceSigner } from "../../stellar/signers/trace-signer.js";
 import { AbortedError, type TaskContext } from "../runtime.js";
 import { pendingTraces, publishPendingTraces, TRACES, type PendingTrace } from "./traces.js";
@@ -97,7 +97,14 @@ export async function ensureTraceChainReady(
   cfg: TraceChainConfig,
   log?: { info: (event: string, data?: Record<string, unknown>) => void },
 ): Promise<void> {
-  const head = await adapter.agentChainHead(adapter.agent);
+  let head: ChainHeadRead;
+  try {
+    head = await adapter.agentChainHead(adapter.agent);
+  } catch (err) {
+    // A registry without chains cannot hold one for this agent.
+    if (cfg.mode === "legacy" && err instanceof ChainUnsupportedError) return;
+    throw err;
+  }
   if (cfg.mode === "legacy") {
     if (head.seq > 0n) {
       throw new TraceChainConfigError(
@@ -129,7 +136,10 @@ async function publishOne(
 ): Promise<Outcome> {
   const agent = adapter.agent;
   return ctx.submit(async () => {
+    const landed = () => ctx.state.get<PendingTrace>(TRACES, key)?.status === "published";
     let st = chainState(ctx, agent) ?? adoptHead(ctx, agent, await adapter.agentChainHead(agent));
+    // State was lost after this trace landed: publishing again would chain it twice.
+    if (landed()) return "published";
     for (let retried = false; ; retried = true) {
       const expectedSeq = st.seq + 1n;
       if (adapter.mode !== "live") {
@@ -172,12 +182,9 @@ async function publishOne(
         if (err instanceof AbortedError) throw err;
         if (registryErrorName(err, CHAIN_HEAD_MISMATCH)) {
           const head = await adapter.agentChainHead(agent);
-          if (head.seq === expectedSeq && hex(head.headHash) === t.traceHash) {
-            // The previous attempt landed; only its state flush was lost.
-            adoptHead(ctx, agent, head);
-            return "published";
-          }
           st = adoptHead(ctx, agent, head);
+          // The previous attempt landed; only its state flush was lost.
+          if (landed()) return "published";
           ctx.log.warn("TRACE_CHAIN_HEAD_ADOPTED", { key, expectedSeq, headSeq: head.seq });
           if (!retried) continue;
         }
@@ -199,8 +206,10 @@ async function publishOne(
 
 /**
  * Drains up to `batch` pending traces for `adapter.agent`. Legacy mode (or no
- * chain config) keeps the old unchained path. Decision traces (`decisionHash`)
- * stay on `publishDecisionTrace` in both modes.
+ * chain config) keeps the old unchained path. In chained mode every trace is
+ * chained, decision traces included: the registry refuses any unchained
+ * publish once the chain has started. It has no chained entrypoint that takes
+ * a decision hash, so the hash is only kept in local state.
  */
 export async function publishChain(
   ctx: TaskContext,
@@ -213,11 +222,9 @@ export async function publishChain(
     throw new TraceChainConfigError("chained trace mode needs an adapter with publishChainedTraceSigned and agentChainHead");
   }
   const chained = adapter as ChainAdapter;
-  await publishPendingTraces(adapter, ctx, (t) => t.decisionHash !== undefined);
   let budget = chain.batch ?? TRACE_PUBLISH_BATCH;
   for (const [key, t] of pendingTraces(ctx, adapter.agent)) {
     if (budget <= 0 || ctx.signal.aborted) return;
-    if (t.decisionHash !== undefined) continue;
     if ((t.nextAttemptAt ?? 0) > ctx.now()) return; // keep enqueue order: wait for the backoff
     budget -= 1;
     const outcome = await publishOne(ctx, chained, chain.signer, key, t);

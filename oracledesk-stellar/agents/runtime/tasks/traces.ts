@@ -59,16 +59,15 @@ export function pendingTraces(ctx: TaskContext, agent: string): Array<[string, P
     .sort(([, a], [, b]) => (a.enqueuedAt ?? 0) - (b.enqueuedAt ?? 0));
 }
 
-/** Legacy (unchained) publishing. `only` restricts which entries it handles. */
+/** Legacy (unchained) publishing. */
 export async function publishPendingTraces(
   adapter: Pick<StellarAdapter, "agent" | "publishTrace">
     & Partial<Pick<StellarAdapter, "publishDecisionTrace">>,
   ctx: TaskContext,
-  only: (t: PendingTrace) => boolean = () => true,
 ): Promise<void> {
   const mine = ownedBy(adapter.agent);
   for (const [key, t] of ctx.state.entries<PendingTrace>(TRACES)) {
-    if (t.status !== "pending" || ctx.signal.aborted || !only(t) || !mine(t)) continue;
+    if (t.status !== "pending" || ctx.signal.aborted || !mine(t)) continue;
     try {
       if (t.decisionHash && typeof adapter.publishDecisionTrace !== "function") {
         throw new Error("adapter cannot publish decision traces");

@@ -10,6 +10,10 @@
  * Usage:
  *   ./agents/bin/audit.ts trace <traceId>
  *   ./agents/bin/audit.ts market <marketId> [--agent <address>]
+ *   ./agents/bin/audit.ts chain <agent>
+ *
+ * `chain` walks an agent's registry hash chain from genesis and checks every
+ * link and Ed25519 attestation locally (#349). It exits 1 if any check fails.
  */
 
 import "dotenv/config";
@@ -18,6 +22,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
+import { verifyTraceAttestation } from "../core/signing.js";
+import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
+import { verifyChain, type ChainVerdict } from "../../x402/trace-verification.js";
 import type { TraceRepository } from "../../x402/trace-api.js";
 
 export interface AuditEntry {
@@ -86,19 +93,87 @@ export function validationClass(verdict: { tag: string } | undefined): Validatio
  * `SOROBAN_RPC_URL` / `NETWORK_PASSPHRASE` for the connection.
  */
 export async function loadTraceRepository(): Promise<TraceRepository> {
+  const { deployments, rpcUrl, networkPassphrase } = registryConnection();
+  const { createRegistryTraceRepository } = await import("../../x402/registry-trace-repository.js");
+  return createRegistryTraceRepository({ contractId: deployments.contracts.reasoning_registry, rpcUrl, networkPassphrase });
+}
+
+function registryConnection(): { deployments: Deployments; rpcUrl: string; networkPassphrase: string } {
   const file =
     process.env.DEPLOYMENTS_FILE ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../deployments/testnet.json");
-  const deployments = JSON.parse(readFileSync(file, "utf-8")) as {
-    contracts?: { reasoning_registry?: string };
-  };
-  const contractId = deployments.contracts?.reasoning_registry;
-  if (!contractId) throw new Error(`${file} has no contracts.reasoning_registry`);
-  const { createRegistryTraceRepository } = await import("../../x402/registry-trace-repository.js");
-  return createRegistryTraceRepository({
-    contractId,
+  const deployments = JSON.parse(readFileSync(file, "utf-8")) as Deployments;
+  if (!deployments.contracts?.reasoning_registry) throw new Error(`${file} has no contracts.reasoning_registry`);
+  return {
+    deployments,
     rpcUrl: process.env.SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org",
     networkPassphrase: process.env.NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015",
-  });
+  };
+}
+
+export interface ChainAuditReport {
+  agent: string;
+  headSeq: bigint;
+  /** Continuity from genesis to the head the registry reports. */
+  links: ChainVerdict | { ok: false; reason: "head-mismatch"; atSeq: bigint };
+  /** Positions whose attestation does not verify. */
+  badSignatures: bigint[];
+  /** Positions published without an attestation. */
+  unsigned: bigint[];
+  ok: boolean;
+}
+
+/**
+ * Verifies `agent`'s whole chain. The registry only supplies data: links and
+ * signatures are recomputed here, so a wrong read is caught, not trusted.
+ */
+export async function auditChain(
+  registry: Pick<StellarAdapter, "agentChainHead" | "chainEntryAt" | "registryId" | "networkPassphrase">,
+  agent: string,
+): Promise<ChainAuditReport> {
+  const head = await registry.agentChainHead(agent);
+  const entries: ChainEntryRead[] = [];
+  // ponytail: one read at a time; page or parallelise if chains grow past a few thousand.
+  for (let seq = 1n; seq <= head.seq; seq += 1n) entries.push(await registry.chainEntryAt(agent, seq));
+
+  const { tainted: _, ...verdict } = verifyChain(
+    entries.map((e) => ({
+      seq: e.seq,
+      traceHash: e.traceHash.toString("hex"),
+      prevTraceHash: e.prevTraceHash?.toString("hex") ?? "",
+    })),
+    true,
+  );
+  const last = entries.at(-1);
+  const links: ChainAuditReport["links"] =
+    verdict.ok && last && !last.traceHash.equals(head.headHash)
+      ? { ok: false, reason: "head-mismatch", atSeq: head.seq }
+      : verdict;
+
+  const badSignatures: bigint[] = [];
+  const unsigned: bigint[] = [];
+  for (const e of entries) {
+    if (!e.signature) unsigned.push(e.seq);
+    else if (
+      !verifyTraceAttestation(e.signature.publicKey, e.signature.signature, {
+        networkPassphrase: registry.networkPassphrase,
+        registryId: registry.registryId,
+        agent,
+        marketId: e.marketId,
+        action: e.action,
+        traceHash: e.traceHash,
+      })
+    ) badSignatures.push(e.seq);
+  }
+  return { agent, headSeq: head.seq, links, badSignatures, unsigned, ok: links.ok && badSignatures.length === 0 && unsigned.length === 0 };
+}
+
+async function runChainAudit(agent: string): Promise<void> {
+  const { StellarAdapter } = await import("../stellar/adapter.js");
+  const { deployments, rpcUrl, networkPassphrase } = registryConnection();
+  const adapter = new StellarAdapter({ mode: "dry-run", agentAddress: agent, rpcUrl, networkPassphrase, deployments });
+  const report = await auditChain(adapter, agent);
+  console.log(JSON.stringify(report, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+  if (!report.ok) process.exitCode = 1;
 }
 
 async function fetchTraceContent(cid: string, gateway: string): Promise<string> {
@@ -256,12 +331,13 @@ async function auditTrace(
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length < 2) {
-    console.error("Usage: audit.ts (trace <traceId> | market <marketId>)");
+    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent>)");
     process.exit(1);
   }
 
   const command = args[0];
-  const target = args[1];
+  const target = args[1]!;
+  if (command === "chain") return runChainAudit(target);
   const ipfsGateway = process.env.IPFS_GATEWAY ?? "https://ipfs.io/ipfs";
 
   const repository = await loadTraceRepository();

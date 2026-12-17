@@ -198,6 +198,13 @@ export type LiveResult<T> = { dryRun: false; value: T; fee?: FeeReport; /** Hash
 export type AdapterResult<T> = DryRunResult | LiveResult<T>;
 
 /** An agent's on-chain hash-chain head (#52). */
+export class ChainUnsupportedError extends Error {
+  constructor(registryId: string) {
+    super(`reasoning registry ${registryId} has no agent_chain_head: the deployed contract predates hash chains`);
+    this.name = "ChainUnsupportedError";
+  }
+}
+
 export interface ChainHeadRead {
   seq: bigint;
   headHash: Buffer;
@@ -622,7 +629,7 @@ export class StellarAdapter {
 
       const stats = await this.feeStats();
       const counter = { count: 0 };
-      await submitSorobanTransaction({
+      const result = await submitSorobanTransaction({
         id: decisionId,
         transaction: prepared,
         server: this.rpcServer(),
@@ -664,8 +671,7 @@ export class StellarAdapter {
     }
     const tx = assembled.signed;
     if (!tx) throw new NotSubmittedError(`${methodName}: signing did not produce an envelope`);
-    const decisionId = this.decisionId(methodName);
-    const result = await submitSorobanTransaction({
+    await submitSorobanTransaction({
       id: decisionId,
       transaction: tx,
       server: this.rpcServer(),
@@ -1652,6 +1658,8 @@ export class StellarAdapter {
   /** `agent_chain_head(agent)`: a simulation read, so it works in dry-run too. Genesis is seq 0 and an all-zero hash. */
   async agentChainHead(agent = this.agent): Promise<ChainHeadRead> {
     const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    // The client's methods come from the deployed contract's own spec.
+    if (typeof client.agent_chain_head !== "function") throw new ChainUnsupportedError(this.registryId);
     const head = (await client.agent_chain_head({ agent })).result as { seq: bigint | number; head_hash: Buffer; head_trace_id?: bigint | number | null };
     return {
       seq: BigInt(head.seq),

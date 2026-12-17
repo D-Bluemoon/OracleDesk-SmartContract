@@ -934,6 +934,16 @@ The reasoning registry models an explicit lifecycle for agents and traces:
   5. Otherwise -> `TraceVerdict::Valid`
 - **Semantic tightening of `verify_trace`**: `verify_trace` returns `true` only if `trace_verdict` evaluates to `TraceVerdict::Valid`. Clients wishing to perform bare hash comparison without status checks can query `get_trace`.
 
+#### Chained and Signed Agent Traces (#52, #53, #349)
+
+With `TRACE_CHAIN_MODE=chained`, the runtime's agents publish through
+`publish_chained_trace_signed` instead of `publish_trace`:
+- **Chain**: each publish must name `head.seq + 1` and the previous trace hash, so the registry refuses gaps, reordering and forks. Once an agent has a chained trace, its unchained publishes fail with `ChainedAgentMustChain`.
+- **Attestation**: a dedicated Ed25519 key bound to the agent signs the network, registry, agent, market, action and trace hash.
+- **Audit**: `agents/bin/audit.ts chain <agent>` recomputes every link and signature off-chain.
+
+The default is still `legacy`, because the switch cannot be undone and needs a bound key. See [agent-runtime.md](agent-runtime.md#chained-and-signed-traces-349) for recovery, failure handling and setup.
+
 #### Trace Action Validation and Market Reference Integrity (#55)
 
 Traces reference concrete market actions validated against `market-core`:
