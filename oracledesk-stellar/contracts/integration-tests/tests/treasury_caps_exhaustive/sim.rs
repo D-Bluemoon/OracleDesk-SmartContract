@@ -1084,8 +1084,10 @@ impl Sim {
             if !lean {
                 ops.push(Op::Close { m });
             }
-            // Only where the treasury has something at stake.
-            if obs.exposures[m].0 > 0
+            // Only where the treasury has something at stake. Lean finalizes
+            // one market: each one branches the search and sweeps.
+            if (!lean || m == 0)
+                && obs.exposures[m].0 > 0
                 && self.core().get_market(&(m as u64)).status == mc::MarketStatus::Open
             {
                 ops.push(Op::Finalize { m });
