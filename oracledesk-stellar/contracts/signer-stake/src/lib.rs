@@ -410,84 +410,59 @@ impl SignerStakeContract {
 mod tests {
     use super::*;
     use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::token::StellarAssetClient;
+
+    fn setup(env: &Env) -> (SignerStakeContractClient<'_>, Address) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let token = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let signer = Address::generate(env);
+        StellarAssetClient::new(env, &token).mint(&signer, &10_000i128);
+        let id = env.register(
+            SignerStakeContract,
+            (
+                admin,
+                token,
+                Address::generate(env),
+                1_000i128,
+                100u64,
+                100u32,
+                100u32,
+                100u32,
+                Address::generate(env),
+            ),
+        );
+        (SignerStakeContractClient::new(env, &id), signer)
+    }
 
     #[test]
     fn test_bond_and_withdraw_after_delay() {
         let env = Env::default();
-        let signer = Address::generate(&env);
-        let admin = Address::generate(&env);
-        let token = Address::generate(&env);
-        let resolver = Address::generate(&env);
-        let slash_recipient = Address::generate(&env);
+        let (client, signer) = setup(&env);
 
-        env.mock_all_auths();
+        client.bond(&signer, &2_000i128);
+        assert_eq!(client.bond_of(&signer).amount, 2_000i128);
 
-        let contract = SignerStakeContract;
-        contract.__constructor(
-            env.clone(),
-            admin.clone(),
-            token.clone(),
-            resolver,
-            1_000i128,
-            100,
-            100,
-            100,
-            100,
-            slash_recipient,
-        );
-
-        contract.bond(env.clone(), signer.clone(), 2_000i128);
-        let bond = contract.bond_of(env.clone(), signer.clone());
-        assert_eq!(bond.amount, 2_000i128);
-
-        contract.request_unbond(env.clone(), signer.clone(), 1_000i128);
-        let bond = contract.bond_of(env.clone(), signer.clone());
+        client.request_unbond(&signer, &1_000i128);
+        let bond = client.bond_of(&signer);
         assert_eq!(bond.amount, 1_000i128);
         assert_eq!(bond.unbond_amount, 1_000i128);
 
         env.ledger().set_timestamp(100);
-        contract.withdraw(env.clone(), signer.clone());
-        let bond = contract.bond_of(env.clone(), signer);
-        assert_eq!(bond.unbond_amount, 0);
+        client.withdraw(&signer);
+        assert_eq!(client.bond_of(&signer).unbond_amount, 0);
     }
 
     #[test]
     fn test_cannot_withdraw_locked_stake() {
         let env = Env::default();
-        let signer = Address::generate(&env);
-        let admin = Address::generate(&env);
-        let token = Address::generate(&env);
-        let resolver = Address::generate(&env);
-        let slash_recipient = Address::generate(&env);
+        let (client, signer) = setup(&env);
 
-        env.mock_all_auths();
+        client.bond(&signer, &2_000i128);
+        client.lock(&signer, &1u64);
+        assert!(client.bond_of(&signer).locked > 0);
 
-        let contract = SignerStakeContract;
-        contract.__constructor(
-            env.clone(),
-            admin,
-            token,
-            resolver.clone(),
-            1_000i128,
-            100,
-            100,
-            100,
-            100,
-            slash_recipient,
-        );
-
-        contract.bond(env.clone(), signer.clone(), 2_000i128);
-        contract.lock(env.clone(), signer.clone(), 1u64);
-
-        let bond = contract.bond_of(env.clone(), signer.clone());
-        assert!(bond.locked > 0);
-
-        contract.request_unbond(env.clone(), signer.clone(), 500i128);
-        env.ledger().set_timestamp(100);
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            contract.withdraw(env.clone(), signer.clone());
-        }));
-        assert!(result.is_err());
+        // Fully locked: unbonding (and so withdrawing) is refused up front.
+        assert!(client.try_request_unbond(&signer, &500i128).is_err());
     }
 }

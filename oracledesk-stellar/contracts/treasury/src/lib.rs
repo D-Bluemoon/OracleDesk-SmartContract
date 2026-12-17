@@ -39,6 +39,8 @@ const SPEC_DOMAIN: &[u8] = b"oracledesk:resolution-spec";
 const SPEC_V2_VERSION: u32 = 2;
 
 pub mod correlation;
+pub mod mode;
+pub use mode::ModeState;
 
 const DAY_SECONDS: u64 = 86_400;
 const BUMP_THRESHOLD: u32 = 30 * 17_280;
@@ -959,12 +961,6 @@ pub enum Error {
     NoPendingAdmin = 61,
     /// A proposed admin handover was not accepted within its `expires_at`.
     PendingAdminExpired = 62,
-    /// `agent_create_market_and_reveal` was given a malformed resolution
-    /// envelope or a rule outside the two primary modes (#64).
-    InvalidResolution = 68,
-    HoldingPeriod = 64,
-    EpochNotReady = 65,
-    EpochNotClosed = 66,
     // `agent_create_market_and_reveal` was given a malformed resolution
     // envelope or a rule outside the two primary modes (#64).
     InvalidResolution = 63,
@@ -982,30 +978,30 @@ pub enum Error {
     StaleMarks = 75,
     MarkBatchTooLarge = 76,
     // A delayed admin op was executed before `executable_at`.
-    OpNotReady = 77,
+    OpNotReady = 93,
     // A delayed admin op was executed after `expires_at`.
-    OpExpired = 78,
+    OpExpired = 94,
     // `execute_op` / `cancel_op` found nothing pending for the kind.
-    NoPendingOp = 79,
+    NoPendingOp = 95,
     // A sell in `Unwinding` executed below the market's exit floor (#150).
-    BelowExitFloor = 80,
+    BelowExitFloor = 96,
     // Exit floor outside `1..=10_000` bps.
-    InvalidExitFloor = 81,
+    InvalidExitFloor = 97,
     // `deposit_token` named a token market-core does not allow (#151).
-    CollateralNotAllowed = 82,
+    CollateralNotAllowed = 98,
     /// The treasury is in `Mode::Emergency`: only settlement, claiming existing
     /// withdrawal tickets and `emergency_withdraw` are open (#272).
-    EmergencyMode = 83,
+    EmergencyMode = 99,
     /// `resume_agents`: the realized window PnL has not recovered above
     /// `-max_drawdown` (reset the window or wait for old losses to expire) (#272).
-    NotRecovered = 84,
+    NotRecovered = 100,
     /// The market's resolution spec was never revealed to its resolver, or a
     /// resolver accepted `register_spec_v2` and stored nothing (#273).
-    SpecNotRevealed = 86,
+    SpecNotRevealed = 101,
     /// The market's spec kind is not in `allowed_specs` (#273).
-    SpecKindNotAllowed = 87,
+    SpecKindNotAllowed = 102,
     /// The market is `Disputed`: finalization is frozen (#273).
-    MarketDisputed = 88,
+    MarketDisputed = 103,
     /// A signer proposal is pending and the policy blocks buys then (#273).
     ProposalOpen = 89,
     /// Past `close_time + RESOLUTION_GRACE_SECS`: the market can already be voided (#273).
@@ -1014,9 +1010,6 @@ pub enum Error {
     TooCloseToClose = 91,
     /// A call to the resolver failed (#273).
     ResolverCallFailed = 92,
-    HoldingPeriod = 83,
-    EpochNotReady = 84,
-    EpochNotClosed = 85,
     MigrationInProgress = 83,
     MigrationNotReady = 84,
     IncompatibleSuccessor = 85,
@@ -1039,6 +1032,10 @@ pub enum Error {
     TooManyCores = 87,
     /// `sweep_retired` on a core that is not retired.
     CoreNotRetired = 88,
+    // Holding-period / epoch gates (renumbered past the published range).
+    HoldingPeriod = 104,
+    EpochNotReady = 105,
+    EpochNotClosed = 106,
 }
 
 #[contractevent]
@@ -3425,7 +3422,7 @@ impl Treasury {
     pub fn redeem(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
-        Self::settle_redeem(&env, &global.market_core, market_id)
+        Self::redeem_and_drain(&env, &global.market_core, market_id)
     }
 
     /// Claims the LP pool remainder for a market the treasury created
@@ -3446,7 +3443,7 @@ impl Treasury {
     ) -> Result<i128, Error> {
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::require_legacy(&env, &core)?;
-        Self::settle_redeem(&env, &core, market_id)
+        Self::redeem_and_drain(&env, &core, market_id)
     }
 
     /// `claim_pool_remainder` against a legacy market-core.
@@ -5124,14 +5121,14 @@ impl Treasury {
 
     /// `redeem` / `legacy_redeem`: the payout lands in idle, so queued
     /// withdrawals are paid in the same transaction (#277).
-    fn settle_redeem(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
+    fn redeem_and_drain(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
         let payout = Self::do_redeem(env, core, market_id)?;
         Self::drain_after_proceeds(env);
         Ok(payout)
     }
 
     /// `claim_pool_remainder` / `legacy_claim_pool_remainder`; drains like
-    /// `settle_redeem`.
+    /// `redeem_and_drain`.
     fn settle_claim(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
         let payout = Self::do_claim(env, core, market_id)?;
         Self::drain_after_proceeds(env);
