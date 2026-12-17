@@ -11,6 +11,8 @@ import { terminalTraceError } from "../../core/trace.js";
 export const TRACES = "traces";
 
 export interface PendingTrace {
+  /** Publishing agent. Each agent drains only its own traces (#349). */
+  agent?: string;
   marketId: bigint;
   action: string;
   traceHash: string;
@@ -21,19 +23,52 @@ export interface PendingTrace {
   status: "pending" | "published" | "rejected";
   rejection?: string;
   attempts: number;
+  /** Monotonic enqueue order (#349); the chain publisher drains oldest first. */
+  enqueuedAt?: number;
+  /** Chained publishes: the chain position and trace id it landed at. */
+  seq?: bigint;
+  /** Transient-failure backoff: not retried before this time (ms). */
+  nextAttemptAt?: number;
 }
 
-export function recordPendingTrace(ctx: TaskContext, t: Omit<PendingTrace, "status" | "attempts">): void {
-  ctx.state.set<PendingTrace>(TRACES, `${t.marketId}:${t.action}:${t.traceHash}`, { ...t, status: "pending", attempts: 0 });
+export const traceKey = (t: Pick<PendingTrace, "marketId" | "action" | "traceHash">) => `${t.marketId}:${t.action}:${t.traceHash}`;
+
+/**
+ * The single enqueue point for every agent trace. A trace hash already queued
+ * (in any state) is not queued again: publishing it twice would extend the
+ * chain with a duplicate.
+ */
+export function recordPendingTrace(ctx: TaskContext, t: Omit<PendingTrace, "status" | "attempts" | "enqueuedAt">): void {
+  let last = 0;
+  for (const [, e] of ctx.state.entries<PendingTrace>(TRACES)) {
+    if (e.traceHash === t.traceHash) return;
+    last = Math.max(last, e.enqueuedAt ?? 0);
+  }
+  ctx.state.set<PendingTrace>(TRACES, traceKey(t), { ...t, status: "pending", attempts: 0, enqueuedAt: Math.max(ctx.now?.() ?? 0, last + 1) });
 }
 
+/** An entry `agent` may publish. Entries from before #349 carry no agent. */
+export const ownedBy = (agent: string) => (t: PendingTrace) => t.agent === undefined || t.agent === agent;
+
+/** Pending entries `agent` may publish, oldest first. */
+export function pendingTraces(ctx: TaskContext, agent: string): Array<[string, PendingTrace]> {
+  const mine = ownedBy(agent);
+  return ctx.state
+    .entries<PendingTrace>(TRACES)
+    .filter(([, t]) => t.status === "pending" && mine(t))
+    .sort(([, a], [, b]) => (a.enqueuedAt ?? 0) - (b.enqueuedAt ?? 0));
+}
+
+/** Legacy (unchained) publishing. `only` restricts which entries it handles. */
 export async function publishPendingTraces(
   adapter: Pick<StellarAdapter, "agent" | "publishTrace">
     & Partial<Pick<StellarAdapter, "publishDecisionTrace">>,
   ctx: TaskContext,
+  only: (t: PendingTrace) => boolean = () => true,
 ): Promise<void> {
+  const mine = ownedBy(adapter.agent);
   for (const [key, t] of ctx.state.entries<PendingTrace>(TRACES)) {
-    if (t.status !== "pending" || ctx.signal.aborted) continue;
+    if (t.status !== "pending" || ctx.signal.aborted || !only(t) || !mine(t)) continue;
     try {
       if (t.decisionHash && typeof adapter.publishDecisionTrace !== "function") {
         throw new Error("adapter cannot publish decision traces");

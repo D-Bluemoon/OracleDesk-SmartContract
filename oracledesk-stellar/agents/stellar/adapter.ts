@@ -197,6 +197,25 @@ export type LiveResult<T> = { dryRun: false; value: T; fee?: FeeReport; /** Hash
 
 export type AdapterResult<T> = DryRunResult | LiveResult<T>;
 
+/** An agent's on-chain hash-chain head (#52). */
+export interface ChainHeadRead {
+  seq: bigint;
+  headHash: Buffer;
+  headTraceId?: bigint;
+}
+
+/** One chained trace, as `audit chain` reads it. */
+export interface ChainEntryRead {
+  traceId: bigint;
+  seq: bigint;
+  marketId: bigint;
+  action: TraceActionType;
+  traceHash: Buffer;
+  /** `undefined` for an unchained (legacy) trace. */
+  prevTraceHash?: Buffer;
+  signature?: { publicKey: Buffer; signature: Buffer };
+}
+
 export type Side = "Yes" | "No";
 
 export type TradeStatusRead = {
@@ -1582,6 +1601,102 @@ export class StellarAdapter {
       call,
       (client, options) => client.publish_trace_signed(call as Parameters<TypedReasoningRegistryClient["publish_trace_signed"]>[0], options),
     );
+  }
+
+  /** `publish_chained_trace` (#52): extends the agent's hash chain at `expected_seq`. */
+  async publishChainedTrace(args: {
+    agent: string;
+    market_id: bigint;
+    action: TraceActionType | string;
+    trace_hash: Buffer;
+    ipfs_cid: string;
+    expected_seq: bigint;
+    prev_trace_hash: Buffer;
+  }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry",
+      "@oracledesk/bindings-reasoning-registry",
+      "publish_chained_trace",
+      call,
+      // The bindings return AssembledTransaction<Result<T>>; run() unwraps it (same as every wrapper here).
+      (client, options) => client.publish_chained_trace(call as Parameters<TypedReasoningRegistryClient["publish_chained_trace"]>[0], options) as never,
+    );
+  }
+
+  /** `publish_chained_trace_signed` (#52 + #53): a chained trace with an Ed25519 attestation. */
+  async publishChainedTraceSigned(args: {
+    agent: string;
+    market_id: bigint;
+    action: TraceActionType | string;
+    trace_hash: Buffer;
+    ipfs_cid: string;
+    expected_seq: bigint;
+    prev_trace_hash: Buffer;
+    signing_key: Buffer;
+    signature: Buffer;
+  }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry",
+      "@oracledesk/bindings-reasoning-registry",
+      "publish_chained_trace_signed",
+      call,
+      (client, options) =>
+        client.publish_chained_trace_signed(call as Parameters<TypedReasoningRegistryClient["publish_chained_trace_signed"]>[0], options) as never,
+    );
+  }
+
+  /** `agent_chain_head(agent)`: a simulation read, so it works in dry-run too. Genesis is seq 0 and an all-zero hash. */
+  async agentChainHead(agent = this.agent): Promise<ChainHeadRead> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const head = (await client.agent_chain_head({ agent })).result as { seq: bigint | number; head_hash: Buffer; head_trace_id?: bigint | number | null };
+    return {
+      seq: BigInt(head.seq),
+      headHash: Buffer.from(head.head_hash),
+      ...(head.head_trace_id === undefined || head.head_trace_id === null ? {} : { headTraceId: BigInt(head.head_trace_id) }),
+    };
+  }
+
+  /** Raw Ed25519 public keys currently bound to `agent` (#53). */
+  async getSigningKeys(agent = this.agent): Promise<Buffer[]> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return ((await client.get_signing_keys({ agent })).result as Buffer[]).map((k) => Buffer.from(k));
+  }
+
+  /**
+   * One link of `agent`'s chain, for offline audit: the trace at `seq`, its
+   * chain link and its attestation (if it was published signed).
+   */
+  async chainEntryAt(agent: string, seq: bigint): Promise<ChainEntryRead> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const traceId = BigInt(unwrapContractResult("agent_chain_trace_at", (await client.agent_chain_trace_at({ agent, seq })).result) as unknown as bigint);
+    const trace = unwrapContractResult("get_trace", (await client.get_trace({ trace_id: traceId })).result) as unknown as {
+      market_id: bigint;
+      action: TraceActionType;
+      trace_hash: Buffer;
+    };
+    const link = (await client.get_trace_link({ trace_id: traceId })).result as { seq: bigint; prev_trace_hash: Buffer } | undefined;
+    const sig = (await client.get_trace_signature({ trace_id: traceId })).result as [Buffer, Buffer] | undefined;
+    return {
+      traceId,
+      seq: link ? BigInt(link.seq) : seq,
+      marketId: BigInt(trace.market_id),
+      action: trace.action,
+      traceHash: Buffer.from(trace.trace_hash),
+      prevTraceHash: link ? Buffer.from(link.prev_trace_hash) : undefined,
+      signature: sig ? { publicKey: Buffer.from(sig[0]), signature: Buffer.from(sig[1]) } : undefined,
+    };
+  }
+
+  get registryId(): string {
+    return this.opts.deployments.contracts.reasoning_registry;
+  }
+
+  get networkPassphrase(): string {
+    return this.opts.networkPassphrase;
   }
 
   /**
