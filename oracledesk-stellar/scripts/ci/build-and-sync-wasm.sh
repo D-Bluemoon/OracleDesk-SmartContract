@@ -12,7 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 fingerprint() {
   jq -r '.artifacts[].copies[] | .destination, .pin_file' scripts/wasm-sync-manifest.json |
-    xargs cat 2>/dev/null | sha256sum
+    { xargs cat 2>/dev/null || true; } | sha256sum # a copy may not exist yet
 }
 
 for pass in 1 2 3 4 5 6; do
