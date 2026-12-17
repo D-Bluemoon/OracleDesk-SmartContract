@@ -1,0 +1,42 @@
+{
+  "name": "exit-policy",
+  "steps": 300,
+  "stepSeconds": 600,
+  "feeBps": 100,
+  "protocolShareBps": 10000,
+  "markets": { "initial": 5, "seed": "10000000000", "closeInSteps": 288, "lpPriceNoiseBps": 800 },
+  "outcome": { "kind": "drift", "p0": { "min": 0.2, "max": 0.8 }, "sigma": 0.02, "voidRate": 0.05 },
+  "policy": "sandwich",
+  "agents": [
+    { "type": "noise", "id": "noise", "count": 10, "balance": "100000000000", "activity": 0.2, "minTrade": "10000000", "maxTrade": "200000000", "sellProb": 0.3 },
+    { "type": "informed", "id": "informed", "count": 2, "balance": "100000000000", "activity": 0.3, "noiseBps": 150, "minEdgeBps": 300, "tradeSize": "200000000" },
+    { "type": "sandwicher", "id": "sandwich", "balance": "100000000000", "minVictim": "100000000", "frontSize": "300000000" },
+    {
+      "type": "oracledesk-trader",
+      "id": "od",
+      "signalNoiseBps": 300,
+      "minEdgeBps": 300,
+      "tradeSize": "500000000",
+      "sizing": "fixed",
+      "slippageBps": 50,
+      "treasury": { "balance": "100000000000", "maxTrade": "1000000000", "maxMarket": "5000000000", "maxDaily": "20000000000" },
+      "exit": {
+        "enabled": "$exit",
+        "takeProfitBps": 2500,
+        "stopLossBps": 2000,
+        "reversalBps": 300,
+        "preCloseSecs": 1800,
+        "preCloseKeepBps": 5000,
+        "hysteresisBps": 200,
+        "cooldownSecs": 600,
+        "impactMarginBps": 50,
+        "minExit": "1000000",
+        "limitToleranceBps": 200,
+        "uncertaintyBps": 300,
+        "maxImpactBps": 500,
+        "maxSlippageBps": 100
+      }
+    }
+  ],
+  "sweep": { "param": "exit", "values": [false, true] }
+}

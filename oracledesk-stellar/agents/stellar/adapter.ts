@@ -1163,6 +1163,48 @@ export class StellarAdapter {
     return { ...this.opts.deployments.contracts };
   }
 
+  /**
+   * Treasury `PricePolicy` (#342): the bounds `do_agent_sell` enforces, read
+   * once per trader tick so exits are sized inside them.
+   */
+  async pricePolicy(): Promise<{
+    maxBuyPriceBps: bigint;
+    minSellPriceBps: bigint;
+    maxImpactBps: bigint;
+    maxSlippageBps: bigint;
+  }> {
+    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const p = (await client.get_price_policy()).result as {
+      max_buy_price_bps: number | bigint;
+      min_sell_price_bps: number | bigint;
+      max_impact_bps: number | bigint;
+      max_slippage_bps: number | bigint;
+    };
+    return {
+      maxBuyPriceBps: BigInt(p.max_buy_price_bps),
+      minSellPriceBps: BigInt(p.min_sell_price_bps),
+      maxImpactBps: BigInt(p.max_impact_bps),
+      maxSlippageBps: BigInt(p.max_slippage_bps),
+    };
+  }
+
+  /**
+   * Market ids the treasury holds open positions in (`open_market_at`, #342),
+   * for this deployment's market-core. Includes markets already filtered
+   * out of `tradableMarkets` for being close to `close_time`.
+   */
+  async openMarkets(): Promise<bigint[]> {
+    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const count = Number((await client.open_market_count()).result);
+    const core = this.opts.deployments.contracts.market_core;
+    const ids: bigint[] = [];
+    for (let i = 0; i < count; i++) {
+      const entry = (await client.open_market_at({ i })).result as { core: string; market_id: bigint | number } | undefined;
+      if (entry && String(entry.core) === core) ids.push(BigInt(entry.market_id));
+    }
+    return ids;
+  }
+
   /** The treasury's YES/NO shares in `marketId` (zero when it holds none). */
   async treasuryPosition(marketId: bigint): Promise<{ yes: bigint; no: bigint }> {
     const client = await this.client<TypedMarketCoreClient>("market_core", "@oracledesk/bindings-market-core");

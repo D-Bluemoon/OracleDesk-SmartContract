@@ -22,6 +22,8 @@ import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { openingsAllowed } from "./mode.js";
 import { publishPendingTraces, recordPendingTrace } from "./traces.js";
+import type { ExitParams, ExitSizingParams } from "../../core/exit.js";
+import { exitPass, inExitCooldown, recordBuyFill } from "./trader-exit.js";
 
 export interface TraderRiskInput {
   marketId: bigint;
@@ -54,11 +56,24 @@ export interface TraderCandidate {
   caps?: CapsView;
   setsMinted?: bigint;
   inventory?: Inventory;
+  /** Market-core TWAP of the YES price (bps), used for an approximate cost basis (#342). */
+  twapYesBps?: number;
+}
+
+/** #342 exit policy wiring; absent (the default) means hold to resolution. */
+export interface TraderExitDeps {
+  /** Every market the treasury holds a position in, near-close ones included. */
+  heldCandidates: () => Promise<TraderCandidate[]>;
+  params: ExitParams;
+  sizing: ExitSizingParams;
+  /** Backoff after a treasury policy rejection, seconds. */
+  backoffSecs?: number;
 }
 
 export interface TraderDeps {
   adapter: Pick<StellarAdapter, "mode" | "agent" | "quoteBuy" | "agentBuyV2" | "publishTrace" | "publishDecisionTrace" | "agentBuyTraced">
-    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>;
+    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>
+    & Partial<Pick<StellarAdapter, "agentSellV2" | "quoteSell" | "pricePolicy" | "openMarkets">>;
   traceStore: TraceStore;
   candidates: () => Promise<TraderCandidate[]>;
   /** This deployment's treasury contract id (creator of our own markets). */
@@ -81,6 +96,7 @@ export interface TraderDeps {
    */
   dueDiligence?: (marketId: bigint) => Promise<DueDiligenceVerdict>;
   riskCheck?: TraderRiskCheck;
+  exit?: TraderExitDeps;
 }
 
 export const TRADES = "trader.trades";
@@ -100,6 +116,24 @@ export async function fixtureCandidates(nowSecs: number): Promise<TraderCandidat
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
   if (live) await publishPendingTraces(deps.adapter, ctx);
+  // Exits first (#342), and before the openings gate: a drawdown-paused
+  // treasury still accepts sells, so de-risking must not wait for Normal.
+  const exited = deps.exit
+    ? await exitPass(
+        {
+          adapter: deps.adapter,
+          traceStore: deps.traceStore,
+          heldCandidates: deps.exit.heldCandidates,
+          params: deps.exit.params,
+          sizing: deps.exit.sizing,
+          kelly: deps.sizingParams,
+          uncertaintyBps: deps.uncertaintyBps,
+          backoffSecs: deps.exit.backoffSecs,
+          nowSecs: deps.nowSecs,
+        },
+        ctx,
+      )
+    : new Set<number>();
   // The trader only opens exposure: skip the whole tick unless the treasury is Normal.
   if (!(await openingsAllowed(deps.adapter, ctx, "TRADER"))) return;
   const candidates = await deps.candidates();
@@ -107,6 +141,12 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
   for (const c of candidates) {
     if (ctx.signal.aborted) return;
     const { market, fairValueBps } = c;
+    if (exited.has(market.marketId) ||
+        (deps.exit && inExitCooldown(ctx, market.marketId, deps.nowSecs(), deps.exit.params.cooldownSecs))) {
+      // Anti-churn: never buy back into a market we just reduced.
+      ctx.log.info("TRADER_SKIP_RECENT_EXIT", { market: market.marketId });
+      continue;
+    }
     const directional = c.inventory && ((c.inventory.delta > 0n && fairValueBps > market.yesBps) ||
       (c.inventory.delta < 0n && fairValueBps < market.yesBps));
     if (c.inventory && directional && deps.inventoryMaxDeltaBps !== undefined &&
@@ -296,6 +336,9 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       ctx.log.info("TRADER_BUY", { result });
       if (result.dryRun) return;
       ctx.state.set(TRADES, key, { status: "done", shares: result.value, traceId, at: ctx.now() });
+      if (deps.exit && typeof result.value === "bigint") {
+        recordBuyFill(ctx, market.marketId, decision.outcome!, result.value, collateralIn);
+      }
     });
   }
 }

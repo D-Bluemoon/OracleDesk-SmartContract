@@ -136,6 +136,15 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `LEASE_TTL_MS` / `LEASE_HEARTBEAT_MS` | 60000 / 10000 | staleness threshold / heartbeat period |
 | `MAKER_INTERVAL_MS` / `MAKER_JITTER_MS` | 300000 / 15000 | maker schedule |
 | `TRADER_INTERVAL_MS` / `TRADER_JITTER_MS` | 60000 / 5000 | trader schedule |
+| `EXIT_ENABLED` | `0` | enables the trader's exit pass (see [Trader exits](#trader-exits)); off by default, see the simulation result |
+| `EXIT_TAKE_PROFIT_BPS` / `EXIT_STOP_LOSS_BPS` | 2500 / 2000 | exit value vs cost basis that takes profit / stops out |
+| `EXIT_REVERSAL_BPS` | 300 | edge reversal: held side's fair value + uncertainty this far below the price |
+| `EXIT_PRECLOSE_SECS` / `EXIT_PRECLOSE_KEEP_BPS` | 1800 / 5000 | pre-close window and the fraction of the position kept through it |
+| `EXIT_HYSTERESIS_BPS` | 200 | a stop-loss also needs the belief this far below the entry price |
+| `EXIT_COOLDOWN_SECS` | 600 | no second exit, and no re-entry, in a market for this long |
+| `EXIT_IMPACT_MARGIN_BPS` | 50 | exits move the price by at most the treasury `max_impact_bps` minus this |
+| `EXIT_MIN_STROOPS` | 1000000 | an impact-clamped exit smaller than this waits for the next tick |
+| `EXIT_LIMIT_TOLERANCE_BPS` | 200 | `limit_price_bps` = min(fair − this, the sale's average price) |
 | `SHUTDOWN_GRACE_MS` | 30000 | how long shutdown waits for in-flight work |
 | `BACKOFF_BASE_MS` / `BACKOFF_MAX_MS` | 1000 / 300000 | per-task failure backoff |
 | `MAX_CONSECUTIVE_FAILURES` | 8 | consecutive failures of one task that open the circuit |
@@ -173,6 +182,45 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `VOL_HISTORY_SLOTS` | 96 | feed records read for volatility |
 | `VOL_HYBRID_FEED_FAILURE_BPS` | 200 | hybrid markets: probability the price leg fails and signers decide |
 | `VOL_CALIBRATION_REPORT` / `VOL_CALIBRATION_REPORT_HASH` | | report from `bin/calibrate-volatility.ts` and its sha256 |
+
+## Trader exits
+
+Before #342 the trader bought and held every position to resolution. With
+`EXIT_ENABLED=1` each trader tick first runs an exit pass
+(`runtime/tasks/trader-exit.ts`) over every open market the treasury holds,
+including markets inside the buy-side close window, and only then the buy
+pass (which is skipped while `openingsAllowed` is false; exits are not).
+
+- **Rules** (`core/exit.ts`, `evaluateExit`, pure): cooldown, then pre-close
+  (reduce to `EXIT_PRECLOSE_KEEP_BPS` of the position), take-profit, stop-loss
+  (needs both the PnL threshold *and* the belief below the entry price by
+  `EXIT_HYSTERESIS_BPS`, so noise alone never stops out), and edge reversal
+  (sized by `sizeSell`'s Kelly rebalancing). PnL uses the *exit value*, the
+  collateral the curve actually returns for the shares, fee included, never
+  the mid price.
+- **Sizing** (`sizeExit`): the share count is binary-searched down until the
+  sale moves the price by at most `max_impact_bps − EXIT_IMPACT_MARGIN_BPS`
+  (read from the treasury's `get_price_policy`), never more than held;
+  `max_shares_in` is the quote plus the policy slippage, capped at the shares
+  held. An exit clamped below `EXIT_MIN_STROOPS` waits, which unwinds a large
+  position over several ticks.
+- **Cost basis** is kept per market in state (`positions`), updated on
+  confirmed buys and sells. A position with no record (for example after a
+  state reset) is reconciled from the TWAP or spot price and flagged
+  `approx`.
+- **Traces:** every exit publishes a `sell` trace (rule, PnL, exit value,
+  limit) before `agent_sell_v2` is submitted, and stays pending until pinned,
+  like buys.
+- **Soft rejections:** `PriceOutOfBand`, `PriceImpactExceeded`,
+  `SlippageExceeded`, `MarketCoreSlippageExceeded` and `Paused` log
+  `TRADER_EXIT_REJECTED`, back the market off and do not fail the task;
+  anything else propagates to the runtime's backoff.
+- At most one exit per market per tick, and no buy in a market that exited
+  this tick or is in its cooldown (`TRADER_SKIP_RECENT_EXIT`).
+
+The exit policy is **off by default**: in the simulator it lowers PnL
+variance but loses money on average against holding (see
+[simulation.md, experiment D](simulation.md#d-trader-exit-policy-hold-vs-exit)).
 
 ## Fair value for price markets
 
