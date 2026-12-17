@@ -91,7 +91,8 @@ export interface ArbChain {
   buy(a: { marketId: bigint; outcome: Side; collateralIn: bigint; minSharesOut: bigint }): Promise<bigint>;
   /** agent_sell; resolves to the shares sold. */
   sell(a: { marketId: bigint; outcome: Side; collateralOut: bigint; maxSharesIn: bigint }): Promise<bigint>;
-  publishTrace(a: { marketId: bigint; traceHash: string; cid: string }): Promise<void>;
+  /** Queues the plan trace. `action` is the last leg's real direction. */
+  publishTrace(a: { marketId: bigint; action: "buy" | "sell"; traceHash: string; cid: string }): Promise<void>;
 }
 
 export interface ExecutorDeps {
@@ -287,10 +288,12 @@ class Run {
   async finish(): Promise<ArbResult> {
     const status = this.result.status;
     if (status === "completed" || status === "unwound") {
+      // An unwind ends with a sell; a completed plan's legs are buys.
+      const action = status === "unwound" ? "sell" : "buy";
       const built = buildTrace({
         agent: "trader",
         marketId: Number(this.plan.legs[0].marketId),
-        action: "buy",
+        action,
         reasoning: `arbitrage ${this.plan.relationType} ${this.plan.relationId}: ${status}${this.result.reason ? ` (${this.result.reason})` : ""}`,
         inputs: {
           relation: { id: this.plan.relationId, type: this.plan.relationType },
@@ -302,7 +305,7 @@ class Run {
       });
       try {
         const { cid } = await this.d.traceStore.put(built.hash, built.json);
-        await this.d.chain.publishTrace({ marketId: this.plan.legs[0].marketId, traceHash: built.hash, cid });
+        await this.d.chain.publishTrace({ marketId: this.plan.legs[0].marketId, action, traceHash: built.hash, cid });
         this.journal("trace:published", { traceHash: built.hash, cid });
       } catch (err) {
         // The legs are settled either way; a failed trace is reported, not retried here.

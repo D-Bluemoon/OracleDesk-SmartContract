@@ -162,6 +162,10 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `WATCHER_VERDICTS_FILE` | `./watcher-verdicts.json` | operator verdicts for the manual source |
 | `WATCHER_IPFS_GATEWAY` | | gateway used to fetch metadata and evidence traces (`local://` URIs need none) |
 | `TRACE_STORE` | `local` dry-run / `ipfs` live | store selected by `createTraceStore`; live refuses `local` without the override below |
+| `TRACE_CHAIN_MODE` | `legacy` | `legacy` or `chained`; see [Chained and signed traces](#chained-and-signed-traces-349). Switching an agent to `chained` cannot be undone |
+| `TRACE_SIGNING_SECRET` | | dedicated `S...` key that signs trace attestations locally. Refused if it equals `AGENT_SECRET_KEY` |
+| `TRACE_SIGNER_URL` / `TRACE_SIGNER_PUBKEY` | | remote trace signer and its public key (`G...` or hex); use instead of `TRACE_SIGNING_SECRET`, not with it |
+| `TRACE_PUBLISH_BATCH` | 10 | most chained traces published per drain (1–100) |
 | `ALLOW_LOCAL_TRACE_STORE` | `0` | set to `1` to deliberately publish `local://` CIDs in live mode |
 | `IPFS_KUBO_API_URL` / `IPFS_KUBO_AUTH` | | raw-leaf `/api/v0/add` provider used for uploads and re-pins |
 | `IPFS_PINNING_ENDPOINT` / `IPFS_PINNING_TOKEN` / `IPFS_PINNING_ORIGINS` | | optional Pinning Service API provider; needs a serving origin |
@@ -366,6 +370,64 @@ counts as success: nothing is spent and their dispute is followed.
 registered with the reasoning registry (`register_agent`), because the trace is
 published before the dispute. It never acts as an escalation member and does
 not change bond economics.
+
+## Chained and signed traces (#349)
+
+With `TRACE_CHAIN_MODE=chained`, the maker, trader, inventory, watcher and
+arbitrage tasks publish every trace with `publish_chained_trace_signed`. Each
+trace names the one before it and carries an Ed25519 attestation, so a reader
+can detect a dropped, reordered or forged decision without trusting the
+registry admin.
+
+**Queue.** `recordPendingTrace` is the only way to enqueue a trace. It ignores a
+trace hash that is already queued and stamps a monotonic `enqueuedAt`.
+`publishChain` drains the publishing agent's own traces, oldest first. Agents
+with different addresses have separate chains and separate state.
+
+**Recovery.** The chain head is stored under `traceChain` by agent address and
+flushed after every submission. If the process dies between a submission and
+that flush, the next publish fails with `ChainHeadMismatch`. The publisher then
+reads `agent_chain_head`. If the head hash is a pending trace's hash, that trace
+already landed and is marked published. Otherwise the publisher adopts the
+on-chain head and retries once.
+
+**Failures.** A trace that fails registry validation (for example `EmptyCid`,
+`CidTooLong` or `UnknownMarket`) is marked `rejected`. It used no sequence
+number, so later traces continue. Any other error leaves the trace pending with
+exponential backoff and stops the drain, which keeps the order. The trader does
+not buy while its trace is unpublished.
+
+**Signing key.** The trace key is separate from the transaction key. Both the
+local and the remote signer refuse any message that is not a well-formed
+`oracledesk-trace-v1` attestation. The remote signer receives
+`POST {"message": "<hex>"}` and answers `{"signature": "<hex>"}`; the signature
+is verified locally before use.
+
+**Switching an agent over.**
+
+1. Check that the deployed registry has `agent_chain_head`. An older deployment
+   has to be upgraded first; until then it only works in `legacy` mode.
+2. Bind the trace key to the agent with `add_signing_key`.
+3. Set `TRACE_CHAIN_MODE=chained` and one of the two signer options.
+4. Restart. `agentd` in live mode refuses to start if the key is not bound, and
+   logs `TRACE_CHAIN_ENABLED` when it is.
+
+After the first chained trace the registry refuses unchained ones from that
+agent, so going back to `legacy` also stops `agentd` at startup. Dry-run never
+signs or submits; it logs `TRACE_CHAIN_DRY_RUN` with the sequence number it
+would have used.
+
+**Decision traces.** The registry has no entrypoint that takes a decision hash,
+chained or not. In chained mode the trader's buy traces are chained and signed
+like any other, and the decision hash stays in local state.
+
+**Audit.** This walks an agent's chain from genesis and checks every link and
+signature locally. It exits 1 if a link is broken, a signature is invalid or a
+trace is unsigned:
+
+```bash
+npx tsx bin/audit.ts chain <agent-address>
+```
 
 ## Trace availability (#325)
 

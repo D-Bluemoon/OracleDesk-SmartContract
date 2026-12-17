@@ -312,6 +312,12 @@ export const EnvSchema = z.object({
   RESTORE_MAX_FEE_STROOPS: stroopsField(DEFAULT_RESTORE_MAX_FEE, 0n),
   RESTORE_DAILY_BUDGET_STROOPS: stroopsField(DEFAULT_RESTORE_DAILY_BUDGET, 0n),
   RESTORE_MAX_RETRIES: intField(DEFAULT_RESTORE_MAX_RETRIES, 0, 10),
+  // #349: chained + signed trace publishing. Legacy until a key is bound.
+  TRACE_CHAIN_MODE: z.enum(["legacy", "chained"], { error: (i) => `must be legacy or chained, got ${JSON.stringify(i.input)}` }).default("legacy"),
+  TRACE_SIGNING_SECRET: z.string().min(1).optional(),
+  TRACE_SIGNER_URL: z.string().url().optional(),
+  TRACE_SIGNER_PUBKEY: z.string().min(1).optional(),
+  TRACE_PUBLISH_BATCH: intField(10, 1, 100),
   ...FEE_ENV_FIELDS,
   USDC_CONTRACT_ID: contractIdField,
   MARKET_CORE_CONTRACT_ID: contractIdField,
@@ -571,6 +577,15 @@ export interface RestoreConfig {
   maxRetries: number;
 }
 
+/** Chained, signed trace publishing (#349). Secrets are never printed. */
+export interface TraceChainSettings {
+  mode: "legacy" | "chained";
+  signingSecret?: string;
+  signerUrl?: string;
+  signerPubkey?: string;
+  batch: number;
+}
+
 /** Cross-market arbitrage (#108); off unless ARB_ENABLED. */
 export interface ArbConfig {
   enabled: boolean;
@@ -604,6 +619,7 @@ export interface Tunables {
   watcher: WatcherConfig;
   arb: ArbConfig;
   restore: RestoreConfig;
+  traceChain: TraceChainSettings;
   /** Runtime knobs (lease, state file, backoff, trace store selection) still
    * read by runtime/wiring.ts. Never printed: it may hold secrets. */
   env: NodeJS.ProcessEnv;
@@ -734,8 +750,34 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
       dailyBudgetStroops: e.RESTORE_DAILY_BUDGET_STROOPS,
       maxRetries: e.RESTORE_MAX_RETRIES!,
     },
+    traceChain: {
+      mode: e.TRACE_CHAIN_MODE,
+      signingSecret: e.TRACE_SIGNING_SECRET,
+      signerUrl: e.TRACE_SIGNER_URL,
+      signerPubkey: e.TRACE_SIGNER_PUBKEY,
+      batch: e.TRACE_PUBLISH_BATCH!,
+    },
     env,
   };
+}
+
+/** #349: chained mode needs exactly one trace signer, separate from the transaction key. */
+export function traceChainIssues(e: Pick<ParsedEnv, "TRACE_CHAIN_MODE" | "TRACE_SIGNING_SECRET" | "TRACE_SIGNER_URL" | "TRACE_SIGNER_PUBKEY" | "AGENT_SECRET_KEY">): string[] {
+  const issues: string[] = [];
+  const local = e.TRACE_SIGNING_SECRET !== undefined;
+  const remote = e.TRACE_SIGNER_URL !== undefined || e.TRACE_SIGNER_PUBKEY !== undefined;
+  if (local && remote) issues.push("set either TRACE_SIGNING_SECRET or TRACE_SIGNER_URL + TRACE_SIGNER_PUBKEY, not both");
+  if (remote && (e.TRACE_SIGNER_URL === undefined || e.TRACE_SIGNER_PUBKEY === undefined)) {
+    issues.push("TRACE_SIGNER_URL and TRACE_SIGNER_PUBKEY must be set together");
+  }
+  if (local) {
+    if (!StrKey.isValidEd25519SecretSeed(e.TRACE_SIGNING_SECRET!)) issues.push("TRACE_SIGNING_SECRET is not a valid S... secret");
+    else if (e.TRACE_SIGNING_SECRET === e.AGENT_SECRET_KEY) issues.push("TRACE_SIGNING_SECRET must be a dedicated key, not AGENT_SECRET_KEY");
+  }
+  if (e.TRACE_CHAIN_MODE === "chained" && !local && !remote) {
+    issues.push("TRACE_CHAIN_MODE=chained needs TRACE_SIGNING_SECRET or TRACE_SIGNER_URL + TRACE_SIGNER_PUBKEY");
+  }
+  return issues;
 }
 
 /** Every unmet mainnet condition, empty when mainnet is fully opted into. */
@@ -770,6 +812,7 @@ export async function loadAgentConfig(o: LoadAgentConfigOptions): Promise<AgentC
   }
   if (offline && mode === "live") issues.push("--offline is only allowed in dry-run: live mode must verify the network first");
   if ((e.ARB_ENABLED === "1" || e.ARB_ENABLED === "true") && !e.ARB_RELATIONS_FILE) issues.push("ARB_ENABLED needs ARB_RELATIONS_FILE");
+  issues.push(...traceChainIssues(e));
   // #331: live trading uses estimator output only; a static fair value would
   // trade every market at one made-up probability.
   if (mode === "live" && e.FAIR_VALUE_BPS !== undefined) {
@@ -919,7 +962,7 @@ async function verifyNetwork(cfg: AgentConfig, probe: NetworkProbe, log: (m: str
 /** A printable copy of the config. The secret becomes its public key; the raw
  * environment is dropped entirely. */
 export function describeConfig(cfg: AgentConfig): Record<string, unknown> {
-  const { env: _env, agentSecret, fee, trading, maker, inventory, events, watcher, arb, restore, ...rest } = cfg;
+  const { env: _env, agentSecret, fee, trading, maker, inventory, events, watcher, arb, restore, traceChain, ...rest } = cfg;
   const { feePayerSecret, ...feeRest } = fee;
   const strings = (o: object) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "bigint" ? v.toString() : v]));
   const printableFee = {
@@ -942,6 +985,15 @@ export function describeConfig(cfg: AgentConfig): Record<string, unknown> {
       maxRetries: restore.maxRetries,
     },
     agentSecret: agentSecret ? { publicKey: Keypair.fromSecret(agentSecret).publicKey(), redacted: true } : null,
+    traceChain: {
+      mode: traceChain.mode,
+      batch: traceChain.batch,
+      signer: traceChain.signingSecret
+        ? { publicKey: Keypair.fromSecret(traceChain.signingSecret).publicKey(), redacted: true }
+        : traceChain.signerUrl
+          ? { url: traceChain.signerUrl, publicKey: traceChain.signerPubkey }
+          : null,
+    },
     trading: {
       ...trading,
       tradeSizeStroops: trading.tradeSizeStroops.toString(),

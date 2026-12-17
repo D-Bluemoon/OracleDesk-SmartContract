@@ -47,6 +47,7 @@ import { traderTask } from "../runtime/tasks/trader.js";
 import { inventoryTask } from "../runtime/tasks/inventory.js";
 import type { StellarAdapter } from "../stellar/adapter.js";
 import { watcherTask } from "../runtime/tasks/watcher.js";
+import { ensureTraceChainReady, TraceChainConfigError } from "../runtime/tasks/trace-chain.js";
 import { loadAgentConfig } from "../core/config.js";
 import {
   availabilityDeps,
@@ -58,6 +59,7 @@ import {
   makerDeps,
   runtimeOptions,
   sharedTraceStore,
+  traceChainFor,
   traderDeps,
   traderRiskCheck,
   watcherDeps,
@@ -130,12 +132,29 @@ function defaultFactories(
   /** One store for the whole process: every published CID is one this task can re-pin. */
   const storeFor = (cfg: Awaited<ReturnType<typeof loadAgentConfig>>): TraceStore =>
     (scope.traceStore ??= sharedTraceStore(cfg, undefined));
+  /**
+   * #349: before a live task publishes, legacy mode must not face an agent
+   * that already chains, and chained mode needs a signer bound on-chain.
+   * Checked once per agent address.
+   */
+  const checkedChains = new Set<string>();
+  const traceChainReady = async (cfg: Awaited<ReturnType<typeof loadAgentConfig>>, adapter: StellarAdapter): Promise<void> => {
+    if (cfg.mode !== "live" || checkedChains.has(adapter.agent)) return;
+    try {
+      await ensureTraceChainReady(adapter, traceChainFor(cfg), jsonLogger());
+    } catch (err) {
+      if (err instanceof TraceChainConfigError) throw new ConfigError(err.message);
+      throw err;
+    }
+    checkedChains.add(adapter.agent);
+  };
   return {
     maker: async (env) => {
       const cfg = await loadAgentConfig({ role: "maker", env, argv: [] });
       scope.treasury = cfg.deployments.contracts.treasury;
       const adapter = buildAdapter(cfg, sendGuard);
       scope.adapter ??= adapter;
+      await traceChainReady(cfg, adapter);
       return makerTask(makerDeps(cfg, adapter, cfg.deployments, storeFor(cfg)), {
         intervalMs: intEnv(env, "MAKER_INTERVAL_MS", 5 * 60_000),
         jitterMs: intEnv(env, "MAKER_JITTER_MS", 15_000),
@@ -146,6 +165,7 @@ function defaultFactories(
       scope.treasury = cfg.deployments.contracts.treasury;
       const adapter = buildAdapter(cfg, sendGuard);
       scope.adapter ??= adapter;
+      await traceChainReady(cfg, adapter);
       return traderTask(traderDeps(cfg, adapter, cfg.deployments, () => Math.floor(Date.now() / 1000), undefined, traderRiskCheck(adapter), storeFor(cfg)), {
         intervalMs: intEnv(env, "TRADER_INTERVAL_MS", 60_000),
         jitterMs: intEnv(env, "TRADER_JITTER_MS", 5_000),
@@ -156,6 +176,7 @@ function defaultFactories(
       scope.treasury = cfg.deployments.contracts.treasury;
       const adapter = buildAdapter(cfg, sendGuard);
       scope.adapter ??= adapter;
+      await traceChainReady(cfg, adapter);
       return inventoryTask(inventoryDeps(cfg, adapter, cfg.deployments), {
         intervalMs: intEnv(env, "INVENTORY_INTERVAL_MS", 60_000),
         jitterMs: intEnv(env, "INVENTORY_JITTER_MS", 5_000),
@@ -166,7 +187,9 @@ function defaultFactories(
       const cfg = await loadAgentConfig({ role: "watcher", env, argv: [] });
       if (!cfg.watcher.enabled) throw new ConfigError("the watcher task needs WATCHER_ENABLED=1");
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      return watcherTask(watcherDeps(cfg, buildAdapter(cfg), storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 });
+      const adapter = buildAdapter(cfg);
+      await traceChainReady(cfg, adapter);
+      return watcherTask(watcherDeps(cfg, adapter, storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 });
     },
     // Trace availability (#325): off unless explicitly named in --tasks.
     availability: async (env) => {

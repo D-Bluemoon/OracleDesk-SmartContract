@@ -52,6 +52,8 @@ works). It is not reachable through the public API port. Without
 | `x402_stage_total` | counter | `stage` = `prepare\|verify\|settle\|deliver`, `outcome` = `ok\|error\|timeout\|replay`, `network` |
 | `x402_stage_duration_seconds` | histogram | `stage`, `network` |
 | `x402_upstream_duration_seconds` | histogram | `upstream` = `facilitator_verify\|facilitator_settle\|registry\|ipfs`, `outcome` = `ok\|error\|timeout` |
+| `x402_trace_cache_total` | counter | `tier` = `memory\|disk\|all`, `result` = `hit\|miss\|poisoned` |
+| `x402_gateway_duration_seconds` | histogram | `gateway` (position in `IPFS_GATEWAY_URLS`, from 0), `outcome` = `ok\|http\|timeout\|too_large\|mismatch` |
 | `x402_ledger_transitions_total` | counter | `from` (the allowed source states, comma-joined), `to` |
 | `x402_ledger_entries` | gauge | `state` (every `PaymentState`), sampled from the ledger on scrape |
 | `x402_errors_total` | counter | `kind` (the error codes below) |
@@ -98,13 +100,54 @@ verification/settlement rejections keep the x402 protocol body.
 | `registry_unavailable` | 503 | Registry RPC outage (`Retry-After: 30`); not a 404 |
 | `registry_restore_required` | 503 | Registry entry archived; restore needed (#329) |
 | `trace_not_found` | 404 | The registry has no such trace |
-| `gateway_unavailable` | 502 | IPFS gateway failed or trace loading timed out |
-| `trace_hash_mismatch` | 502 | Fetched bytes do not match the on-chain hash |
+| `gateway_unavailable` | 502 | No IPFS gateway served the trace, its locator is unsupported, or loading timed out |
+| `trace_too_large` | 502 | Every gateway's copy exceeds `X402_TRACE_MAX_BYTES` |
+| `trace_hash_mismatch` | 502 | Every gateway returned bytes that do not match the on-chain hash |
 | `trace_invalid_json` | 502 | Trace bytes are not JSON |
 | `ledger_unavailable` | 503 | The payment ledger could not be read or written |
 | `payment_conflict` | 409 | Payment in progress or bound to another purchase |
 | `verdict_refused` | 410 / policy | Registry verdict refuses sale (body keeps its `verdict`) |
 | `internal` | 502 | Anything unclassified |
+
+## Trace cache and gateway failover (#350)
+
+Trace bytes are loaded, checked against the registry `trace_hash` and cached
+before any verify or settle call, so a trace that cannot be served is never
+paid for.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `IPFS_GATEWAY_URLS` | `IPFS_GATEWAY_URL` | Comma-separated gateways, in order of preference |
+| `X402_TRACE_MAX_BYTES` | `262144` | Largest trace accepted; enforced while streaming |
+| `X402_GATEWAY_TIMEOUT_MS` | `4000` | Time one gateway gets to answer |
+| `X402_GATEWAY_HEDGE_MS` | `300` | Wait before also asking the next gateway |
+| `X402_TRACE_CACHE_BYTES` | `33554432` | Memory cache size |
+| `X402_TRACE_CACHE_DIR` | unset | Enables the disk cache in this directory |
+| `X402_TRACE_CACHE_DISK_BYTES` | `268435456` | Disk cache size |
+
+Invalid numbers stop startup. `X402_TRACE_LOAD_TIMEOUT_MS` still bounds the
+whole load.
+
+**Gateways.** The next gateway starts as soon as the previous one fails, or
+after the hedge delay. The first response with the right hash wins and the
+others are aborted. Three failures in a row open a gateway's breaker for 30
+seconds, and wrong bytes count as two. If every breaker is open, all gateways
+are tried anyway. Redirects must keep the scheme, at most three.
+
+Locators must be a CID, `/ipfs/<cid>` or `ipfs://<cid>`. Anything else,
+including `local://`, is refused without a request.
+
+**Cache.** Entries are keyed by `trace_hash` and hold only bytes with that
+SHA-256. Disk entries are checked again on every read; a bad one is deleted
+and counted as `poisoned`. One entry may use at most a quarter of a tier.
+Concurrent requests for a trace share one fetch, and a failed load is
+remembered for 5 seconds.
+
+**Several replicas.** Each replica has its own memory and disk cache, with no
+coordination: a content-addressed entry cannot be stale. Replicas may share
+one `X402_TRACE_CACHE_DIR` volume, because writes are atomic renames and reads
+are verified. Each replica then applies the size limit to the entries it has
+seen, so leave room on the volume. Trace bytes are not cached in Redis.
 
 ## Signed delivery receipts (#330)
 

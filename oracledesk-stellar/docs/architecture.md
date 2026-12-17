@@ -736,7 +736,9 @@ any, claims the LP remainder if the treasury created the market, marks market ex
 closed (`open = false`), and records realized proceeds under `Realized(market_id)`.
 Calls to `market-core` use generated `try_` client methods so expected core errors
 (`NothingToRedeem`, `AlreadyClaimed`, `NotFinal`) map cleanly to 0 or distinct treasury
-errors without unhandled transaction aborts. Settlement operates in every operating mode
+errors without unhandled transaction aborts. A market already closed by `finalize_market` is
+settled from market-core's `finalize_receipt`; `sweep_closed_markets()` does that for every such
+market and frees its index slot (#351, ADR 0005 "Finalized markets"). Settlement operates in every operating mode
 (stopping trading, not fund recovery).
 
 **Realized PnL & auto-pause on drawdown (#46).** Cumulative losses across markets
@@ -950,6 +952,16 @@ The reasoning registry models an explicit lifecycle for agents and traces:
   4. Agent revoked with `trace.published_at >= effective_from` -> `TraceVerdict::AgentRevokedAfter(effective_from)`
   5. Otherwise -> `TraceVerdict::Valid`
 - **Semantic tightening of `verify_trace`**: `verify_trace` returns `true` only if `trace_verdict` evaluates to `TraceVerdict::Valid`. Clients wishing to perform bare hash comparison without status checks can query `get_trace`.
+
+#### Chained and Signed Agent Traces (#52, #53, #349)
+
+With `TRACE_CHAIN_MODE=chained`, the runtime's agents publish through
+`publish_chained_trace_signed` instead of `publish_trace`:
+- **Chain**: each publish must name `head.seq + 1` and the previous trace hash, so the registry refuses gaps, reordering and forks. Once an agent has a chained trace, its unchained publishes fail with `ChainedAgentMustChain`.
+- **Attestation**: a dedicated Ed25519 key bound to the agent signs the network, registry, agent, market, action and trace hash.
+- **Audit**: `agents/bin/audit.ts chain <agent>` recomputes every link and signature off-chain.
+
+The default is still `legacy`, because the switch cannot be undone and needs a bound key. See [agent-runtime.md](agent-runtime.md#chained-and-signed-traces-349) for recovery, failure handling and setup.
 
 #### Trace Action Validation and Market Reference Integrity (#55)
 
@@ -1461,8 +1473,9 @@ requiring every configured network. `X402_REQUIRE_ALL_NETWORKS=false` probes
 and drops unavailable networks, logs structured warnings, and still refuses
 startup if none remain. The process awaits initialization before listening.
 
-For a fresh purchase the trace path is: registry lookup → bounded IPFS fetch →
-raw-byte hash verification → JSON parse and response encoding → durable ledger
+For a fresh purchase the trace path is: registry lookup → verified trace cache,
+or on a miss a size-bounded fetch across the ordered IPFS gateways with raw-byte
+hash verification ([details](../x402/README.md#trace-cache-and-gateway-failover-350)) → JSON parse and response encoding → durable ledger
 claim → facilitator verification → durable `settling` transition → settlement →
 durable receipt → delivery. No trace bytes are sent before settlement succeeds.
 `@x402/*` are pinned to 2.26.0; requirements and scheme capabilities support only

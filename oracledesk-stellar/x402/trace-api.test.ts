@@ -22,7 +22,9 @@ import { RegistryTraceRepository } from "./registry-trace-repository.js";
 import { loadReceiptSigner } from "./receipt-keys.js";
 import { verifyReceipt } from "./receipt.js";
 import { testKey } from "./receipt-vectors.js";
-import { buildRepository } from "./server.js";
+import { buildRepository, traceOptionsFromEnv } from "./server.js";
+import { createMetrics } from "./metrics.js";
+import { VerifiedTraceCache } from "./trace-cache.js";
 const bytes = Buffer.from('{"reason":"fixture"}');
 const hash = createHash("sha256").update(bytes).digest("hex");
 const destination = Keypair.random().publicKey();
@@ -65,7 +67,7 @@ async function fixture(overrides: Partial<TraceApiOptions> = {}) {
       new Map(
         ["1", "2"].map((traceId) => [
           traceId,
-          { traceId, traceHash: hash, ipfsCid: "fixture" },
+          { traceId, traceHash: hash, ipfsCid: "bafyfixture" },
         ]),
       ),
     ),
@@ -167,7 +169,7 @@ for (const failure of ["missing", "gateway", "hash", "json", "timeout"])
                         "1",
                         {
                           traceId: "1",
-                          ipfsCid: "fixture",
+                          ipfsCid: "bafyfixture",
                           traceHash: createHash("sha256")
                             .update(invalid)
                             .digest("hex"),
@@ -444,7 +446,7 @@ test("replay uses original verified bytes despite mutable repository; replay bou
     repository: {
       async get(traceId) {
         if (unavailable) throw new Error("registry changed");
-        return { traceId, traceHash: hash, ipfsCid: "fixture" };
+        return { traceId, traceHash: hash, ipfsCid: "bafyfixture" };
       },
     },
   });
@@ -554,6 +556,8 @@ test("one facilitator URL with different keys still routes by network", async ()
 test("successful flow prepares content before verify, settles before delivery", async () => {
   const order: string[] = [];
   const f = await fixture({
+    // No tiers: the paid request must load for itself.
+    cache: new VerifiedTraceCache([]),
     fetchImpl: async () => {
       order.push("load");
       return new Response(bytes);
@@ -585,7 +589,7 @@ test("response encoding failure never verifies or settles", async () => {
         return {
           traceId: 1n as unknown as string,
           traceHash: hash,
-          ipfsCid: "fixture",
+          ipfsCid: "bafyfixture",
         };
       },
     },
@@ -608,7 +612,7 @@ test("#299: KeyCompromised trace returns 410 before any payment is verified", as
           {
             traceId: "1",
             traceHash: hash,
-            ipfsCid: "fixture",
+            ipfsCid: "bafyfixture",
             verdict: { tag: "KeyCompromised", values: [1n] },
           },
         ],
@@ -635,7 +639,7 @@ test("registry bootstrap wires lookup, verdict and metadata-only listing; JSON d
     async get_trace() {
       return { result: {
         market_id: 7n, agent: "GAGENT", action: { tag: "Buy" },
-        trace_hash: Buffer.from(hash, "hex"), ipfs_cid: "fixture", published_at: 1n,
+        trace_hash: Buffer.from(hash, "hex"), ipfs_cid: "bafyfixture", published_at: 1n,
       } };
     },
     async traces_by_market_action({ action }) {
@@ -671,7 +675,7 @@ test("a trace flagged after a payment challenge never reaches settlement", async
     async get_trace() {
       return { result: {
         market_id: 7n, agent: "GAGENT", action: { tag: "Buy" },
-        trace_hash: Buffer.from(hash, "hex"), ipfs_cid: "fixture", published_at: 1n,
+        trace_hash: Buffer.from(hash, "hex"), ipfs_cid: "bafyfixture", published_at: 1n,
       } };
     },
     async trace_verdict() {
@@ -1285,4 +1289,131 @@ test("a retry while settling gets 409 payment_conflict with Retry-After", async 
   } finally {
     await f.close();
   }
+});
+
+// ── #350 trace cache and gateway failover ─────────────────────────────────
+
+const paymentCalls = (f: Awaited<ReturnType<typeof fixture>>) =>
+  [...f.a.calls, ...f.b.calls].filter((c) => c.kind !== "supported");
+
+test("second purchase served from cache without gateway call", async () => {
+  let fetches = 0;
+  const f = await fixture({
+    fetchImpl: async () => {
+      fetches++;
+      return new Response(bytes);
+    },
+  });
+  try {
+    for (const traceId of ["1", "1", "2"]) {
+      const [a] = requirements(await request(f.app).get(`/traces/${traceId}`));
+      const paid = await request(f.app)
+        .get(`/traces/${traceId}`)
+        .set("PAYMENT-SIGNATURE", signature(a));
+      assert.equal(paid.status, 200);
+      assert.deepEqual(paid.body.content, { reason: "fixture" });
+    }
+    // Trace 2 has the same content, so the same hash and cache entry.
+    assert.equal(fetches, 1);
+    const text = await f.app.locals.metrics.registry.metrics();
+    assert.match(text, /x402_trace_cache_total\{tier="memory",result="hit"\} 5/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("oversized trace returns 502 before facilitator verify", async () => {
+  // An oversized trace gets no challenge, so take one from a normal server.
+  const normal = await fixture();
+  const [a] = requirements(await request(normal.app).get("/traces/1"));
+  await normal.close();
+  const f = await fixture({ traceMaxBytes: bytes.length - 1 });
+  try {
+    const r = await request(f.app).get("/traces/1").set("PAYMENT-SIGNATURE", signature(a));
+    assert.equal(r.status, 502);
+    assert.equal(r.body.error, "trace_too_large");
+    assert.equal(paymentCalls(f).length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("failover to second gateway on first 500", async () => {
+  const urls: string[] = [];
+  const f = await fixture({
+    gateways: ["https://one.invalid/ipfs", "https://two.invalid/ipfs"],
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      return String(url).includes("one") ? new Response("", { status: 500 }) : new Response(bytes);
+    },
+  });
+  try {
+    assert.equal((await request(f.app).get("/traces/1")).status, 402);
+    assert.deepEqual(urls, [
+      "https://one.invalid/ipfs/bafyfixture",
+      "https://two.invalid/ipfs/bafyfixture",
+    ]);
+    const text = await f.app.locals.metrics.registry.metrics();
+    assert.match(text, /x402_gateway_duration_seconds_count\{gateway="0",outcome="http"\} 1/);
+    assert.match(text, /x402_gateway_duration_seconds_count\{gateway="1",outcome="ok"\} 1/);
+    assert.doesNotMatch(text, /(one|two)\.invalid/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("exhausted gateways return 502 without their URLs or any payment call", async () => {
+  const f = await fixture({
+    gateways: ["https://one.invalid/secret-token", "https://two.invalid/ipfs"],
+    fetchImpl: async () => new Response("", { status: 503 }),
+  });
+  try {
+    const r = await request(f.app).get("/traces/1");
+    assert.equal(r.status, 502);
+    assert.deepEqual(r.body, {
+      error: "gateway_unavailable",
+      message: "Trace content gateway unavailable",
+    });
+    assert.equal(paymentCalls(f).length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("response traceBytes equals original bytes byte-for-byte", async () => {
+  // Whitespace, escapes and key order that re-serialising would change.
+  const odd = Buffer.from('{ "z": 1.0,\n\t"a": "\\u00e9" , "n": 1e2 }\n');
+  const f = await fixture({
+    repository: new MapTraceRepository(
+      new Map([["1", { traceId: "1", ipfsCid: "bafyodd", traceHash: createHash("sha256").update(odd).digest("hex") }]]),
+    ),
+    fetchImpl: async () => new Response(odd),
+  });
+  try {
+    const [a] = requirements(await request(f.app).get("/traces/1"));
+    const header = signature(a);
+    const paid = await request(f.app).get("/traces/1").set("PAYMENT-SIGNATURE", header);
+    assert.equal(paid.status, 200);
+    const id = paymentIdentity(JSON.parse(Buffer.from(header, "base64").toString())).paymentId;
+    assert.deepEqual(Buffer.from((await f.ledger.get(id))!.traceBytes!, "base64"), odd);
+  } finally {
+    await f.close();
+  }
+});
+
+test("trace settings come from the environment and bad limits stop startup", async () => {
+  const from = (env: NodeJS.ProcessEnv) => traceOptionsFromEnv(env, createMetrics());
+  const set = from({
+    IPFS_GATEWAY_URLS: "https://one.invalid, https://two.invalid,",
+    X402_TRACE_MAX_BYTES: "10",
+    X402_GATEWAY_TIMEOUT_MS: "20",
+    X402_GATEWAY_HEDGE_MS: "30",
+  });
+  assert.deepEqual(set.gateways, ["https://one.invalid", "https://two.invalid"]);
+  assert.deepEqual([set.traceMaxBytes, set.gatewayTimeoutMs, set.gatewayHedgeMs], [10, 20, 30]);
+  assert.equal(from({ IPFS_GATEWAY_URL: "https://old.invalid" }).gateways, undefined);
+  assert.throws(() => from({ X402_TRACE_CACHE_BYTES: "32MiB" }));
+  const f = await fixture();
+  await f.close();
+  assert.throws(() => createTraceApi({ ...f.options, ...from({ X402_TRACE_MAX_BYTES: "256k" }) }));
 });

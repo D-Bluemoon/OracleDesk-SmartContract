@@ -32,6 +32,8 @@ import type { RuntimeOptions } from "./runtime.js";
 import { FileStateStore, MemoryStateStore, type StateStore } from "./state.js";
 import type { AvailabilityDeps } from "./tasks/availability.js";
 import type { MakerDeps } from "./tasks/maker.js";
+import type { TraceChainConfig } from "./tasks/trace-chain.js";
+import { localTraceSigner, remoteTraceSigner } from "../stellar/signers/trace-signer.js";
 import type { WatcherTaskDeps } from "./tasks/watcher.js";
 import { fixtureCandidates, type TraderCandidate, type TraderDeps, type TraderRiskCheck } from "./tasks/trader.js";
 import { inventoryTask, type InventoryCandidate, type InventoryDeps } from "./tasks/inventory.js";
@@ -320,11 +322,28 @@ export function traderRiskCheck(
   };
 }
 
+/**
+ * The trace-chain config every publishing task shares (#349). The signer is
+ * a dedicated key (TRACE_SIGNING_SECRET) or a remote signer, never the
+ * transaction key. Absent `traceChain` (older test tunables) means legacy.
+ */
+export function traceChainFor(t: Pick<Tunables, "traceChain"> | Partial<Pick<Tunables, "traceChain">>): TraceChainConfig {
+  const c = t.traceChain;
+  if (!c) return { mode: "legacy" };
+  const signer = c.signingSecret
+    ? localTraceSigner(c.signingSecret)
+    : c.signerUrl && c.signerPubkey
+      ? remoteTraceSigner({ url: c.signerUrl, publicKey: c.signerPubkey })
+      : undefined;
+  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch };
+}
+
 export function makerDeps(t: Tunables, adapter: StellarAdapter, deployments: Deployments, store?: TraceStore): MakerDeps {
   const reader = stateReader(t.rpcUrl, deployments);
   return {
     adapter,
     traceStore: sharedTraceStore(t, store),
+    traceChain: traceChainFor(t),
     signals: demoSignalSource,
     knownQuestionHashes: async () => existingQuestionHashes(await reader.readSnapshot([])),
     confidenceThresholdBps: t.maker.confidenceThresholdBps,
@@ -349,6 +368,7 @@ export function traderDeps(
   return {
     adapter,
     traceStore: sharedTraceStore(t, store),
+    traceChain: traceChainFor(t),
     candidates: deployments
       ? chainCandidates(
           t,
@@ -417,6 +437,7 @@ export function inventoryDeps(t: Tunables, adapter: StellarAdapter, deployments:
   return {
     adapter,
     traceStore: new LocalTraceStore(t.traceStoreDir),
+    traceChain: traceChainFor(t),
     treasury: deployments.contracts.treasury,
     candidates: async () => {
       const count = await adapter.marketCount();
@@ -533,6 +554,7 @@ export function watcherDeps(cfg: AgentConfig, adapter: StellarAdapter, store?: T
     adapter,
     sources,
     traceStore: sharedTraceStore(cfg, store),
+    traceChain: traceChainFor(cfg),
     budget: (state) =>
       new BondBudget(state, {
         maxBondStroops: cfg.watcher.maxBondStroops,

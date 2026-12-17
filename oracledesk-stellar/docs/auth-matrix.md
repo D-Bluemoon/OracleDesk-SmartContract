@@ -50,6 +50,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `market-core` | `get_market` | View | spec-verified pure read |
 | `market-core` | `get_position` | View | spec-verified pure read |
 | `market-core` | `settle_state` | View | spec-verified pure read |
+| `market-core` | `finalize_receipt` | View | spec-verified pure read |
+| `market-core` | `close_deadlines` | View | spec-verified pure read |
 | `market-core` | `redeem_deadline` | View | spec-verified pure read |
 | `market-core` | `max_batch` | View | spec-verified pure read |
 | `market-core` | `get_price` | View | spec-verified pure read |
@@ -180,6 +182,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `set_data_global_cap` | Signer | Admin |
 | `treasury` | `settle_market_on` | Signer | Caller |
 | `treasury` | `sweep_retired` | Permissionless | only a retired core can be swept |
+| `treasury` | `sweep_closed_markets` | Permissionless | books and unindexes finalized markets; moves no funds out |
+| `treasury` | `protocol_windfall` | View | spec-verified pure read |
 | `treasury` | `transfer_shares` | Signer | Holder |
 | `treasury` | `transfer_ticket` | Signer | Holder |
 | `treasury` | `unattributed_net` | View | spec-verified pure read |

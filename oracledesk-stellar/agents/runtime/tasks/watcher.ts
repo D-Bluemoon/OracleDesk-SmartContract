@@ -31,7 +31,8 @@ import { buildTrace, type TraceStore } from "../../core/trace.js";
 import { NotSubmittedError, type StellarAdapter } from "../../stellar/adapter.js";
 import { AbortedError, type Task, type TaskContext } from "../runtime.js";
 import type { StateStore } from "../state.js";
-import { publishPendingTraces, recordPendingTrace } from "./traces.js";
+import { recordPendingTrace, traceKey, TRACES, type PendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 
 export const TRACKED = "watcher.tracked";
 export const DISPUTES = "watcher.disputes";
@@ -105,6 +106,8 @@ export interface WatcherDeps {
   adapter: WatcherAdapter;
   sources: OutcomeSource[];
   traceStore: TraceStore;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
   /** The budget over the runtime's state store (known only once the runtime starts). */
   budget: (state: StateStore) => BondBudget;
   policy: DisputePolicyConfig;
@@ -370,8 +373,13 @@ export function createWatcher(d: WatcherDeps): Watcher {
       });
       const { cid } = await d.traceStore.put(trace.hash, trace.json);
       if (live) {
-        recordPendingTrace(ctx, { marketId, action: "other:dispute", traceHash: trace.hash, cid });
-        await publishPendingTraces(d.adapter, ctx); // the trace goes on-chain before the dispute
+        recordPendingTrace(ctx, { agent: d.adapter.agent, marketId, action: "other:dispute", traceHash: trace.hash, cid });
+        await publishChain(ctx, d.adapter, d.traceChain); // the trace goes on-chain before the dispute
+        // The chain publisher defers a transient failure instead of throwing;
+        // the dispute must still wait for its trace.
+        if (ctx.state.get<PendingTrace>(TRACES, traceKey({ marketId, action: "other:dispute", traceHash: trace.hash }))?.status === "pending") {
+          throw new Error(`dispute trace for market ${marketId} is not published yet`);
+        }
       }
 
       d.budget(ctx.state).commit(marketId, t.disputeBond, nowSecs(ctx));

@@ -6,16 +6,19 @@ import { MemoryPaymentLedger, SqlitePaymentLedger, type PaymentLedger } from "./
 import { PaymentLeases } from "./payment-leases.js";
 import { RedisPaymentLedger } from "./redis-payment-ledger.js";
 import { createStore, type SharedStore } from "./store.js";
+import { DiskStore, MemoryLruStore, VerifiedTraceCache } from "./trace-cache.js";
 import {
   createTraceApi,
+  DEFAULT_TRACE_CACHE_BYTES,
   MapTraceRepository,
   type TraceListRepository,
   type TraceRecord,
+  type TraceApiOptions,
   type TraceRepository,
 } from "./trace-api.js";
 import { createRegistryTraceRepository, type RegistryTraceRepository } from "./registry-trace-repository.js";
 import { logger } from "./logger.js";
-import { createMetrics, startMetricsServer } from "./metrics.js";
+import { createMetrics, startMetricsServer, type X402Metrics } from "./metrics.js";
 import { receiptSignerFromEnv } from "./receipt-keys.js";
 import {
   RefundExecutor,
@@ -110,6 +113,39 @@ export async function buildLedger(env: NodeJS.ProcessEnv): Promise<{
     ledger.close();
     throw error;
   }
+}
+
+/** Gateway failover and trace cache settings (#350). */
+export function traceOptionsFromEnv(
+  env: NodeJS.ProcessEnv,
+  metrics: X402Metrics,
+): Pick<
+  TraceApiOptions,
+  "gateways" | "ipfsGateway" | "cache" | "traceMaxBytes" | "gatewayTimeoutMs" | "gatewayHedgeMs"
+> {
+  const number = (name: string) => (env[name] ? Number(env[name]) : undefined);
+  const gateways = (env.IPFS_GATEWAY_URLS ?? "").split(",").map((g) => g.trim()).filter(Boolean);
+  return {
+    ipfsGateway: env.IPFS_GATEWAY_URL || "https://ipfs.io/ipfs",
+    gateways: gateways.length ? gateways : undefined,
+    traceMaxBytes: number("X402_TRACE_MAX_BYTES"),
+    gatewayTimeoutMs: number("X402_GATEWAY_TIMEOUT_MS"),
+    gatewayHedgeMs: number("X402_GATEWAY_HEDGE_MS"),
+    cache: new VerifiedTraceCache(
+      [
+        new MemoryLruStore(number("X402_TRACE_CACHE_BYTES") ?? DEFAULT_TRACE_CACHE_BYTES),
+        ...(env.X402_TRACE_CACHE_DIR
+          ? [
+              new DiskStore(
+                env.X402_TRACE_CACHE_DIR,
+                number("X402_TRACE_CACHE_DISK_BYTES") ?? 256 * 1024 * 1024,
+              ),
+            ]
+          : []),
+      ],
+      metrics.trace,
+    ),
+  };
 }
 
 async function main() {
@@ -215,7 +251,7 @@ async function main() {
     ),
     ...built,
     paymentsDisabled,
-    ipfsGateway: process.env.IPFS_GATEWAY_URL ?? "https://ipfs.io/ipfs",
+    ...traceOptionsFromEnv(process.env, metrics),
     price: process.env.TRACE_PRICE_USDC ?? "0.01",
     networks,
   });

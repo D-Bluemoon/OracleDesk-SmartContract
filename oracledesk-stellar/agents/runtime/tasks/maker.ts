@@ -21,11 +21,14 @@ import {
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { openingsAllowed } from "./mode.js";
-import { publishPendingTraces, recordPendingTrace } from "./traces.js";
+import { recordPendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 
 export interface MakerDeps {
   adapter: Pick<StellarAdapter, "mode" | "agent" | "agentCreateMarket" | "publishTrace"> & Partial<Pick<StellarAdapter, "treasuryMode">>;
   traceStore: TraceStore;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
   signals: SignalSource;
   /** Question hashes that already have a market on-chain. */
   knownQuestionHashes?: () => Promise<Set<string>>;
@@ -50,7 +53,7 @@ export function signalId(source: string, observedAt: number, question: string): 
 
 export async function makerTick(deps: MakerDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
-  if (live) await publishPendingTraces(deps.adapter, ctx);
+  if (live) await publishChain(ctx, deps.adapter, deps.traceChain);
   // Creating a market opens exposure: skip the tick unless the treasury is Normal.
   if (!(await openingsAllowed(deps.adapter, ctx, "MAKER"))) return;
   const known = (await deps.knownQuestionHashes?.()) ?? new Set<string>();
@@ -171,8 +174,8 @@ export async function makerTick(deps: MakerDeps, ctx: TaskContext): Promise<void
       });
     }
 
-    recordPendingTrace(ctx, { marketId, action: "create_market", traceHash: built.hash, cid });
-    await publishPendingTraces(deps.adapter, ctx);
+    recordPendingTrace(ctx, { agent: deps.adapter.agent, marketId, action: "create_market", traceHash: built.hash, cid });
+    await publishChain(ctx, deps.adapter, deps.traceChain);
   }
 }
 

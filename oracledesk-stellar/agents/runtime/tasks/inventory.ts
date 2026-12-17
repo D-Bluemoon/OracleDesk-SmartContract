@@ -3,6 +3,8 @@ import { planHedge, type HedgeConfig, type PricePolicyView } from "../../core/he
 import { buildTrace, type TraceStore } from "../../core/trace.js";
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
+import { recordPendingTrace, traceKey, TRACES, type PendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 
 export interface InventoryCandidate {
   marketId: bigint;
@@ -16,6 +18,8 @@ export interface InventoryCandidate {
 export interface InventoryDeps {
   adapter: Pick<StellarAdapter, "mode" | "agent" | "getAgent" | "getMarket" | "treasuryPosition" | "marketValuation" | "agentBuyV2" | "agentSellV2" | "publishTrace">;
   traceStore: TraceStore;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
   candidates: () => Promise<InventoryCandidate[]>;
   treasury: string;
   caps: () => Promise<{ maxTrade: bigint; maxMarket: bigint; maxDaily: bigint; dailyUsed: bigint; dailyHeadroom?: bigint; availableCapital?: bigint; marketExposure?: (id: bigint) => Promise<bigint> }>;
@@ -47,8 +51,15 @@ export async function inventoryTick(deps: InventoryDeps, ctx: TaskContext): Prom
       const built = buildTrace({ agent: "trader", marketId: Number(c.marketId), action: action.kind, reasoning: "bounded inventory hedge", inputs: { before: inv, action, band: deps.hedge } });
       const stored = await deps.traceStore.put(built.hash, built.json);
       if (deps.adapter.mode === "live") {
-        const published = await deps.adapter.publishTrace({ agent: deps.adapter.agent, market_id: c.marketId, action: action.kind, trace_hash: Buffer.from(built.hash, "hex"), ipfs_cid: stored.cid });
-        if (published.dryRun) return;
+        // The hedge trades only once its trace is on-chain.
+        const pending = { agent: deps.adapter.agent, marketId: c.marketId, action: action.kind, traceHash: built.hash, cid: stored.cid };
+        recordPendingTrace(ctx, pending);
+        await publishChain(ctx, deps.adapter, deps.traceChain);
+        const status = ctx.state.get<PendingTrace>(TRACES, traceKey(pending))?.status;
+        if (status !== "published") {
+          ctx.log.warn("INVENTORY_TRACE_NOT_PUBLISHED", { market: c.marketId, status });
+          return;
+        }
       }
       if (deps.dryRun) return;
       const deadline = BigInt(Math.floor(ctx.now() / 1000) + deps.deadlineSecs);

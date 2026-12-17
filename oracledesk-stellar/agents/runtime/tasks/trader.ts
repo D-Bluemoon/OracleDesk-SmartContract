@@ -21,7 +21,8 @@ import {
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { openingsAllowed } from "./mode.js";
-import { publishPendingTraces, recordPendingTrace } from "./traces.js";
+import { recordPendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 import type { ExitParams, ExitSizingParams } from "../../core/exit.js";
 import { exitPass, inExitCooldown, recordBuyFill } from "./trader-exit.js";
 
@@ -75,6 +76,8 @@ export interface TraderDeps {
     & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>
     & Partial<Pick<StellarAdapter, "agentSellV2" | "quoteSell" | "pricePolicy" | "openMarkets">>;
   traceStore: TraceStore;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
   candidates: () => Promise<TraderCandidate[]>;
   /** This deployment's treasury contract id (creator of our own markets). */
   treasury?: string;
@@ -115,7 +118,7 @@ export async function fixtureCandidates(nowSecs: number): Promise<TraderCandidat
 
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
-  if (live) await publishPendingTraces(deps.adapter, ctx);
+  if (live) await publishChain(ctx, deps.adapter, deps.traceChain);
   // Exits first (#342), and before the openings gate: a drawdown-paused
   // treasury still accepts sells, so de-risking must not wait for Normal.
   const exited = deps.exit
@@ -130,6 +133,7 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
           uncertaintyBps: deps.uncertaintyBps,
           backoffSecs: deps.exit.backoffSecs,
           nowSecs: deps.nowSecs,
+          traceChain: deps.traceChain,
         },
         ctx,
       )
@@ -245,12 +249,13 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       if (!approved) {
         if (live) {
           recordPendingTrace(ctx, {
+            agent: deps.adapter.agent,
             marketId: BigInt(market.marketId),
             action: "skip",
             traceHash: built.hash,
             cid,
           });
-          await publishPendingTraces(deps.adapter, ctx);
+          await publishChain(ctx, deps.adapter, deps.traceChain);
         }
         return;
       }
@@ -269,13 +274,14 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       let traceId: bigint | undefined;
       if (live) {
         recordPendingTrace(ctx, {
+            agent: deps.adapter.agent,
           marketId: BigInt(market.marketId),
           action: "buy",
           traceHash: built.hash,
           cid,
           decisionHash,
         });
-        await publishPendingTraces(deps.adapter, ctx);
+        await publishChain(ctx, deps.adapter, deps.traceChain);
         traceId = ctx.state.get<{ traceId?: bigint }>("traces", `${BigInt(market.marketId)}:buy:${built.hash}`)?.traceId;
         if (traceId === undefined) throw new Error("trace was not published before trade");
       }
@@ -323,12 +329,13 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
         ctx.log.warn("TRADER_DUE_DILIGENCE_REJECTED", { market: market.marketId, verdict: submission.verdict });
         if (live) {
           recordPendingTrace(ctx, {
+            agent: deps.adapter.agent,
             marketId: BigInt(market.marketId),
             action: "skip",
             traceHash: rejectedTrace.hash,
             cid: rejectedTraceStore.cid,
           });
-          await publishPendingTraces(deps.adapter, ctx);
+          await publishChain(ctx, deps.adapter, deps.traceChain);
         }
         return;
       }

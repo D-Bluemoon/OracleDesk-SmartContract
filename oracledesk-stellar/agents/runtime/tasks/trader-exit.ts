@@ -30,7 +30,8 @@ import type { PoolView, SizingParams } from "../../core/sizing.js";
 import { buildTrace, type TraceStore } from "../../core/trace.js";
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { TaskContext } from "../runtime.js";
-import { publishPendingTraces, recordPendingTrace } from "./traces.js";
+import { recordPendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 import type { TraderCandidate } from "./trader.js";
 
 export const POSITIONS = "trader.positions";
@@ -65,6 +66,8 @@ export interface ExitDeps {
   /** Backoff after a soft treasury rejection. */
   backoffSecs?: number;
   nowSecs: () => number;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
 }
 
 const ZERO: SideBasis = { shares: 0n, cost: 0n };
@@ -215,7 +218,7 @@ export async function exitPass(deps: ExitDeps, ctx: TaskContext): Promise<Set<nu
         if (live) {
           ctx.state.set(EXIT_TRADES, key, { status: "intent", at: ctx.now() });
           recordPendingTrace(ctx, { marketId: BigInt(marketId), action: "sell", traceHash: built.hash, cid });
-          await publishPendingTraces(deps.adapter, ctx);
+          await publishChain(ctx, deps.adapter, deps.traceChain);
         }
         let result;
         try {
