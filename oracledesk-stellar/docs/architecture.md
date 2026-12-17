@@ -1456,8 +1456,9 @@ requiring every configured network. `X402_REQUIRE_ALL_NETWORKS=false` probes
 and drops unavailable networks, logs structured warnings, and still refuses
 startup if none remain. The process awaits initialization before listening.
 
-For a fresh purchase the trace path is: registry lookup → bounded IPFS fetch →
-raw-byte hash verification → JSON parse and response encoding → durable ledger
+For a fresh purchase the trace path is: registry lookup → verified trace cache,
+or on a miss a size-bounded fetch across the ordered IPFS gateways with raw-byte
+hash verification ([details](../x402/README.md#trace-cache-and-gateway-failover-350)) → JSON parse and response encoding → durable ledger
 claim → facilitator verification → durable `settling` transition → settlement →
 durable receipt → delivery. No trace bytes are sent before settlement succeeds.
 `@x402/*` are pinned to 2.26.0; requirements and scheme capabilities support only
