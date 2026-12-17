@@ -1364,6 +1364,11 @@ Independent FPMM pools can price related markets inconsistently. With
   the first leg is sold back with `agent_sell`, otherwise the second leg is
   bought. Every step is journaled before and after submission in
   `ARB_JOURNAL_FILE`, and the next run finishes or unwinds any plan a crash
+  Every leg and unwind is submitted through `agent_buy_v2` / `agent_sell_v2`
+  with a per-leg `limit_price_bps` from the plan's profit budget and a
+  ledger-time deadline; leg two is re-sized from leg one's actual fill, and
+  the unwind is price-bounded (`ARB_UNWIND_FLOOR_BPS`, deferring rather than
+  dumping). See docs/agent-runtime.md, "Arbitrage execution bounds" (#368).
   interrupted, settling ambiguous submissions from the treasury's positions.
   A trace with the relation, graph hash, snapshots, plan and leg results is
   published when a plan completes or is unwound. Dry-run only plans and logs.

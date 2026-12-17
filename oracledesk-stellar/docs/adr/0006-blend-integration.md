@@ -86,3 +86,47 @@ pub trait BlendPool {
 - Idle funds generate yield when enabled without altering agent trading CLI workflows.
 - Agent buys seamlessly tap into supplied yield liquidity without manual rebalancing.
 - High pool utilization or pool downtime immediately halts affected agent deployments (fail-closed).
+
+## Liquidity policy, partial recalls and impairment (#366)
+
+Lending pools routinely refuse full withdrawals at high utilization, so the
+integration no longer assumes the pool can always return what is asked of it:
+
+- **Policy.** A `LiquidityPolicy` (`low_bps < target_idle_bps < high_bps <= BPS`,
+  an absolute `min_idle` floor defaulting to `max_daily`, and an impairment
+  trigger of `max_failures` short/failed recalls inside `failure_window_secs`)
+  is admin-set through `set_liquidity_policy`. Tightening applies immediately;
+  loosening goes through the same config timelock as the trace policy
+  (`execute_liquidity_policy` after the delay, `cancel_liquidity_policy` to drop it).
+- **Partial recall.** `recall_up_to(want)` asks the pool for at most
+  `min(want + 1, available + 1)` underlying — the free liquidity is read from
+  the pool's reserve data and failing closed to "ask the full amount" on a
+  failed read, never by trapping — and books the **measured balance delta**
+  against `YieldPrincipal`. A short recall is a success that returned less;
+  only a pool that traps raises `YieldWithdrawFailed`.
+- **One spendability gate.** `ensure_spendable(amount)` replaces the old
+  `ensure_unreserved` + `ensure_liquid` pair in `agent_buy(_v2)`,
+  `agent_create_market*` and admin `withdraw`. It recalls
+  `amount + QueueReserved − idle`, then refuses only with
+  `CapitalReserved`/`InsufficientBalance` when the pool genuinely cannot
+  cover the trade plus the queue reservation.
+- **Keeper.** `rebalance_yield(max_tickets)` is permissionless. It recalls up
+  to the policy target whenever the queue is owed money or idle is below the
+  low watermark, serves queued withdrawal tickets head-first through the #277
+  drain (FIFO preserved; only the head window is paid), and supplies idle
+  above the high watermark back into Blend. Keeper supply is strictly inside
+  admin bounds: it reuses the same venue-enabled, health, allocation-cap and
+  idle-floor checks as admin `allocate_to_yield`. A one-ledger cool-down
+  (`RebalanceCooldown`) prevents same-ledger supply/recall ping-pong.
+- **Impairment.** Repeated short or failed recalls mark the venue `impaired`
+  (`VenueImpaired` error blocks new allocation) while recalls keep working.
+  A full recall clears it automatically, and `clear_impairment()` is the admin
+  override.
+- **Disable semantics.** `disable_yield` means "no new supply": trade-path and
+  keeper recalls still run, so disabling a misbehaving pool drains it instead
+  of stranding principal.
+
+Because a partial recall inside a trade path reverts with the trade when the
+trade then fails, keepers — not trades — are the reliable path for
+pre-positioning liquidity; trades keep only their own JIT recall.
+

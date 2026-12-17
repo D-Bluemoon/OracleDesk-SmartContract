@@ -58,7 +58,7 @@ export interface TraderCandidate {
 
 export interface TraderDeps {
   adapter: Pick<StellarAdapter, "mode" | "agent" | "quoteBuy" | "agentBuyV2" | "publishTrace" | "publishDecisionTrace" | "agentBuyTraced">
-    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>;
+    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode" | "rebalanceYield" | "treasuryCapital">>;
   traceStore: TraceStore;
   candidates: () => Promise<TraderCandidate[]>;
   /** This deployment's treasury contract id (creator of our own markets). */
@@ -81,6 +81,14 @@ export interface TraderDeps {
    */
   dueDiligence?: (marketId: bigint) => Promise<DueDiligenceVerdict>;
   riskCheck?: TraderRiskCheck;
+  /**
+   * #366: when set (TRADER_REBALANCE_INTERVAL_MS), the trader also drives
+   * the treasury's permissionless `rebalance_yield` keeper on that cadence,
+   * but only when the chain reports a reason to: queued withdrawal tickets
+   * awaiting Blend recall, or idle capital below roughly a fifth of the vault
+   * while some principal sits in Blend.
+   */
+  rebalanceIntervalMs?: number;
 }
 
 export const TRADES = "trader.trades";
@@ -97,9 +105,38 @@ export async function fixtureCandidates(nowSecs: number): Promise<TraderCandidat
   return [{ market: { marketId: 0, question: "demo", yesBps: 4000, closeTime: nowSecs + 3600 }, fairValueBps: 6000 }];
 }
 
+const REBALANCE = "trader.rebalance";
+
+/**
+ * #366: throttle the keeper call to `rebalanceIntervalMs` and only submit it
+ * when the chain needs it — `QueueReserved > 0`, or idle capital below about
+ * a fifth of the vault while some capital sits in Blend. Errors are logged
+ * and swallowed: the keeper is permissionless and retried on the next due
+ * tick, and a drawdown pause still permits the sells and recalls it performs.
+ */
+async function maybeRebalanceYield(deps: TraderDeps, ctx: TaskContext): Promise<void> {
+  const interval = deps.rebalanceIntervalMs ?? 0;
+  const adapter = deps.adapter;
+  if (interval <= 0 || !adapter.rebalanceYield || !adapter.treasuryCapital) return;
+  const last = ctx.state.get<number>(REBALANCE, "last") ?? 0;
+  if (ctx.now() - last < interval) return;
+  ctx.state.set(REBALANCE, "last", ctx.now());
+  try {
+    const capital = await adapter.treasuryCapital();
+    const nav = capital.liquid + capital.yieldPrincipal;
+    const lowIdle = capital.yieldPrincipal > 0n && capital.liquid * 5n < nav;
+    if (capital.queueReserved <= 0n && !lowIdle) return;
+    const result = await ctx.submit(() => adapter.rebalanceYield!(8), "treasury:rebalance_yield");
+    ctx.log.info("TRADER_REBALANCE", { outcome: result.dryRun ? "dry-run" : "submitted" });
+  } catch (err) {
+    ctx.log.warn("TRADER_REBALANCE_FAILED", { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
   if (live) await publishPendingTraces(deps.adapter, ctx);
+  if (live) await maybeRebalanceYield(deps, ctx);
   // The trader only opens exposure: skip the whole tick unless the treasury is Normal.
   if (!(await openingsAllowed(deps.adapter, ctx, "TRADER"))) return;
   const candidates = await deps.candidates();

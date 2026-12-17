@@ -608,6 +608,10 @@ pub struct BlendPositions {
 pub trait BlendPool {
     fn submit(env: Env, from: Address, spender: Address, to: Address, requests: Vec<BlendRequest>);
     fn get_positions(env: Env, address: Address) -> BlendPositions;
+    /// #366: underlying currently withdrawable from the pool for `asset`
+    /// (free liquidity). Read with `try_`: an unreadable reserve means the
+    /// caller must fall back to asking for the full amount, never trap.
+    fn available(env: Env, asset: Address) -> i128;
 }
 
 #[contracttype]
@@ -617,6 +621,50 @@ pub struct YieldVenue {
     pub max_allocation: i128,
     pub enabled: bool,
 }
+
+/// #366: how much idle collateral the treasury keeps versus what it parks in
+/// Blend, plus the impairment trigger for failed or short recalls. Bands are
+/// shares of NAV in bps and must satisfy `low < target < high <= BPS`; a
+/// hysteresis band (recall below `low`, supply above `high`) keeps the keeper
+/// from oscillating, and the one-ledger cool-down in `rebalance_yield` keeps a
+/// single ledger from seeing both directions.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityPolicy {
+    /// Idle target, bps of NAV (e.g. 1500 = 15%).
+    pub target_idle_bps: u32,
+    /// Recall idle up to at least this share of NAV.
+    pub low_bps: u32,
+    /// Supply idle above this share of NAV back into Blend.
+    pub high_bps: u32,
+    /// Absolute idle floor; defaults to `max_daily` so the daily cap is
+    /// always spendable without touching Blend.
+    pub min_idle: i128,
+    /// Consecutive failed or short recalls (within `failure_window_secs`)
+    /// that mark the venue impaired.
+    pub max_failures: u32,
+    pub failure_window_secs: u64,
+}
+
+/// #366: rolling recall-failure accounting behind venue impairment.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VenueHealth {
+    pub failures: u32,
+    pub window_start: u64,
+    pub impaired: bool,
+}
+
+/// Result of one `rebalance_yield` run (#366).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RebalanceReport {
+    pub recalled: i128,
+    pub paid: i128,
+    pub supplied: i128,
+    pub idle_after: i128,
+}
+
 
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -708,6 +756,12 @@ pub enum DataKey {
     CreationBuckets,
     YieldVenue,
     YieldPrincipal,
+    // ── #366 Blend liquidity policy and venue health ─────────────────────
+    LiquidityPolicy,
+    PendingLiquidityPolicy,
+    VenueHealth,
+    /// Ledger sequence of the last `rebalance_yield` (cool-down).
+    LastRebalance,
     CurrentEpoch,
     Epoch(u64),
     EpochDeposits(u64),
@@ -961,13 +1015,8 @@ pub enum Error {
     PendingAdminExpired = 62,
     /// `agent_create_market_and_reveal` was given a malformed resolution
     /// envelope or a rule outside the two primary modes (#64).
-    InvalidResolution = 68,
-    HoldingPeriod = 64,
-    EpochNotReady = 65,
-    EpochNotClosed = 66,
-    // `agent_create_market_and_reveal` was given a malformed resolution
-    // envelope or a rule outside the two primary modes (#64).
     InvalidResolution = 63,
+    /// The vault epoch a deposit/redeem settles against is missing.
     TraceRequired = 64,
     TraceDecisionMismatch = 65,
     TraceMismatch = 66,
@@ -1014,31 +1063,46 @@ pub enum Error {
     TooCloseToClose = 91,
     /// A call to the resolver failed (#273).
     ResolverCallFailed = 92,
-    HoldingPeriod = 83,
-    EpochNotReady = 84,
-    EpochNotClosed = 85,
-    MigrationInProgress = 83,
-    MigrationNotReady = 84,
-    IncompatibleSuccessor = 85,
-    AlreadyMigrated = 86,
+    // ── vault epochs (#256) ────────────────────────────────────────────────
+    /// A vault epoch is still inside its holding period.
+    HoldingPeriod = 93,
+    /// `close_epoch` before the epoch's lifetime has elapsed.
+    EpochNotReady = 94,
+    /// A settle reads an epoch that has not been closed.
+    EpochNotClosed = 95,
+    // ── migration (#321) ────────────────────────────────────────────────────
+    MigrationInProgress = 96,
+    MigrationNotReady = 97,
+    IncompatibleSuccessor = 98,
+    AlreadyMigrated = 99,
     /// The ticket predates #277 (no `TicketMeta`) and cannot be cancelled;
     /// it still drains and can be transferred.
-    TicketNotCancellable = 77,
+    TicketNotCancellable = 100,
     /// `cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.
-    CancelTooEarly = 78,
+    CancelTooEarly = 101,
     // ── #320 core retirement ────────────────────────────────────────────
     /// The core was retired; it can never be current or legacy again.
-    CoreRetired = 79,
+    CoreRetired = 102,
     /// `retire_core` before `init_core_accounting` has run.
-    AccountingNotInitialized = 80,
+    AccountingNotInitialized = 103,
     /// `retire_core` while the core still has index entries or open exposure.
-    CoreNotDrained = 81,
+    CoreNotDrained = 104,
     /// The current market-core cannot be retired.
-    CoreIsCurrent = 82,
+    CoreIsCurrent = 105,
     /// `KnownCores` is full; retire a drained legacy core first.
-    TooManyCores = 87,
+    TooManyCores = 106,
     /// `sweep_retired` on a core that is not retired.
-    CoreNotRetired = 88,
+    CoreNotRetired = 107,
+    // ── #366 Blend liquidity policy ──────────────────────────────────────
+    /// `set_liquidity_policy` given bands outside `low < target < high <= BPS`
+    /// or a non-positive failure window.
+    InvalidLiquidityPolicy = 108,
+    /// `rebalance_yield` within one ledger of the previous rebalance
+    /// (cool-down against same-ledger supply/recall ping-pong).
+    RebalanceCooldown = 109,
+    /// The yield venue is impaired: repeated short recalls stopped new
+    /// allocations until a full recall or admin `clear_impairment`.
+    VenueImpaired = 110,
 }
 
 #[contractevent]
@@ -1390,9 +1454,30 @@ pub struct YieldAllocated {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct YieldRecalled {
     pub pool: Address,
+    /// The balance delta actually received (#366: never the requested amount).
     pub amount: i128,
+    /// What the recall asked for (`amount < requested` is a short recall).
+    pub requested: i128,
     pub principal: i128,
     pub reason: Symbol,
+}
+
+/// #366: one keeper `rebalance_yield` run.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldRebalanced {
+    pub recalled: i128,
+    pub paid: i128,
+    pub supplied: i128,
+    pub idle_after: i128,
+}
+
+/// #366: the venue entered (or left) the impaired state.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VenueImpaired {
+    pub impaired: bool,
+    pub failures: u32,
 }
 
 #[contractevent]
@@ -1659,6 +1744,29 @@ impl Treasury {
         let buckets: Vec<CreationBucket> = Vec::new(&env);
         storage.set(&DataKey::CreationBuckets, &buckets);
         storage.set(&DataKey::YieldPrincipal, &0i128);
+        // #366: default liquidity policy — 15% idle target inside a 10%-25%
+        // hysteresis band, an absolute floor of `max_daily`, and impairment
+        // after three short/failed recalls within an hour.
+        storage.set(
+            &DataKey::LiquidityPolicy,
+            &LiquidityPolicy {
+                target_idle_bps: 1_500,
+                low_bps: 1_000,
+                high_bps: 2_500,
+                min_idle: max_daily,
+                max_failures: 3,
+                failure_window_secs: 3_600,
+            },
+        );
+        storage.set(
+            &DataKey::VenueHealth,
+            &VenueHealth {
+                failures: 0,
+                window_start: env.ledger().timestamp(),
+                impaired: false,
+            },
+        );
+        storage.set(&DataKey::LastRebalance, &0u32);
 
         let full = AgentPolicy {
             roles: ROLE_ALL,
@@ -3114,8 +3222,10 @@ impl Treasury {
             return Err(Error::PriceOutOfBand);
         }
         Self::record_creation(&env, &creation_policy)?;
-        Self::ensure_liquid(&env, &global, seed_amount)?;
-        Self::ensure_unreserved(&env, &global, seed_amount)?;
+        // #366: one spendability gate — recalls `seed + QueueReserved − idle`
+        // from Blend when short, then refuses only if it truly cannot cover
+        // both the seed and the queue reservation.
+        Self::ensure_spendable(&env, &global, seed_amount)?;
 
         let treasury_addr = env.current_contract_address();
         Self::authorize_token_pull(&env, &global, &treasury_addr, seed_amount);
@@ -4027,6 +4137,15 @@ impl Treasury {
             enabled: true,
         };
         env.storage().instance().set(&DataKey::YieldVenue, &venue);
+        // A new venue starts with a clean health record (#366).
+        env.storage().instance().set(
+            &DataKey::VenueHealth,
+            &VenueHealth {
+                failures: 0,
+                window_start: env.ledger().timestamp(),
+                impaired: false,
+            },
+        );
         YieldVenueSet {
             pool,
             max_allocation,
@@ -4035,103 +4154,120 @@ impl Treasury {
         Ok(())
     }
 
-    pub fn allocate_to_yield(env: Env, amount: i128) -> Result<(), Error> {
+    /// #366: the active liquidity policy (bands, floor, impairment trigger).
+    pub fn liquidity_policy(env: Env) -> LiquidityPolicy {
+        Self::load_liquidity_policy(&env)
+    }
+
+    /// Admin-set liquidity policy. Tightening (raising the idle bands or the
+    /// floor, or lowering the impairment trigger) applies immediately;
+    /// loosening goes through the config timelock exactly like
+    /// `propose_trace_policy` (#366).
+    pub fn set_liquidity_policy(env: Env, policy: LiquidityPolicy) -> Result<(), Error> {
         Self::require_admin(&env)?;
-        if amount <= 0 {
-            return Err(Error::InvalidAmount);
+        Self::validate_liquidity_policy(&policy)?;
+        let old = Self::load_liquidity_policy(&env);
+        let tightening = policy.low_bps >= old.low_bps
+            && policy.target_idle_bps >= old.target_idle_bps
+            && policy.high_bps <= old.high_bps
+            && policy.min_idle >= old.min_idle
+            && policy.max_failures <= old.max_failures
+            && policy.failure_window_secs <= old.failure_window_secs;
+        if tightening {
+            env.storage()
+                .instance()
+                .set(&DataKey::LiquidityPolicy, &policy);
+            return Ok(());
         }
-        let venue: YieldVenue = env
+        if env
             .storage()
             .instance()
-            .get(&DataKey::YieldVenue)
-            .ok_or(Error::YieldDisabled)?;
-        if !venue.enabled {
-            return Err(Error::YieldDisabled);
-        }
-        let principal: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::YieldPrincipal)
-            .unwrap_or(0);
-        let new_principal = principal.checked_add(amount).ok_or(Error::InvalidAmount)?;
-        if new_principal > venue.max_allocation {
-            return Err(Error::YieldCapExceeded);
-        }
-        let global = Self::load_global(&env)?;
-        let liquid = Self::idle(&env, &global);
-        if liquid.saturating_sub(amount) < global.max_daily {
-            return Err(Error::DailyCapExceeded);
-        }
-        let treasury = env.current_contract_address();
-        Self::authorize_transfer(&env, &global.collateral, &treasury, &venue.pool, amount);
-        let client = BlendPoolClient::new(&env, &venue.pool);
-        let mut requests = Vec::new(&env);
-        requests.push_back(BlendRequest {
-            request_type: BLEND_REQUEST_SUPPLY,
-            address: global.collateral.clone(),
-            amount,
-        });
-        if client
-            .try_submit(&treasury, &treasury, &treasury, &requests)
-            .is_err()
+            .has(&DataKey::PendingLiquidityPolicy)
         {
-            return Err(Error::YieldWithdrawFailed);
+            return Err(Error::PolicyLoosening);
+        }
+        let executable_at = Self::unlock_time(&env)?;
+        env.storage().instance().set(
+            &DataKey::PendingLiquidityPolicy,
+            &(policy, executable_at),
+        );
+        Ok(())
+    }
+
+    pub fn execute_liquidity_policy(env: Env) -> Result<(), Error> {
+        let (policy, executable_at): (LiquidityPolicy, u64) = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingLiquidityPolicy)
+            .ok_or(Error::TracePolicyNotPending)?;
+        if env.ledger().timestamp() < executable_at {
+            return Err(Error::TraceTimelockActive);
         }
         env.storage()
             .instance()
-            .set(&DataKey::YieldPrincipal, &new_principal);
-        YieldAllocated {
-            pool: venue.pool,
-            amount,
-            principal: new_principal,
+            .remove(&DataKey::PendingLiquidityPolicy);
+        env.storage()
+            .instance()
+            .set(&DataKey::LiquidityPolicy, &policy);
+        Ok(())
+    }
+
+    pub fn cancel_liquidity_policy(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::PendingLiquidityPolicy)
+        {
+            return Err(Error::TracePolicyNotPending);
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingLiquidityPolicy);
+        Ok(())
+    }
+
+    /// #366: rolling recall-failure accounting behind venue impairment.
+    pub fn venue_health(env: Env) -> VenueHealth {
+        Self::load_venue_health(&env)
+    }
+
+    /// #366: admin override that re-enables allocation into an impaired venue.
+    pub fn clear_impairment(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let mut health = Self::load_venue_health(&env);
+        health.impaired = false;
+        health.failures = 0;
+        health.window_start = env.ledger().timestamp();
+        env.storage().instance().set(&DataKey::VenueHealth, &health);
+        VenueImpaired {
+            impaired: false,
+            failures: 0,
         }
         .publish(&env);
         Ok(())
     }
 
-    pub fn recall_from_yield(env: Env, amount: i128) -> Result<(), Error> {
+    /// Admin supply into Blend: a thin gate over the keeper-callable
+    /// `supply_to_yield`, which enforces the caps and the liquidity policy.
+    pub fn allocate_to_yield(env: Env, amount: i128) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        Self::supply_to_yield(&env, amount)
+    }
+
+    /// #366: admin recall. Routes through `recall_up_to`, so a pool that can
+    /// only return part of the ask books the balance delta it actually
+    /// delivered instead of failing (or stranding) the whole amount.
+    pub fn recall_from_yield(env: Env, amount: i128) -> Result<i128, Error> {
         Self::require_admin(&env)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
-        let venue: YieldVenue = env
-            .storage()
-            .instance()
-            .get(&DataKey::YieldVenue)
-            .ok_or(Error::YieldDisabled)?;
         let global = Self::load_global(&env)?;
-        let treasury = env.current_contract_address();
-        let client = BlendPoolClient::new(&env, &venue.pool);
-        let mut requests = Vec::new(&env);
-        requests.push_back(BlendRequest {
-            request_type: BLEND_REQUEST_WITHDRAW,
-            address: global.collateral.clone(),
-            amount,
-        });
-        if client
-            .try_submit(&treasury, &treasury, &treasury, &requests)
-            .is_err()
-        {
-            return Err(Error::YieldWithdrawFailed);
-        }
-        let principal: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::YieldPrincipal)
-            .unwrap_or(0);
-        let new_principal = principal.saturating_sub(amount).max(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::YieldPrincipal, &new_principal);
-        YieldRecalled {
-            pool: venue.pool,
-            amount,
-            principal: new_principal,
-            reason: Symbol::new(&env, "admin"),
-        }
-        .publish(&env);
+        let venue = Self::venue(&env).ok_or(Error::YieldDisabled)?;
+        let got = Self::recall_up_to(&env, &global, &venue, amount, "admin")?;
         Self::drain_after_proceeds(&env);
-        Ok(())
+        Ok(got)
     }
 
     pub fn disable_yield(env: Env) -> Result<(), Error> {
@@ -4141,10 +4277,88 @@ impl Treasury {
             .instance()
             .get::<_, YieldVenue>(&DataKey::YieldVenue)
         {
+            // "Disabled" means no new supply. Recalls — trade-path JIT ones
+            // and `rebalance_yield` — keep working, so disabling a
+            // misbehaving pool drains it instead of stranding principal (#366).
             venue.enabled = false;
             env.storage().instance().set(&DataKey::YieldVenue, &venue);
         }
         Ok(())
+    }
+
+    /// #366: permissionless keeper entrypoint. Recalls idle capital up to the
+    /// policy target whenever the queue is owed money or idle has fallen
+    /// below the low watermark (partially, when the pool is thin), serves
+    /// queued withdrawal tickets head-first, and supplies idle above the high
+    /// watermark back into Blend when the venue is enabled and healthy. The
+    /// one-ledger cool-down prevents same-ledger supply/recall ping-pong.
+    pub fn rebalance_yield(env: Env, max_tickets: u32) -> Result<RebalanceReport, Error> {
+        let global = Self::load_global(&env)?;
+        let policy = Self::load_liquidity_policy(&env);
+        let sequence = env.ledger().sequence();
+        let last: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LastRebalance)
+            .unwrap_or(0);
+        if sequence <= last {
+            return Err(Error::RebalanceCooldown);
+        }
+        env.storage().instance().set(&DataKey::LastRebalance, &sequence);
+
+        let nav = Self::compute_nav(&env, &global)?;
+        let band = |bps: u32| -> i128 {
+            price_math::mul_div_floor(nav.max(0), bps as i128, BPS).unwrap_or(0)
+        };
+        let reserved = Self::reserved(&env);
+        let low = band(policy.low_bps).max(policy.min_idle);
+        let target = band(policy.target_idle_bps).max(policy.min_idle);
+        let high = band(policy.high_bps).max(target);
+
+        let mut recalled = 0;
+        let idle_before = Self::idle(&env, &global);
+        if reserved > 0 || idle_before < low {
+            let want = target.saturating_sub(idle_before).saturating_add(reserved);
+            if want > 0 {
+                if let Some(venue) = Self::venue(&env) {
+                    recalled = Self::recall_up_to(&env, &global, &venue, want, "keeper")?;
+                }
+            }
+        }
+
+        let paid = Self::serve_queue(&env, &global, max_tickets.min(MAX_REBALANCE_TICKETS));
+
+        let mut supplied = 0;
+        let idle = Self::idle(&env, &global);
+        if reserved <= 0 && idle > high {
+            if let Some(venue) = Self::venue(&env) {
+                let health = Self::load_venue_health(&env);
+                let principal = Self::yield_principal(&env);
+                let excess = idle.saturating_sub(target);
+                if venue.enabled
+                    && !health.impaired
+                    && excess > 0
+                    && principal.saturating_add(excess) <= venue.max_allocation
+                    && Self::supply_to_yield(&env, excess).is_ok()
+                {
+                    supplied = excess;
+                }
+            }
+        }
+        let report = RebalanceReport {
+            recalled,
+            paid,
+            supplied,
+            idle_after: Self::idle(&env, &global),
+        };
+        YieldRebalanced {
+            recalled: report.recalled,
+            paid: report.paid,
+            supplied: report.supplied,
+            idle_after: report.idle_after,
+        }
+        .publish(&env);
+        Ok(report)
     }
 
     pub fn withdraw(env: Env, to: Address, amount: i128) -> Result<(), Error> {
@@ -4153,11 +4367,7 @@ impl Treasury {
             return Err(Error::InvalidAmount);
         }
         let global = Self::load_global(&env)?;
-        Self::ensure_liquid(&env, &global, amount)?;
-        let liquid = Self::idle(&env, &global);
-        if liquid < amount {
-            return Err(Error::InsufficientBalance);
-        }
+        Self::ensure_spendable(&env, &global, amount)?;
         token::TokenClient::new(&env, &global.collateral).transfer(
             &env.current_contract_address(),
             &to,
@@ -4836,7 +5046,6 @@ impl Treasury {
         let global = Self::load_global(&env)?;
         let policy = Self::require_agent(&env, &agent, ROLE_TRADE)?;
         Self::check_trade_size(&global, &policy, collateral_in)?;
-        Self::ensure_unreserved(&env, &global, collateral_in)?;
 
         let prices = Self::load_price_policy(&env);
         let client = MarketCoreClient::new(&env, &global.market_core);
@@ -4849,7 +5058,10 @@ impl Treasury {
             .ok_or(Error::InvalidAmount)?;
         let effective_min = min_shares_out.max(floor.max(1));
 
-        Self::ensure_liquid(&env, &global, collateral_in)?;
+        // #366: after the quote, the single spendability check recalls
+        // `collateral_in + QueueReserved − idle` from Blend before refusing,
+        // so a queued ticket no longer fails an otherwise-coverable buy.
+        Self::ensure_spendable(&env, &global, collateral_in)?;
 
         let treasury_addr = env.current_contract_address();
         // market-core's `buy` pulls `collateral_in` from `trader` (here, the
@@ -5041,6 +5253,10 @@ impl Treasury {
         }
     }
 
+    /// Agents may never spend collateral owed to queued withdrawals.
+    /// Superseded by [`Treasury::ensure_spendable`] (#366), which performs the
+    /// same reservation check after a partial Blend recall.
+    #[allow(dead_code)]
     fn ensure_unreserved(env: &Env, global: &GlobalConfig, amount: i128) -> Result<(), Error> {
         let reserved = Self::reserved(env);
         if reserved == 0 {
@@ -6420,28 +6636,131 @@ impl Treasury {
         pos.supply_shares
     }
 
-    fn ensure_liquid(env: &Env, global: &GlobalConfig, needed: i128) -> Result<(), Error> {
-        let liquid = Self::idle(env, global);
-        if liquid >= needed {
-            return Ok(());
-        }
-        let venue: YieldVenue = match env
-            .storage()
+    // ----- Blend liquidity policy (#366) --------------------------------------
+
+    /// Most tickets one `rebalance_yield` may pay, bounding its footprint (#366).
+    const MAX_REBALANCE_TICKETS: u32 = 8;
+
+    fn load_liquidity_policy(env: &Env) -> LiquidityPolicy {
+        env.storage()
             .instance()
-            .get::<_, YieldVenue>(&DataKey::YieldVenue)
+            .get(&DataKey::LiquidityPolicy)
+            .unwrap_or(LiquidityPolicy {
+                target_idle_bps: 1_500,
+                low_bps: 1_000,
+                high_bps: 2_500,
+                min_idle: 0,
+                max_failures: 3,
+                failure_window_secs: 3_600,
+            })
+    }
+
+    fn validate_liquidity_policy(policy: &LiquidityPolicy) -> Result<(), Error> {
+        if !(policy.low_bps < policy.target_idle_bps
+            && policy.target_idle_bps < policy.high_bps
+            && policy.high_bps <= BPS as u32)
+            || policy.min_idle < 0
+            || policy.max_failures == 0
+            || policy.failure_window_secs == 0
         {
-            Some(v) if v.enabled => v,
-            _ => return Err(Error::InsufficientBalance),
-        };
-        let shortfall = needed - liquid;
-        let to_withdraw = shortfall.saturating_add(1);
+            return Err(Error::InvalidLiquidityPolicy);
+        }
+        Ok(())
+    }
+
+    fn venue(env: &Env) -> Option<YieldVenue> {
+        env.storage().instance().get(&DataKey::YieldVenue)
+    }
+
+    fn load_venue_health(env: &Env) -> VenueHealth {
+        env.storage()
+            .instance()
+            .get(&DataKey::VenueHealth)
+            .unwrap_or(VenueHealth {
+                failures: 0,
+                window_start: env.ledger().timestamp(),
+                impaired: false,
+            })
+    }
+
+    /// Books one recall outcome into the venue's health record. A short or
+    /// failed recall (`got < want`) counts; a full recall resets the window
+    /// and clears an existing impairment (#366).
+    fn note_recall(env: &Env, got: i128, want: i128, policy: &LiquidityPolicy) -> bool {
+        let mut health = Self::load_venue_health(env);
+        let now = env.ledger().timestamp();
+        if now.saturating_sub(health.window_start) > policy.failure_window_secs {
+            health.failures = 0;
+            health.window_start = now;
+        }
+        let impaired;
+        if got >= want {
+            health.failures = 0;
+            health.window_start = now;
+            impaired = false;
+        } else {
+            health.failures = health.failures.saturating_add(1);
+            impaired = health.failures >= policy.max_failures;
+        }
+        let was_impaired = health.impaired;
+        health.impaired = impaired || health.impaired;
+        env.storage().instance().set(&DataKey::VenueHealth, &health);
+        if health.impaired != was_impaired {
+            VenueImpaired {
+                impaired: health.impaired,
+                failures: health.failures,
+            }
+            .publish(env);
+        }
+        health.impaired
+    }
+
+    /// Underlying the pool could actually return for `collateral` right now,
+    /// or `None` when the reserve read itself fails (#366: fail closed on the
+    /// amount, never by trapping — the caller then asks for the full want).
+    fn pool_available(env: &Env, venue: &YieldVenue, collateral: &Address) -> Option<i128> {
+        let client = BlendPoolClient::new(env, &venue.pool);
+        match client.try_available(collateral) {
+            Ok(Ok(v)) => Some(v.max(0)),
+            _ => None,
+        }
+    }
+
+    /// Shared supply path for admin `allocate_to_yield` and the keeper's
+    /// excess sweep. Enforces the venue's enabled/health state, the
+    /// allocation cap, and the idle floor (`max_daily` and the policy's
+    /// `min_idle`), so keeper supply stays strictly inside admin policy (#366).
+    fn supply_to_yield(env: &Env, amount: i128) -> Result<(), Error> {
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let venue = Self::venue(env).ok_or(Error::YieldDisabled)?;
+        if !venue.enabled {
+            return Err(Error::YieldDisabled);
+        }
+        if Self::load_venue_health(env).impaired {
+            return Err(Error::VenueImpaired);
+        }
+        let principal = Self::yield_principal(env);
+        let new_principal = principal.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        if new_principal > venue.max_allocation {
+            return Err(Error::YieldCapExceeded);
+        }
+        let global = Self::load_global(env)?;
+        let policy = Self::load_liquidity_policy(env);
+        let floor = global.max_daily.max(policy.min_idle);
+        let liquid = Self::idle(env, &global);
+        if liquid.saturating_sub(amount) < floor {
+            return Err(Error::DailyCapExceeded);
+        }
         let treasury = env.current_contract_address();
+        Self::authorize_transfer(env, &global.collateral, &treasury, &venue.pool, amount);
         let client = BlendPoolClient::new(env, &venue.pool);
         let mut requests = Vec::new(env);
         requests.push_back(BlendRequest {
-            request_type: BLEND_REQUEST_WITHDRAW,
+            request_type: BLEND_REQUEST_SUPPLY,
             address: global.collateral.clone(),
-            amount: to_withdraw,
+            amount,
         });
         if client
             .try_submit(&treasury, &treasury, &treasury, &requests)
@@ -6449,28 +6768,113 @@ impl Treasury {
         {
             return Err(Error::YieldWithdrawFailed);
         }
-        let principal: i128 = env
-            .storage()
+        env.storage()
             .instance()
-            .get(&DataKey::YieldPrincipal)
-            .unwrap_or(0);
-        let new_principal = principal.saturating_sub(to_withdraw).max(0);
+            .set(&DataKey::YieldPrincipal, &new_principal);
+        YieldAllocated {
+            pool: venue.pool,
+            amount,
+            principal: new_principal,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Asks the pool for at most `want` underlying and books the balance
+    /// delta actually received (#366). `ask` is capped by the pool's
+    /// available liquidity when the reserve read succeeds, rounded up one
+    /// unit for bToken rounding, and `YieldPrincipal` is reduced by the
+    /// measured delta — never by the requested amount. A pool that traps
+    /// fails the recall with `YieldWithdrawFailed`; a short recall is a
+    /// success that returns less than `want`.
+    fn recall_up_to(
+        env: &Env,
+        global: &GlobalConfig,
+        venue: &YieldVenue,
+        want: i128,
+        reason: &str,
+    ) -> Result<i128, Error> {
+        if want <= 0 {
+            return Ok(0);
+        }
+        let policy = Self::load_liquidity_policy(env);
+        let treasury = env.current_contract_address();
+        let idle_before = Self::idle(env, global);
+        let principal = Self::yield_principal(env);
+        if principal <= 0 {
+            return Ok(0);
+        }
+        // Ask one unit above the need: bToken burns round against us.
+        let mut ask = want.saturating_add(1);
+        if let Some(available) = Self::pool_available(env, venue, &global.collateral) {
+            ask = ask.min(available.saturating_add(1));
+        }
+        let mut got = 0;
+        if ask > 0 {
+            let client = BlendPoolClient::new(env, &venue.pool);
+            let mut requests = Vec::new(env);
+            requests.push_back(BlendRequest {
+                request_type: BLEND_REQUEST_WITHDRAW,
+                address: global.collateral.clone(),
+                amount: ask,
+            });
+            if client
+                .try_submit(&treasury, &treasury, &treasury, &requests)
+                .is_err()
+            {
+                Self::note_recall(env, 0, want, &policy);
+                return Err(Error::YieldWithdrawFailed);
+            }
+            let idle_after = Self::idle(env, global);
+            got = idle_after.saturating_sub(idle_before).max(0).min(principal);
+        }
+        let new_principal = principal.saturating_sub(got).max(0);
         env.storage()
             .instance()
             .set(&DataKey::YieldPrincipal, &new_principal);
         YieldRecalled {
-            pool: venue.pool,
-            amount: to_withdraw,
+            pool: venue.pool.clone(),
+            amount: got,
+            requested: want,
             principal: new_principal,
-            reason: Symbol::new(env, "jit"),
+            reason: Symbol::new(env, reason),
         }
         .publish(env);
+        Self::note_recall(env, got, want, &policy);
+        Ok(got)
+    }
 
-        let new_liquid = Self::idle(env, global);
-        if new_liquid < needed {
+    /// One spendability gate for every path that spends idle capital (#366):
+    /// recall enough to cover `amount` **plus the withdrawal queue's
+    /// reservation**, then refuse only when the pool genuinely cannot
+    /// provide it. Replaces the mis-ordered `ensure_unreserved` before
+    /// `ensure_liquid` pairs, which failed buys with `CapitalReserved`
+    /// even when a recall could have covered both the trade and the queue.
+    fn ensure_spendable(env: &Env, global: &GlobalConfig, amount: i128) -> Result<(), Error> {
+        let reserved = Self::reserved(env);
+        let idle = Self::idle(env, global);
+        if idle < amount.saturating_add(reserved) {
+            if let Some(venue) = Self::venue(env) {
+                let want = amount.saturating_add(reserved).saturating_sub(idle);
+                Self::recall_up_to(env, global, &venue, want, "jit")?;
+            }
+        }
+        let idle = Self::idle(env, global);
+        if idle.saturating_sub(amount) < reserved {
+            return Err(Error::CapitalReserved);
+        }
+        if idle < amount {
             return Err(Error::InsufficientBalance);
         }
         Ok(())
+    }
+
+    /// Pays queued withdrawal tickets head-first from idle (#366). Delegates
+    /// to the #277 window drain, which is already strictly FIFO (only the
+    /// head window is ever paid) and never fails the caller; `max_tickets`
+    /// bounds the ids touched.
+    fn serve_queue(env: &Env, global: &GlobalConfig, max_tickets: u32) -> i128 {
+        Self::drain_queue(env, global, max_tickets.max(1))
     }
 
     fn market_exposure(env: &Env, core: &Address, market_id: u64) -> MarketExposure {
@@ -11396,19 +11800,27 @@ mod test {
                         panic!("mock blend withdraw failed");
                     }
                     let under: bool = env.storage().instance().get(&101u32).unwrap_or(false);
-                    let transfer_amt = if under && req.amount > 1 {
+                    // #366: utilization cap — the mock returns at most the
+                    // free liquidity a test configured with `set_available`,
+                    // so a recall can be short without trapping.
+                    let cap: i128 = env.storage().instance().get(&102u32).unwrap_or(i128::MAX / 4);
+                    let wanted = if under && req.amount > 1 {
                         req.amount - 1
                     } else {
                         req.amount
                     };
+                    let transfer_amt = wanted.min(cap);
+                    if transfer_amt <= 0 {
+                        continue;
+                    }
                     token::TokenClient::new(&env, &req.address).transfer(
                         &env.current_contract_address(),
                         &to,
                         &transfer_amt,
                     );
                     let mut pos = Self::get_positions(env.clone(), spender.clone());
-                    pos.supply_shares = if pos.supply_shares >= req.amount {
-                        pos.supply_shares - req.amount
+                    pos.supply_shares = if pos.supply_shares >= transfer_amt {
+                        pos.supply_shares - transfer_amt
                     } else {
                         0
                     };
@@ -11428,12 +11840,22 @@ mod test {
                 })
         }
 
+        /// #366: free underlying the mock pool can return right now; defaults
+        /// to "no utilization cap" until a test lowers it.
+        pub fn available(env: Env, _asset: Address) -> i128 {
+            env.storage().instance().get(&102u32).unwrap_or(i128::MAX / 4)
+        }
+
         pub fn set_fail_withdraw(env: Env, fail: bool) {
             env.storage().instance().set(&100u32, &fail);
         }
 
         pub fn set_under_deliver(env: Env, under: bool) {
             env.storage().instance().set(&101u32, &under);
+        }
+
+        pub fn set_available(env: Env, amount: i128) {
+            env.storage().instance().set(&102u32, &amount.max(0));
         }
     }
 
@@ -11595,6 +12017,227 @@ mod test {
 
         let err = f.treasury.try_set_yield_venue(&pool2, &(200 * USDC));
         assert_eq!(err, Err(Ok(Error::VenueHasPrincipal)));
+    }
+
+    // ── #366: Blend liquidity shortfalls never block settlement ────────────
+
+    /// Queue one withdrawal ticket worth about `assets` of collateral by
+    /// asking `owner` (the admin, whose shares cover the whole vault) to
+    /// redeem while most idle capital sits in Blend.
+    fn queue_ticket_worth(f: &Fixture, assets: i128) -> i128 {
+        let nav = f.treasury.nav().max(1);
+        let supply = f.treasury.total_shares().max(1);
+        let shares = (assets * supply) / nav.max(assets);
+        let (paid, _ticket) = f.treasury.request_withdraw(&f.admin, &shares.max(1));
+        assets - paid
+    }
+
+    #[test]
+    fn buy_succeeds_with_partial_pool_liquidity_when_enough_for_trade() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+
+        // The pool can only return exactly the shortfall (+ rounding).
+        MockBlendPoolClient::new(&f.env, &pool).set_available(&(6 * USDC));
+
+        assert!(f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0)
+            .is_ok());
+        assert_eq!(f.treasury.capital_breakdown().yield_principal, 934 * USDC);
+    }
+
+    #[test]
+    fn buy_with_queued_ticket_recalls_amount_plus_reserved() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC)); // 60 USDC idle
+        let reserved = queue_ticket_worth(&f, 100 * USDC);
+        assert!(reserved > 0);
+        assert_eq!(f.treasury.queue_reserved(), reserved);
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+
+        // Enough free pool liquidity to cover trade + reservation.
+        MockBlendPoolClient::new(&f.env, &pool).set_available(&(60 * USDC));
+        assert!(f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0)
+            .is_ok());
+        // The queue's reservation survived the buy untouched.
+        assert_eq!(f.treasury.queue_reserved(), reserved);
+    }
+
+    #[test]
+    fn create_market_and_buy_use_same_spendable_check() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        let reserved = queue_ticket_worth(&f, 100 * USDC);
+        assert!(reserved > 0);
+        f.treasury.withdraw(&f.admin, &(55 * USDC)); // 5 USDC idle
+
+        MockBlendPoolClient::new(&f.env, &pool).set_available(&(60 * USDC));
+        let close = f.env.ledger().timestamp() + 5_000;
+        // Seed 10 USDC plus the queue's reservation is recallable in one gate.
+        assert!(f
+            .treasury
+            .try_agent_create_market(
+                &f.agent,
+                &BytesN::from_array(&f.env, &[91u8; 32]),
+                &BytesN::from_array(&f.env, &[92u8; 32]),
+                &String::from_str(&f.env, "ipfs://spendable"),
+                &Category::Crypto,
+                &close,
+                &(10 * USDC),
+                &5_000u32,
+            )
+            .is_ok());
+        assert_eq!(f.treasury.queue_reserved(), reserved);
+    }
+
+    #[test]
+    fn rebalance_serves_queue_fifo_with_partial_liquidity() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        let reserved = queue_ticket_worth(&f, 200 * USDC);
+        assert!(reserved > 0);
+
+        // Thin pool: the recall only partially tops idle up, yet the head
+        // ticket is still paid from what arrived — never skipped past.
+        MockBlendPoolClient::new(&f.env, &pool).set_available(&(60 * USDC));
+        let report = f.treasury.rebalance_yield(&8u32);
+        assert!(report.recalled > 0);
+        assert!(report.paid > 0);
+        assert!(report.supplied == 0);
+        assert!(f.treasury.queue_reserved() < reserved);
+    }
+
+    #[test]
+    fn rebalance_supplies_excess_above_high_watermark_only() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(2_000 * USDC));
+
+        let before = f.treasury.capital_breakdown().yield_principal;
+        let report = f.treasury.rebalance_yield(&8u32);
+        // Idle (1000 USDC) is above the 25% high watermark: the keeper
+        // supplies the excess above the 15% target, never below it.
+        assert!(report.recalled == 0);
+        assert!(report.paid == 0);
+        assert!(report.supplied > 0);
+        assert_eq!(
+            f.treasury.capital_breakdown().yield_principal,
+            before + report.supplied
+        );
+        assert!(f.treasury.liquid_capital() >= 150 * USDC);
+    }
+
+    #[test]
+    fn repeated_short_recalls_mark_venue_impaired_and_block_allocate() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+
+        // Three buys whose recalls all come back short (1 USDC available).
+        MockBlendPoolClient::new(&f.env, &pool).set_available(&(1 * USDC));
+        for _ in 0..3 {
+            let _ = f
+                .treasury
+                .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0);
+        }
+        assert!(f.treasury.venue_health().impaired);
+        assert_eq!(
+            f.treasury.try_allocate_to_yield(&(10 * USDC)),
+            Err(Ok(Error::VenueImpaired))
+        );
+    }
+
+    #[test]
+    fn full_recall_clears_impairment() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC));
+
+        let client = MockBlendPoolClient::new(&f.env, &pool);
+        client.set_available(&(1 * USDC));
+        for _ in 0..3 {
+            let _ = f
+                .treasury
+                .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0);
+        }
+        assert!(f.treasury.venue_health().impaired);
+
+        // A recall the pool fully satisfies clears the impairment.
+        client.set_available(&(940 * USDC));
+        f.treasury.recall_from_yield(&(30 * USDC));
+        assert!(!f.treasury.venue_health().impaired);
+    }
+
+    #[test]
+    fn disable_yield_still_allows_recall_and_rebalance() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        let reserved = queue_ticket_worth(&f, 200 * USDC);
+        assert!(reserved > 0);
+
+        f.treasury.disable_yield();
+        assert_eq!(
+            f.treasury.try_allocate_to_yield(&(10 * USDC)),
+            Err(Ok(Error::YieldDisabled))
+        );
+
+        // Disabled means "stop allocating": recalls still work…
+        f.treasury.recall_from_yield(&(50 * USDC));
+        assert!(f.treasury.capital_breakdown().yield_principal <= 890 * USDC);
+        // …and the keeper rebalances (recall + queue service, no supply).
+        let report = f.treasury.rebalance_yield(&8u32);
+        assert!(report.supplied == 0);
+        assert!(f.treasury.queue_reserved() < reserved);
+    }
+
+    #[test]
+    fn principal_reduced_by_actual_delta_on_partial_recall() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+
+        // Shortfall is 5 USDC for a 15 USDC buy; the pool can only return 6.
+        MockBlendPoolClient::new(&f.env, &pool).set_available(&(6 * USDC));
+        assert!(f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0)
+            .is_ok());
+        // Booked by the measured balance delta, never the requested amount.
+        assert_eq!(f.treasury.capital_breakdown().yield_principal, 934 * USDC);
+    }
+
+    #[test]
+    fn rebalance_cool_down_blocks_same_ledger_ping_pong() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+
+        let _ = f.treasury.rebalance_yield(&8u32);
+        assert_eq!(
+            f.treasury.try_rebalance_yield(&8u32),
+            Err(Ok(Error::RebalanceCooldown))
+        );
     }
 
     #[test]

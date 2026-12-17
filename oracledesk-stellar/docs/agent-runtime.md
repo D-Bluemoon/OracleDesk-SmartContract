@@ -456,3 +456,46 @@ refused. Configure the exposure band and hedge budgets with
 `MAKER_INVENTORY_MAX_DELTA_BPS`, `MAKER_INVENTORY_REBALANCE_BPS`,
 `MAKER_HEDGE_MAX_STROOPS`, `MAKER_HEDGE_DAILY_STROOPS`, and
 `MAKER_HEDGE_MIN_SECS_TO_CLOSE`.
+
+## Arbitrage execution bounds (#368)
+
+The cross-market arbitrage task (`runtime/tasks/arbitrage.ts`) submits every
+leg and unwind through the treasury's bounded entrypoints —
+`agent_buy_v2` / `agent_sell_v2` — never through legacy `agent_buy` /
+`agent_sell`:
+
+- **Limit prices.** Each leg's `limit_price_bps` is derived from the plan's
+  own profit budget (`core/strategies/arb-limits.ts`, default
+  `leg2-reserve` split: leg one keeps its quoted cost plus
+  `ARB_MAX_LEG_LOSS`, leg two receives the remainder), computed against the
+  leg's *minimum* share count so a fill at the minimum cannot trip
+  `LimitPriceExceeded`, and capped by the treasury's on-chain price policy
+  (`max_buy_price_bps`) read fresh each tick.
+- **Deadlines.** Each submission recomputes `deadline = ledgerTime() +
+  ARB_LEG_DEADLINE_SECS` (default 30 s) from the latest ledger close time,
+  never from the planning snapshot. A `DeadlineExpired` or
+  `LimitPriceExceeded` rejection is journaled as `leg1:expired` /
+  `leg2:expired` and treated as a definitive non-fill — market-core checks
+  both before any state change, so recovery performs no position
+  reconciliation for them.
+- **Re-sizing.** Leg two buys leg one's *actual* fill; its cost is
+  recomputed exactly from fresh reserves (`leg2:resized`), and the re-sized
+  plan must still clear `ARB_MIN_PROFIT_STROOPS` / `ARB_MIN_PROFIT_BPS` or
+  leg one is unwound instead of hedged at a loss.
+- **Bounded unwind.** The unwind never realizes below `ARB_UNWIND_FLOOR_BPS`
+  of leg one's average cost; `ARB_UNWIND_ACCEPT_LOSS` relaxes that floor
+  stepwise across `ARB_MAX_UNWIND_RETRIES` attempts. When even the largest
+  partial sell cannot meet the floor, the executor journals
+  `unwind:deferred` and leaves the position for the next tick rather than
+  dumping into a thin pool; recovery resumes a deferred unwind with a fresh
+  floor check.
+- **Trace-before-action.** The plan trace (relation, graph hash, snapshots,
+  plan, derived limits) is published and enqueued through the shared
+  pending-trace queue before leg one; a result trace (action `sell` for
+  unwinds) closes the plan afterwards.
+- **Router preference.** With `ARB_USE_ROUTER=1` and a deployment that
+  carries `contracts.router`, both legs are submitted atomically with
+  per-leg limits and a single deadline; the two-leg path remains the
+  fallback (`router:done` / `router:failed` journal steps).
+- **agentd.** `npm run agentd -- --tasks arbitrage` runs the task; it is
+  registered but off unless `ARB_ENABLED=1`.

@@ -253,6 +253,15 @@
       "read_bytes": 0,
       "write_bytes": 6080,
       "events_bytes": 3996
+    },
+    "treasury.rebalance_yield.queue_8": {
+      "cpu_insns": 14448654,
+      "mem_bytes": 12431954,
+      "read_entries": 42,
+      "write_entries": 36,
+      "read_bytes": 0,
+      "write_bytes": 6080,
+      "events_bytes": 3996
     }
   }
 }

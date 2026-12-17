@@ -4,22 +4,47 @@
  * every relation in ARB_RELATIONS_FILE: reads both markets and the treasury's
  * positions through the bindings, validates the relation, plans, applies the
  * risk checks and executes. Dry-run plans and logs without trading.
+ *
+ * #368: execution goes through the treasury's bounded v2 entrypoints —
+ * `agent_buy_v2` / `agent_sell_v2` with per-leg `limit_price_bps` derived
+ * from the plan's profit budget (capped by the treasury's on-chain price
+ * policy) and ledger-time deadlines — never through legacy `agent_buy` /
+ * `agent_sell`.
  */
 import { readFileSync } from "node:fs";
 import type { ArbConfig } from "../../core/config.js";
 import { checkArbPlan } from "../../core/risk.js";
-import { executeArbPlan, FileArbJournal, recoverArbitrage, type ArbChain, type ArbJournal, type ExecutorDeps } from "../../core/strategies/arb-executor.js";
+import { BPS } from "../../core/fpmm.js";
+import { capByPolicy, legLimits, type LegLimits } from "../../core/strategies/arb-limits.js";
+import {
+  executeArbPlan,
+  FileArbJournal,
+  recoverArbitrage,
+  type ArbChain,
+  type ArbJournal,
+  type ExecutorDeps,
+} from "../../core/strategies/arb-executor.js";
 import { parseRelations, planArbitrage, validateRelation, type Holding, type MarketSnapshot } from "../../core/strategies/arbitrage.js";
 import type { TraceStore } from "../../core/trace.js";
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import { openingsAllowed } from "./mode.js";
+import { recordPendingTrace } from "./traces.js";
 import type { Task, TaskContext } from "../runtime.js";
 
 export type ArbAdapter = Pick<
   StellarAdapter,
-  "mode" | "agent" | "getMarket" | "treasuryPosition" | "riskCaps" | "marketSpent" | "agentBuy" | "agentSell" | "publishTrace"
+  | "mode"
+  | "agent"
+  | "getMarket"
+  | "treasuryPosition"
+  | "riskCaps"
+  | "marketSpent"
+  | "agentBuyV2"
+  | "agentSellV2"
+  | "ledgerTime"
+  | "publishTrace"
 > &
-  Partial<Pick<StellarAdapter, "treasuryMode">>;
+  Partial<Pick<StellarAdapter, "treasuryMode" | "treasuryPricePolicy">>;
 
 export interface ArbDeps {
   adapter: ArbAdapter;
@@ -35,7 +60,7 @@ function value<T>(r: { dryRun: boolean; value?: T }, what: string): T {
   return r.value as T;
 }
 
-/** The executor's chain operations, through the real adapter. */
+/** The executor's chain operations, through the real adapter's v2 calls. */
 export function adapterChain(adapter: ArbAdapter): ArbChain {
   return {
     async market(id) {
@@ -44,13 +69,32 @@ export function adapterChain(adapter: ArbAdapter): ArbChain {
       return { id, reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps, closeTime: m.closeTime, status: m.status, resolutionHash: m.resolutionHash };
     },
     position: (id) => adapter.treasuryPosition(id),
+    async ledgerTime() {
+      return adapter.ledgerTime();
+    },
     async buy(a) {
-      const r = await adapter.agentBuy({ market_id: a.marketId, outcome: { tag: a.outcome, values: undefined }, collateral_in: a.collateralIn, min_shares_out: a.minSharesOut });
-      return value(r, "agent_buy");
+      // agent_buy_v2: per-share limit price and a ledger-time deadline (#368).
+      const r = await adapter.agentBuyV2({
+        market_id: a.marketId,
+        outcome: { tag: a.outcome, values: undefined },
+        collateral_in: a.collateralIn,
+        min_shares_out: a.minSharesOut,
+        limit_price_bps: Number(a.limitPriceBps),
+        deadline: a.deadline,
+      });
+      return value(r, "agent_buy_v2");
     },
     async sell(a) {
-      const r = await adapter.agentSell({ market_id: a.marketId, outcome: { tag: a.outcome, values: undefined }, collateral_out: a.collateralOut, max_shares_in: a.maxSharesIn });
-      return value(r, "agent_sell");
+      // agent_sell_v2: a non-zero limit price is the unwind's price floor (#368).
+      const r = await adapter.agentSellV2({
+        market_id: a.marketId,
+        outcome: { tag: a.outcome, values: undefined },
+        collateral_out: a.collateralOut,
+        max_shares_in: a.maxSharesIn,
+        limit_price_bps: Number(a.limitPriceBps),
+        deadline: a.deadline,
+      });
+      return value(r, "agent_sell_v2");
     },
     async publishTrace(a) {
       await adapter.publishTrace({ agent: adapter.agent, market_id: a.marketId, action: "buy", trace_hash: Buffer.from(a.traceHash, "hex"), ipfs_cid: a.cid });
@@ -68,20 +112,47 @@ function openLegs(journal: ArbJournal): number {
   return [...open.values()].reduce((a, b) => a + b, 0);
 }
 
+/** Limits for one plan, capped by the treasury's on-chain price band (#368). */
+async function limitsFor(adapter: ArbAdapter, cfg: ArbConfig, plan: Parameters<typeof legLimits>[0]): Promise<LegLimits> {
+  const limits = legLimits(plan, cfg.minProfit, "leg2-reserve", cfg.maxLegLoss);
+  const policy = adapter.treasuryPricePolicy
+    ? await adapter.treasuryPricePolicy().catch(() => undefined)
+    : undefined;
+  const cap = policy && policy.maxBuyBps > 0n ? policy.maxBuyBps : undefined;
+  return {
+    leg1Bps: capByPolicy(limits.leg1Bps, cap),
+    leg2Bps: capByPolicy(limits.leg2Bps, cap),
+  };
+}
+
 export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void> {
   const journal = d.journal ?? new FileArbJournal(d.cfg.journalFile);
   const live = d.adapter.mode === "live";
+  const chain = adapterChain(d.adapter);
   const executor: ExecutorDeps = {
-    chain: adapterChain(d.adapter),
+    chain,
     journal,
     traceStore: d.traceStore,
     maxLegLoss: d.cfg.maxLegLoss,
     maxUnwindRetries: d.cfg.maxUnwindRetries,
     now: d.nowSecs,
     log: (event, fields) => ctx.log.info(event, fields),
+    thresholds: { minProfit: d.cfg.minProfit, minProfitBps: d.cfg.minProfitBps },
+    legDeadlineSecs: d.cfg.legDeadlineSecs,
+    unwindFloorBps: d.cfg.unwindFloorBps,
+    unwindAcceptLoss: d.cfg.unwindAcceptLoss,
+    useRouter: d.cfg.useRouter,
+    // #349 hook: keep the plan/result traces in the shared pending queue.
+    pendingTrace: (t) => recordPendingTrace(ctx, {
+      marketId: t.marketId,
+      action: t.action,
+      traceHash: t.traceHash,
+      cid: t.cid,
+    }),
   };
+  const defaultLimits: LegLimits = { leg1Bps: BPS, leg2Bps: BPS };
   if (live) {
-    for (const r of await ctx.submit(() => recoverArbitrage(executor), "arb:recover")) ctx.log.info("ARB_RECOVERED", { ...r });
+    for (const r of await ctx.submit(() => recoverArbitrage(executor, defaultLimits), "arb:recover")) ctx.log.info("ARB_RECOVERED", { ...r });
   }
 
   // Recovery above may unwind (a reduction); planning new legs opens exposure.
@@ -89,7 +160,6 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
   const graph = parseRelations((d.readFile ?? ((p) => readFileSync(p, "utf8")))(d.cfg.relationsFile!));
   const caps = await d.adapter.riskCaps();
   const dailyRemaining = caps.maxDaily > caps.dailyUsed ? caps.maxDaily - caps.dailyUsed : 0n;
-  const chain = adapterChain(d.adapter);
   const usable = (caps.maxMarket * (10_000n - d.cfg.marketHeadroomBps)) / 10_000n;
 
   for (const rel of graph.relations) {
@@ -124,8 +194,9 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
       ctx.log.info("ARB_NO_PLAN", { relation: rel.id, reason: result.reason });
       continue;
     }
+    const plan = result.plan;
     const risk = checkArbPlan(
-      result.plan,
+      plan,
       { maxTrade: caps.maxTrade, maxMarket: caps.maxMarket, marketSpent: spent, dailyRemaining, openLegs: openLegs(journal) },
       { maxNotional: d.cfg.maxNotional, maxUnhedged: d.cfg.maxUnhedged, marketHeadroomBps: d.cfg.marketHeadroomBps, maxOpenLegs: d.cfg.maxOpenLegs, maxUnwindRetries: d.cfg.maxUnwindRetries },
     );
@@ -133,10 +204,10 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
       ctx.log.warn("ARB_RISK_REJECTED", { relation: rel.id, problems: risk });
       continue;
     }
-    ctx.log.info("ARB_PLAN", { relation: rel.id, shares: result.plan.shares, cost: result.plan.cost, profit: result.plan.profit, profitBps: result.plan.profitBps });
+    ctx.log.info("ARB_PLAN", { relation: rel.id, shares: plan.shares, cost: plan.cost, profit: plan.profit, profitBps: plan.profitBps });
     if (!live) continue;
-    const plan = result.plan;
-    const outcome = await ctx.submit(() => executeArbPlan(plan, executor), `arb:${rel.id}`);
+    const limits = await limitsFor(d.adapter, d.cfg, plan);
+    const outcome = await ctx.submit(() => executeArbPlan(plan, executor, limits), `arb:${rel.id}`);
     ctx.log.info("ARB_RESULT", { ...outcome });
   }
 }

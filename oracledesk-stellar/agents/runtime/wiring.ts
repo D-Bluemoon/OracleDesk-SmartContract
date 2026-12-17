@@ -324,6 +324,7 @@ export function traderDeps(
     nowSecs,
     dueDiligence,
     riskCheck,
+    rebalanceIntervalMs: t.rebalanceIntervalMs,
   };
 }
 
