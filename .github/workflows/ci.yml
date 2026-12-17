@@ -187,6 +187,14 @@ jobs:
     name: Node (bindings, x402, agents)
     runs-on: ubuntu-latest
     needs: build
+    services:
+      # #343: Redis-backed payment ledger and lease tests.
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -228,6 +236,8 @@ jobs:
         run: ./scripts/ci/install-bindings.sh
 
       - name: x402 — install, typecheck, test
+        env:
+          REDIS_URL: redis://localhost:6379/15
         run: |
           cd x402
           npm ci

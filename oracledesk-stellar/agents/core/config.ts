@@ -274,6 +274,18 @@ export const EnvSchema = z.object({
   MAKER_HEDGE_DAILY_STROOPS: stroopsField(1_000_000_000n, 1n),
   MAKER_HEDGE_MIN_SECS_TO_CLOSE: intField(300, 0, 365 * 86_400),
   DEADLINE_SECS: intField(60, 1, 86_400),
+  // #342 trader exit policy. Off by default (see docs/simulation.md).
+  EXIT_ENABLED: z.string().optional(),
+  EXIT_TAKE_PROFIT_BPS: intField(2_500, 0, 1_000_000),
+  EXIT_STOP_LOSS_BPS: bpsField(2_000),
+  EXIT_REVERSAL_BPS: bpsField(300),
+  EXIT_PRECLOSE_SECS: intField(1_800, 0, 365 * 86_400),
+  EXIT_PRECLOSE_KEEP_BPS: bpsField(5_000),
+  EXIT_HYSTERESIS_BPS: bpsField(200),
+  EXIT_COOLDOWN_SECS: intField(600, 0, 30 * 86_400),
+  EXIT_IMPACT_MARGIN_BPS: bpsField(50),
+  EXIT_MIN_STROOPS: stroopsField(1_000_000n, 1n),
+  EXIT_LIMIT_TOLERANCE_BPS: bpsField(200),
   MARKET_CLOSE_IN_SECS: intField(3600, 1, 365 * 86_400),
   AGENT_STARTUP_PROBE_TIMEOUT_MS: intField(DEFAULT_PROBE_TIMEOUT_MS, 1, 600_000),
   AGENT_ALLOW_MAINNET: z.string().optional(),
@@ -510,6 +522,23 @@ export interface TradingConfig {
   fairUncertaintyBps: number;
   /** #331 volatility-model estimator settings. */
   volatility: VolatilityConfig;
+  /** #342 exit policy; `enabled` defaults to false. */
+  exit: ExitConfig;
+}
+
+export interface ExitConfig {
+  enabled: boolean;
+  takeProfitBps: number;
+  stopLossBps: number;
+  reversalBps: number;
+  preCloseSecs: number;
+  preCloseKeepBps: number;
+  hysteresisBps: number;
+  cooldownSecs: number;
+  impactMarginBps: number;
+  /** Stroops, as a decimal string so the config stays JSON-printable. */
+  minExitStroops: string;
+  limitToleranceBps: number;
 }
 
 export interface VolatilityConfig {
@@ -677,6 +706,19 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
         hybridFeedFailureBps: e.VOL_HYBRID_FEED_FAILURE_BPS!,
         calibrationReport: e.VOL_CALIBRATION_REPORT,
         calibrationReportHash: e.VOL_CALIBRATION_REPORT_HASH,
+      },
+      exit: {
+        enabled: truthy(e.EXIT_ENABLED),
+        takeProfitBps: e.EXIT_TAKE_PROFIT_BPS!,
+        stopLossBps: e.EXIT_STOP_LOSS_BPS!,
+        reversalBps: e.EXIT_REVERSAL_BPS!,
+        preCloseSecs: e.EXIT_PRECLOSE_SECS!,
+        preCloseKeepBps: e.EXIT_PRECLOSE_KEEP_BPS!,
+        hysteresisBps: e.EXIT_HYSTERESIS_BPS!,
+        cooldownSecs: e.EXIT_COOLDOWN_SECS!,
+        impactMarginBps: e.EXIT_IMPACT_MARGIN_BPS!,
+        minExitStroops: e.EXIT_MIN_STROOPS.toString(),
+        limitToleranceBps: e.EXIT_LIMIT_TOLERANCE_BPS!,
       },
     },
     maker: {

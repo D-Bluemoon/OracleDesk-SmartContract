@@ -421,6 +421,21 @@ else
   log "resolver already deployed: $RESOLVER"
 fi
 
+# --- resolver guardian (#344) ----------------------------------------------
+# The guardian is a role of its own: proposed by the admin, accepted by the
+# guardian itself. Without RESOLVER_GUARDIAN the admin keeps acting as
+# guardian, which ties a fast-reacting role to the slow governance key.
+if [ -z "${RESOLVER_GUARDIAN:-}" ]; then
+  log "WARNING: RESOLVER_GUARDIAN unset: the resolver admin ($ADMIN) acts as guardian (cancel_proposal, guardian_void_market, settle_dispute)."
+  log "WARNING: set RESOLVER_GUARDIAN=<G... address> and re-run to propose a separate guardian (docs/adr/0008-governance-timelock.md)."
+elif [ "$(json_get .resolver_guardian)" != "$RESOLVER_GUARDIAN" ]; then
+  if admin_invoke "$RESOLVER" propose_guardian --guardian "{\"Address\":\"$RESOLVER_GUARDIAN\"}"; then
+    json_set_str ".resolver_guardian" "$RESOLVER_GUARDIAN"
+    log "proposed resolver guardian $RESOLVER_GUARDIAN; it must call accept_guardian within 7 days:"
+    log "  stellar contract invoke --id $RESOLVER --source-account <guardian> --network $NETWORK -- accept_guardian"
+  fi
+fi
+
 # --- treasury ----------------------------------------------------------------
 TREASURY_RECORDED=$(json_get .contracts.treasury)
 if [ -z "$TREASURY_RECORDED" ]; then

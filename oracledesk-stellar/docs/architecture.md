@@ -463,6 +463,23 @@ To limit administrative discretion:
   (`StaleOracleFeed`, `CompromisedSigner`, `AmbiguousSpec`, `LivenessFailure`, `Other`),
   and emits a `GuardianAction` event with full contextual metadata.
 
+#### Guardian role, snapshot and veto (#344)
+
+The guardian is a resolver role distinct from the admin: an address or a
+registry committee (`GuardianRef`), changed only by `propose_guardian`
+(admin) and `accept_guardian[_v2]` (the guardian-elect, 7-day expiry). Each
+market pins the guardian current at its reveal (`market_guardian`), so a
+trader knows who can cancel or void their market. Guardian acts on markets
+with `sets_minted` at or above `VetoConfig.threshold_sets` are scheduled
+(`pending_guardian_act`), can be vetoed by the veto committee, and run
+through the permissionless `execute_guardian_act` after `delay_secs`
+(≤ `MAX_GUARDIAN_DELAY`), with the reason re-checked; a pending act freezes
+`finalize_signers`. Smaller markets keep the immediate path. Committee
+guardians use the `_v2` entrypoints (`cancel_proposal_v2`,
+`guardian_void_market_v2`, `settle_dispute_v2`), which take the signing
+members. Before a guardian is set the admin acts as guardian (migration
+default). See ADR 0008's addendum.
+
 The resolver never depends on `market-core`'s Rust crate — see
 [ADR 0002](adr/0002-cross-contract-calls.md) for why, and what that trades
 off.

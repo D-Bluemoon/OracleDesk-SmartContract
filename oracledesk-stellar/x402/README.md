@@ -177,3 +177,49 @@ Put the output in `X402_RECEIPT_KEYS` (or a file named by
 Buyers verify offline with `verifyReceipt(receipt, await fetchKeySet(origin))`
 from `verify-client.ts` (browser-safe). Golden vectors:
 `docs/vectors/x402-receipt-v1.json`, regenerated with `npx tsx receipt-vectors.ts`.
+
+## Multiple instances (#343)
+
+`X402_STORE` selects the payment ledger: `sqlite` (default, single instance),
+`memory` (tests), or `redis` for several replicas behind a load balancer.
+`X402_LEDGER` is a deprecated alias.
+
+With `X402_STORE=redis` (`REDIS_URL` required, `ioredis` is an optional
+dependency loaded only then):
+
+- **One source of truth.** `RedisPaymentLedger` (`redis-payment-ledger.ts`)
+  keeps each payment in the hash `x402:pay:{id}`. There is no second payment
+  keyspace; `PaymentLeases` (`payment-leases.ts`, which replaces
+  `payment-coordinator.ts` and fixes its empty-token renew/release) only
+  decides who may move a payment.
+- **Fencing.** A request acquires `lock:pay:{id}` before claiming (another
+  replica holding it gets `409 payment_in_progress` with `Retry-After`).
+  Every ledger transition carries the lease's fence, and a Lua script checks
+  the from-state and fence atomically. A lower fence is a stale owner and
+  fails with `LedgerConflict`; a higher fence may take over only a
+  `verifying` row, or move a row to `indeterminate`, never back into
+  `settling`. The lease is re-checked right before `verifying → settling`;
+  after that nothing aborts the settle. The memory and SQLite ledgers apply
+  the same rule (SQLite schema v3 adds `fence`, `owner`, `settle_started_at`).
+- **Reconcile.** The periodic `reconcileStuck` only moves `verifying`/`settling`
+  rows older than the settlement bound **and** whose lease no longer exists.
+- **`indeterminate`** means a settle may or may not have reached the chain
+  (crash or lease loss mid-settle). The payment is never settled again
+  automatically; the settlement reconciler or an operator decides from chain
+  state. A client retry gets the conflict answer, not a second settle.
+
+Redis requirements: a single primary with `appendonly yes` (`appendfsync
+everysec`). Startup fails if AOF is off unless `X402_ALLOW_VOLATILE_REDIS=1`.
+Even with AOF a failover can lose about a second of writes. Fence counters
+(`fence:pay:{id}`) never expire, so they stay monotonic for as long as the
+ledger row exists. Terminal rows expire after `X402_LEDGER_RETENTION_DAYS`
+(30). Each payment record (verified response body plus trace bytes) is
+capped by `X402_REDIS_MAX_BODY_BYTES` (4 MiB): size Redis memory as roughly
+that times the payments kept. Other settings: `X402_LOCK_TTL_MS` (30000,
+renewed every third), `X402_INSTANCE_ID` (default: hostname).
+
+Topology: `docker compose up --build` at the repo root runs `x402-1` and
+`x402-2` (`Dockerfile.x402`, build context `oracledesk-stellar/`) against an
+AOF-enabled Redis. Tests: `REDIS_URL=redis://localhost:6379/15 npm test` runs
+the Redis ledger, lease and two-replica tests in `fencing.test.ts` (skipped
+without `REDIS_URL`; CI runs them with a Redis service).

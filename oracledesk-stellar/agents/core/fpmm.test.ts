@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   BPS,
+  breakerAllows,
   buyWithinLimit,
   calcBuy,
   calcSell,
@@ -242,6 +243,9 @@ test("committed cross-language vectors match", () => {
         actual = { protocol: q.protocol.toString(), lp: q.lp.toString() };
         break;
       }
+      case "breaker_allows":
+        actual = { value: breakerAllows(a[0], a[1], a[2], a[3], a[4]).toString() };
+        break;
       case "isqrt":
         actual = { value: isqrt(a[0]).toString() };
         break;
@@ -422,4 +426,14 @@ test("collateralForShares rejects invalid input", () => {
   assert.throws(() => collateralForShares(0n, 1n, 1n, 0n), MathError);
   assert.throws(() => collateralForShares(1n, 1n, 0n, 0n), MathError);
   assert.throws(() => collateralForShares(1n, 1n, 1n, 10_000n), MathError);
+});
+test("breakerAllows mirrors check_breakers: strict > on impact and band", () => {
+  assert.equal(breakerAllows(5000n, 5200n, 5000n, 200n, 0n), true);
+  assert.equal(breakerAllows(5000n, 5201n, 5000n, 200n, 0n), false);
+  assert.equal(breakerAllows(5000n, 4799n, 5000n, 200n, 0n), false);
+  assert.equal(breakerAllows(5400n, 5500n, 5000n, 200n, 500n), true);
+  assert.equal(breakerAllows(5400n, 5501n, 5000n, 200n, 500n), false);
+  assert.equal(breakerAllows(0n, 10_000n, 0n, 0n, 0n), true);
+  assert.throws(() => breakerAllows(-1n, 0n, 0n, 0n, 0n));
+  assert.throws(() => breakerAllows(0n, 0n, 0n, 1n << 32n, 0n));
 });

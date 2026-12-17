@@ -90,6 +90,7 @@ ci-cross:
 	python3 scripts/fpmm-diff/diff.py --seed 1 --count 20000 --no-build
 	python3 model/fpmm_model.py
 	python3 model/fpmm_bounds.py --quick
+	python3 model/fpmm_bounds.py --self-test
 	python3 model/system_model.py --selftest
 
 # Fuzzes a copy of each committed corpus so the run never rewrites it.

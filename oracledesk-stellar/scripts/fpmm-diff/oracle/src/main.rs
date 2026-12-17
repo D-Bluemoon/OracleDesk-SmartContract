@@ -146,6 +146,15 @@ fn run(fn_name: &str, args: &[Value]) -> Result<Map<String, Value>, MathError> {
             out.insert("protocol".into(), json!(protocol.to_string()));
             out.insert("lp".into(), json!(lp.to_string()));
         }
+        "breaker_allows" => {
+            let cfg = |i: usize| -> Result<u32, MathError> {
+                u32::try_from(a(i)?).map_err(|_| MathError::InvalidInput)
+            };
+            out.insert(
+                "value".into(),
+                json!(math::breaker_allows(a(0)?, a(1)?, a(2)?, cfg(3)?, cfg(4)?)?.to_string()),
+            );
+        }
         "settle_upper" => {
             let kind = match s(0)?.as_str() {
                 "yes" => Settlement::Yes,

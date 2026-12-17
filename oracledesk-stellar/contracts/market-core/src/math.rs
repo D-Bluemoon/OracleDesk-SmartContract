@@ -359,6 +359,38 @@ pub fn sell_within_limit(
     Ok(mul(collateral_out, BPS)? >= mul(shares_in, limit_bps as i128)?)
 }
 
+/// The circuit-breaker decision of `check_breakers` (market-core `lib.rs`)
+/// for the `LedgerOpen` band anchor, as a pure function so the off-chain
+/// models (`model/fpmm_model.py::breaker_allows`, `agents/core/fpmm.ts`
+/// `breakerAllows`) and `scripts/fpmm-diff` can be checked against it.
+///
+/// `pre`, `post` and `reference` are YES prices in bps (`0..=BPS`):
+/// the pre-trade price, the post-trade price and the band reference (the
+/// price at the ledger's first successful trade). A trade is rejected when
+/// it moves the price **strictly more** than `max_impact_bps` from `pre`, or
+/// lands **strictly more** than `band_bps` from `reference`; a zero limit
+/// disables that check. Exact equality passes, like `check_breakers`.
+pub fn breaker_allows(
+    pre: i128,
+    post: i128,
+    reference: i128,
+    max_impact_bps: u32,
+    band_bps: u32,
+) -> Result<bool, MathError> {
+    for p in [pre, post, reference] {
+        if !(0..=BPS).contains(&p) {
+            return Err(MathError::InvalidInput);
+        }
+    }
+    if max_impact_bps > 0 && (post - pre).abs() > max_impact_bps as i128 {
+        return Ok(false);
+    }
+    if band_bps > 0 && (post - reference).abs() > band_bps as i128 {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Splits a gross fee between the protocol and the LP.
 ///
 /// The protocol portion rounds **up** so `protocol + lp == fee` exactly (no
@@ -622,6 +654,25 @@ mod tests {
     extern crate std;
     use std::string::ToString;
     use super::*;
+
+    #[test]
+    fn breaker_allows_strict_boundaries() {
+        // Disabled breaker allows everything in range.
+        assert_eq!(breaker_allows(5000, 9000, 5000, 0, 0), Ok(true));
+        // Exactly max_impact passes, one more trips.
+        assert_eq!(breaker_allows(5000, 5200, 5000, 200, 0), Ok(true));
+        assert_eq!(breaker_allows(5000, 5201, 5000, 200, 0), Ok(false));
+        assert_eq!(breaker_allows(5000, 4799, 5000, 200, 0), Ok(false));
+        // Band is measured from the reference, not from pre.
+        assert_eq!(breaker_allows(5400, 5500, 5000, 200, 500), Ok(true));
+        assert_eq!(breaker_allows(5400, 5501, 5000, 200, 500), Ok(false));
+        // Out-of-range prices are rejected.
+        assert_eq!(breaker_allows(-1, 0, 0, 0, 0), Err(MathError::InvalidInput));
+        assert_eq!(
+            breaker_allows(0, BPS + 1, 0, 0, 0),
+            Err(MathError::InvalidInput)
+        );
+    }
 
     fn isqrt_exact(n: u128) {
         let x = isqrt(n);

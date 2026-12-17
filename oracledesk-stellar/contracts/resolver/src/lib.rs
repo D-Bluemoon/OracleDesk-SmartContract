@@ -160,6 +160,9 @@ pub const ORACLE_GRACE_SECS: u64 = 86_400;
 pub const SIGNER_GRACE_SECS: u64 = 7 * 86_400;
 /// Maximum number of proposal cancellations per market allowed by the guardian.
 pub const MAX_CANCELS_PER_MARKET: u32 = 2;
+/// #344: longest delay `set_veto_config` accepts for scheduled guardian acts.
+/// A pending act freezes `finalize_signers`, so the bound keeps the freeze short.
+pub const MAX_GUARDIAN_DELAY: u64 = 3 * 86_400;
 /// Maximum number of feed records a grid lookback may inspect per resolution
 /// attempt (issue #26). Bounds the cross-contract calls: a record older than
 /// `MAX_LOOKBACK_RECORDS * resolution()` is reported `StalePrice` even when
@@ -613,6 +616,54 @@ pub struct PendingAdmin {
     pub expires_at: u64,
 }
 
+/// #344: who may act as guardian. A committee guardian is a committee of the
+/// resolver's own registry and acts with `threshold` of its current members.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardianRef {
+    Address(Address),
+    Committee(u64),
+}
+
+/// #344: a proposed guardian change, accepted by the guardian-elect.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingGuardian {
+    pub guardian: GuardianRef,
+    pub expires_at: u64,
+}
+
+/// #344: guardian acts on markets with `sets_minted >= threshold_sets` are
+/// delayed by `delay_secs` and can be vetoed by `committee_id`'s threshold.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VetoConfig {
+    pub committee_id: u64,
+    pub threshold_sets: i128,
+    pub delay_secs: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardianActKind {
+    Void,
+    CancelProposal,
+    SettleDispute,
+}
+
+/// #344: a scheduled guardian act on a large market.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingGuardianAct {
+    pub kind: GuardianActKind,
+    pub reason: GuardianReason,
+    /// The ruling of a `SettleDispute` act; `Invalid` (unused) otherwise.
+    pub verdict: Verdict,
+    pub scheduled_at: u64,
+    pub eta: u64,
+    pub vetoes: u32,
+}
+
 /// #149: a market's resolution bounty. The resolver holds it in the collateral
 /// token until the market is finalized (paid to the finalizing caller) or
 /// refunded to `funder`; `paid` records that one of those has happened.
@@ -686,6 +737,20 @@ pub enum Error {
     NoBounty = 48,
     /// #149: a bounty can be reclaimed only once the market is final.
     BountyNotFinal = 49,
+    /// #344: a guardian act is already scheduled for this market.
+    GuardianActPending = 50,
+    /// #344: no guardian act is scheduled for this market.
+    NoPendingGuardianAct = 51,
+    /// #344: the scheduled act's `eta` has not been reached.
+    GuardianActNotReady = 52,
+    /// #344: `accept_guardian`/`cancel_guardian_transfer` with nothing proposed.
+    NoPendingGuardian = 53,
+    /// #344: the guardian proposal expired.
+    PendingGuardianExpired = 54,
+    /// #344: the caller is not a member of the veto committee.
+    NotVetoMember = 55,
+    /// #344: this member already vetoed the scheduled act.
+    AlreadyVetoed = 56,
     // ── Cross-contract error range (ADR 0006, 1001..=1999) ──────────────────
     MarketCoreMarketNotFound      = 1044,
     MarketCoreNotFinal            = 1045,
@@ -795,6 +860,19 @@ pub enum DataKey {
     TwapSamples(u64),
     /// #321: the grid record and feed decimals pinned for a scaled market.
     ScaledSnapshot(u64),
+    /// #344: the global guardian (instance). Absent: the admin acts as
+    /// guardian (pre-upgrade deployments).
+    Guardian,
+    /// #344: a proposed guardian (instance).
+    PendingGuardian,
+    /// #344: veto configuration for large-market guardian acts (instance).
+    VetoConfig,
+    /// #344: the guardian snapshotted for a market at reveal.
+    MarketGuardian(u64),
+    /// #344: a scheduled guardian act for a market.
+    PendingGuardianAct(u64),
+    /// #344: a veto-committee member's veto of a market's scheduled act.
+    GuardianVeto(u64, Address),
 }
 
 /// #297: A committee member set snapshotted at a specific epoch. Loaded from
@@ -1121,6 +1199,66 @@ pub struct GuardianAction {
     pub at: u64,
 }
 
+/// #344: a guardian change was proposed by the admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianTransferProposed {
+    pub guardian: GuardianRef,
+    pub expires_at: u64,
+}
+
+/// #344: the guardian-elect accepted. `old` is `None` when the admin was
+/// acting as guardian.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianChanged {
+    pub old: Option<GuardianRef>,
+    pub new: GuardianRef,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianTransferCancelled {}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VetoConfigChanged {
+    pub config: Option<VetoConfig>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianActScheduled {
+    #[topic]
+    pub market_id: u64,
+    pub kind: GuardianActKind,
+    pub reason: GuardianReason,
+    pub eta: u64,
+}
+
+/// #344: one veto vote; `cancelled` once the committee threshold is met.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianActVetoed {
+    #[topic]
+    pub market_id: u64,
+    pub member: Address,
+    pub vetoes: u32,
+    pub cancelled: bool,
+}
+
+/// #344: a scheduled act ran (`executed`), or was dropped because its
+/// reason no longer held at `eta`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianActExecuted {
+    #[topic]
+    pub market_id: u64,
+    pub kind: GuardianActKind,
+    pub reason: GuardianReason,
+    pub executed: bool,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminTransferProposed {
@@ -1302,6 +1440,176 @@ impl Resolver {
         env.storage().instance().remove(&DataKey::PendingAdmin);
         AdminTransferCancelled {}.publish(&env);
         Ok(())
+    }
+
+    // ----- guardian (#344) --------------------------------------------------
+
+    /// The global guardian; `None` means the admin acts as guardian.
+    pub fn guardian(env: Env) -> Option<GuardianRef> {
+        env.storage().instance().get(&DataKey::Guardian)
+    }
+
+    pub fn pending_guardian(env: Env) -> Option<PendingGuardian> {
+        env.storage().instance().get(&DataKey::PendingGuardian)
+    }
+
+    /// The guardian snapshotted when `market_id` was revealed; `None` for
+    /// markets revealed before a guardian was set (they use the global one).
+    pub fn market_guardian(env: Env, market_id: u64) -> Option<GuardianRef> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MarketGuardian(market_id))
+    }
+
+    pub fn veto_config(env: Env) -> Option<VetoConfig> {
+        env.storage().instance().get(&DataKey::VetoConfig)
+    }
+
+    pub fn pending_guardian_act(env: Env, market_id: u64) -> Option<PendingGuardianAct> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingGuardianAct(market_id))
+    }
+
+    /// Admin: proposes a new guardian, who must accept within 7 days.
+    pub fn propose_guardian(env: Env, guardian: GuardianRef) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if let GuardianRef::Committee(id) = guardian {
+            Self::load_committee(&env, id)?;
+        }
+        let expires_at = env.ledger().timestamp() + ADMIN_PROPOSAL_TTL_SECS;
+        env.storage().instance().extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        env.storage().instance().set(
+            &DataKey::PendingGuardian,
+            &PendingGuardian {
+                guardian: guardian.clone(),
+                expires_at,
+            },
+        );
+        GuardianTransferProposed {
+            guardian,
+            expires_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The guardian-elect accepts (an address guardian authorizing itself).
+    pub fn accept_guardian(env: Env) -> Result<(), Error> {
+        Self::accept_guardian_inner(&env, None)
+    }
+
+    /// The guardian-elect accepts; a committee needs threshold `signers`.
+    pub fn accept_guardian_v2(env: Env, signers: Vec<Address>) -> Result<(), Error> {
+        Self::accept_guardian_inner(&env, Some(signers))
+    }
+
+    pub fn cancel_guardian_transfer(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::pending_guardian(env.clone()).is_none() {
+            return Err(Error::NoPendingGuardian);
+        }
+        env.storage().instance().remove(&DataKey::PendingGuardian);
+        GuardianTransferCancelled {}.publish(&env);
+        Ok(())
+    }
+
+    /// Admin (through the timelock, ADR 0008): sets or clears the veto
+    /// configuration for guardian acts on large markets.
+    pub fn set_veto_config(env: Env, config: Option<VetoConfig>) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if let Some(c) = &config {
+            if c.delay_secs == 0 || c.delay_secs > MAX_GUARDIAN_DELAY || c.threshold_sets <= 0 {
+                return Err(Error::InvalidConfig);
+            }
+            Self::load_committee(&env, c.committee_id)?;
+        }
+        env.storage().instance().extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        match &config {
+            Some(c) => env.storage().instance().set(&DataKey::VetoConfig, c),
+            None => env.storage().instance().remove(&DataKey::VetoConfig),
+        }
+        VetoConfigChanged { config }.publish(&env);
+        Ok(())
+    }
+
+    /// A veto-committee member vetoes the market's scheduled guardian act.
+    /// At the committee threshold the act is cancelled.
+    pub fn veto_guardian_act(env: Env, market_id: u64, member: Address) -> Result<(), Error> {
+        member.require_auth();
+        let key = DataKey::PendingGuardianAct(market_id);
+        let mut act: PendingGuardianAct = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NoPendingGuardianAct)?;
+        let cfg: VetoConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::VetoConfig)
+            .ok_or(Error::NotVetoMember)?;
+        let committee = Self::load_committee(&env, cfg.committee_id)?;
+        if !Self::contains(&committee.members, &member) {
+            return Err(Error::NotVetoMember);
+        }
+        let vote = DataKey::GuardianVeto(market_id, member.clone());
+        if env.storage().persistent().has(&vote) {
+            return Err(Error::AlreadyVetoed);
+        }
+        act.vetoes += 1;
+        let cancelled = act.vetoes >= committee.threshold;
+        if cancelled {
+            Self::clear_guardian_act(&env, market_id);
+        } else {
+            Self::persist(&env, &vote, &true);
+            Self::persist(&env, &key, &act);
+        }
+        GuardianActVetoed {
+            market_id,
+            member,
+            vetoes: act.vetoes,
+            cancelled,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Permissionless after `eta`: re-checks the act's reason and performs
+    /// it. Returns `false` (and drops the act) if the reason no longer holds,
+    /// e.g. the feed recovered or the proposal is gone.
+    pub fn execute_guardian_act(env: Env, market_id: u64) -> Result<bool, Error> {
+        let act: PendingGuardianAct = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingGuardianAct(market_id))
+            .ok_or(Error::NoPendingGuardianAct)?;
+        if env.ledger().timestamp() < act.eta {
+            return Err(Error::GuardianActNotReady);
+        }
+        Self::clear_guardian_act(&env, market_id);
+        // Acts scheduled inside a dispute window may execute after it.
+        let ok = match act.kind {
+            GuardianActKind::CancelProposal => {
+                Self::check_cancel(&env, market_id, act.reason, false).is_ok()
+            }
+            GuardianActKind::Void => Self::check_void(&env, market_id, act.reason, false).is_ok(),
+            GuardianActKind::SettleDispute => Self::open_dispute(&env, market_id).is_ok(),
+        };
+        if ok {
+            match act.kind {
+                GuardianActKind::CancelProposal => Self::do_cancel(&env, market_id)?,
+                GuardianActKind::Void => Self::do_void(&env, market_id, act.reason)?,
+                GuardianActKind::SettleDispute => Self::apply_verdict(&env, market_id, act.verdict)?,
+            }
+        }
+        GuardianActExecuted {
+            market_id,
+            kind: act.kind,
+            reason: act.reason,
+            executed: ok,
+        }
+        .publish(&env);
+        Ok(ok)
     }
 
     /// Reveals the resolution rule committed to at market creation. Anyone
@@ -1786,39 +2094,84 @@ impl Resolver {
     /// brings any outcome to threshold (for example a further `Yes` once
     /// `Yes` already has quorum) proposes again.
     pub fn cancel_proposal(env: Env, market_id: u64, reason: GuardianReason) -> Result<(), Error> {
-        Self::require_admin(&env)?;
+        Self::guardian_cancel(&env, market_id, reason, None)
+    }
+
+    /// #344: `cancel_proposal` for a committee guardian, whose `signers`
+    /// (each authorizing) must meet the committee threshold.
+    pub fn cancel_proposal_v2(
+        env: Env,
+        market_id: u64,
+        reason: GuardianReason,
+        signers: Vec<Address>,
+    ) -> Result<(), Error> {
+        Self::guardian_cancel(&env, market_id, reason, Some(signers))
+    }
+
+    fn guardian_cancel(
+        env: &Env,
+        market_id: u64,
+        reason: GuardianReason,
+        signers: Option<Vec<Address>>,
+    ) -> Result<(), Error> {
+        Self::require_guardian(env, market_id, signers)?;
+        Self::check_cancel(env, market_id, reason, true)?;
+        if Self::schedule_if_large(env, market_id, GuardianActKind::CancelProposal, reason, Verdict::Invalid)? {
+            return Ok(());
+        }
+        Self::do_cancel(env, market_id)
+    }
+
+    /// `enforce_window`: false only when executing an act scheduled inside
+    /// the dispute window (#344).
+    fn check_cancel(
+        env: &Env,
+        market_id: u64,
+        reason: GuardianReason,
+        enforce_window: bool,
+    ) -> Result<(), Error> {
         if reason != GuardianReason::DisputeUpheld {
             return Err(Error::GuardianNotAllowed);
         }
-        Self::assert_not_disputed(&env, market_id)?;
-        let storage = env.storage().persistent();
-        let Some(proposal) = Self::load_proposal(&env, market_id) else {
+        Self::assert_not_disputed(env, market_id)?;
+        let Some(proposal) = Self::load_proposal(env, market_id) else {
             return Err(Error::NoProposal);
         };
-        let dispute_window = Self::signer_authority(&env, market_id)?.dispute_window();
-        if env.ledger().timestamp() >= proposal.proposed_at.saturating_add(dispute_window) {
+        let dispute_window = Self::signer_authority(env, market_id)?.dispute_window();
+        if enforce_window
+            && env.ledger().timestamp() >= proposal.proposed_at.saturating_add(dispute_window)
+        {
             return Err(Error::DisputeWindowClosed);
         }
-        let close_time = Self::market_close_time(&env, market_id)?;
-        let cancel_key = DataKey::Cancels(market_id);
-        let cancels: u32 = storage.get(&cancel_key).unwrap_or(0);
+        let cancels: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Cancels(market_id))
+            .unwrap_or(0);
         if cancels >= MAX_CANCELS_PER_MARKET {
             return Err(Error::TooManyCancels);
         }
-        Self::persist(&env, &cancel_key, &(cancels + 1));
-        Self::remove_proposal(&env, market_id);
+        Ok(())
+    }
+
+    fn do_cancel(env: &Env, market_id: u64) -> Result<(), Error> {
+        let close_time = Self::market_close_time(env, market_id)?;
+        let cancel_key = DataKey::Cancels(market_id);
+        let cancels: u32 = env.storage().persistent().get(&cancel_key).unwrap_or(0);
+        Self::persist(env, &cancel_key, &(cancels + 1));
+        Self::remove_proposal(env, market_id);
         // #286: bump round for every signer mode, not just weighted-key markets.
         // This allows signers to re-attest after a cancel, fixing the stranded-quorum bug.
-        let next_round = Self::round(&env, market_id) + 1;
-        Self::persist(&env, &DataKey::Round(market_id), &next_round);
-        Self::bump_market_entries(&env, market_id, close_time);
+        let next_round = Self::round(env, market_id) + 1;
+        Self::persist(env, &DataKey::Round(market_id), &next_round);
+        Self::bump_market_entries(env, market_id, close_time);
         GuardianAction {
             market_id,
             action: GuardianActionKind::CancelProposal,
             reason: GuardianReason::DisputeUpheld,
             at: env.ledger().timestamp(),
         }
-        .publish(&env);
+        .publish(env);
         Ok(())
     }
 
@@ -1828,22 +2181,57 @@ impl Resolver {
         market_id: u64,
         reason: GuardianReason,
     ) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        if Self::resolution_state(&env, market_id).is_terminal() {
+        Self::guardian_void(&env, market_id, reason, None)
+    }
+
+    /// #344: `guardian_void_market` for a committee guardian.
+    pub fn guardian_void_market_v2(
+        env: Env,
+        market_id: u64,
+        reason: GuardianReason,
+        signers: Vec<Address>,
+    ) -> Result<(), Error> {
+        Self::guardian_void(&env, market_id, reason, Some(signers))
+    }
+
+    fn guardian_void(
+        env: &Env,
+        market_id: u64,
+        reason: GuardianReason,
+        signers: Option<Vec<Address>>,
+    ) -> Result<(), Error> {
+        Self::require_guardian(env, market_id, signers)?;
+        Self::check_void(env, market_id, reason, true)?;
+        if Self::schedule_if_large(env, market_id, GuardianActKind::Void, reason, Verdict::Invalid)? {
+            return Ok(());
+        }
+        Self::do_void(env, market_id, reason)
+    }
+
+    /// The reason predicates of a guardian void. `enforce_window`: see
+    /// [`Self::check_cancel`].
+    fn check_void(
+        env: &Env,
+        market_id: u64,
+        reason: GuardianReason,
+        enforce_window: bool,
+    ) -> Result<(), Error> {
+        if Self::resolution_state(env, market_id).is_terminal() {
             return Err(Error::AlreadyFinalized);
         }
-        let market_core: Address = Self::instance_get(&env, DataKey::MarketCore)?;
-        let core = MarketCoreClient::new(&env, &market_core);
+        let market_core: Address = Self::instance_get(env, DataKey::MarketCore)?;
+        let core = MarketCoreClient::new(env, &market_core);
         let market = core_call(core.try_get_market(&market_id))?;
         let now = env.ledger().timestamp();
-
+        let env = env.clone();
+        let env = &env;
         if reason != GuardianReason::DisputeUpheld && now < market.close_time {
             return Err(Error::GuardianNotAllowed);
         }
 
         match reason {
             GuardianReason::UnrevealedSpec => {
-                if Self::expiry_mode(&env, market_id) != ExpiryMode::Unrevealed {
+                if Self::expiry_mode(env, market_id) != ExpiryMode::Unrevealed {
                     return Err(Error::GuardianNotAllowed);
                 }
                 if now < market.close_time.saturating_add(REVEAL_GRACE_SECS) {
@@ -1854,7 +2242,7 @@ impl Resolver {
                 if now < market.close_time.saturating_add(ORACLE_GRACE_SECS) {
                     return Err(Error::GuardianNotAllowed);
                 }
-                match Self::committed_price_outcome(&env, market_id, market.close_time) {
+                match Self::committed_price_outcome(env, market_id, market.close_time) {
                     // A feed that traps, has no acceptable record, or reports
                     // a price the resolver must not settle on (`InvalidPrice`,
                     // issue #26) is feed-unusable and permits the void.
@@ -1869,9 +2257,9 @@ impl Resolver {
                     || storage.has(&DataKey::WeightedKeys(market_id))
                     || storage.has(&DataKey::CommitteeSpec(market_id))
                     || (storage.has(&DataKey::Hybrid(market_id))
-                        && Self::resolution_state(&env, market_id)
+                        && Self::resolution_state(env, market_id)
                             == ResolutionState::HybridFallbackOpen);
-                if !is_signer_mode || Self::has_proposal(&env, market_id) {
+                if !is_signer_mode || Self::has_proposal(env, market_id) {
                     return Err(Error::GuardianNotAllowed);
                 }
                 if now < market.close_time.saturating_add(SIGNER_GRACE_SECS) {
@@ -1879,29 +2267,37 @@ impl Resolver {
                 }
             }
             GuardianReason::DisputeUpheld => {
-                let Some(proposal) = Self::load_proposal(&env, market_id) else {
+                let Some(proposal) = Self::load_proposal(env, market_id) else {
                     return Err(Error::GuardianNotAllowed);
                 };
-                let dispute_window = Self::signer_authority(&env, market_id)?.dispute_window();
-                if now >= proposal.proposed_at.saturating_add(dispute_window) {
+                let dispute_window = Self::signer_authority(env, market_id)?.dispute_window();
+                if enforce_window && now >= proposal.proposed_at.saturating_add(dispute_window) {
                     return Err(Error::GuardianNotAllowed);
                 }
             }
         }
 
+        Ok(())
+    }
+
+    fn do_void(env: &Env, market_id: u64, reason: GuardianReason) -> Result<(), Error> {
+        let market_core: Address = Self::instance_get(env, DataKey::MarketCore)?;
+        let core = MarketCoreClient::new(env, &market_core);
+        let market = core_call(core.try_get_market(&market_id))?;
+        let now = env.ledger().timestamp();
         core_call(core.try_void_market(&market_id))?;
-        Self::refund_open_dispute(&env, market_id);
-        Self::set_state(&env, market_id, ResolutionState::Finalized);
+        Self::refund_open_dispute(env, market_id);
+        Self::set_state(env, market_id, ResolutionState::Finalized);
         // #149: a voided market pays no bounty; the escrow goes back to its funder.
-        Self::refund_bounty(&env, market_id)?;
-        Self::bump_market_entries(&env, market_id, market.close_time);
+        Self::refund_bounty(env, market_id)?;
+        Self::bump_market_entries(env, market_id, market.close_time);
         GuardianAction {
             market_id,
             action: GuardianActionKind::Void,
             reason,
             at: now,
         }
-        .publish(&env);
+        .publish(env);
         Ok(())
     }
 
@@ -3076,6 +3472,14 @@ impl Resolver {
     /// any write, so no proposal (and no void) can exist before close.
     pub fn finalize_signers(env: Env, market_id: u64) -> Result<AttestedOutcome, Error> {
         Self::assert_not_disputed(&env, market_id)?;
+        // #344: a scheduled guardian act freezes finalization like a dispute.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PendingGuardianAct(market_id))
+        {
+            return Err(Error::DisputeWindowOpen);
+        }
         let authority = Self::signer_authority(&env, market_id)?;
         let proposal = Self::load_proposal(&env, market_id).ok_or(Error::NoProposal)?;
         if env.ledger().timestamp() < proposal.proposed_at.saturating_add(authority.dispute_window()) {
@@ -3186,12 +3590,41 @@ impl Resolver {
 
     /// Guardian escalation: the admin rules on an open dispute.
     pub fn settle_dispute(env: Env, market_id: u64, verdict: Verdict) -> Result<(), Error> {
-        let config: DisputableSignerConfig = Self::load(&env, DataKey::Disputable(market_id))?;
+        Self::guardian_settle(&env, market_id, verdict, None)
+    }
+
+    /// #344: `settle_dispute` for a committee guardian.
+    pub fn settle_dispute_v2(
+        env: Env,
+        market_id: u64,
+        verdict: Verdict,
+        signers: Vec<Address>,
+    ) -> Result<(), Error> {
+        Self::guardian_settle(&env, market_id, verdict, Some(signers))
+    }
+
+    fn guardian_settle(
+        env: &Env,
+        market_id: u64,
+        verdict: Verdict,
+        signers: Option<Vec<Address>>,
+    ) -> Result<(), Error> {
+        let config: DisputableSignerConfig = Self::load(env, DataKey::Disputable(market_id))?;
         if config.escalation != Escalation::Guardian {
             return Err(Error::WrongMode);
         }
-        Self::require_admin(&env)?;
-        Self::apply_verdict(&env, market_id, verdict)
+        Self::require_guardian(env, market_id, signers)?;
+        Self::open_dispute(env, market_id)?;
+        if Self::schedule_if_large(
+            env,
+            market_id,
+            GuardianActKind::SettleDispute,
+            GuardianReason::DisputeUpheld,
+            verdict,
+        )? {
+            return Ok(());
+        }
+        Self::apply_verdict(env, market_id, verdict)
     }
 
     /// Committee escalation: each member votes once; the first verdict to
@@ -3474,6 +3907,159 @@ impl Resolver {
         let admin: Address = Self::instance_get(env, DataKey::Admin)?;
         admin.require_auth();
         Ok(())
+    }
+
+    /// #344: authenticates the market's guardian: its reveal-time snapshot,
+    /// else the global guardian, else (pre-upgrade) the admin. Once a
+    /// guardian is set the admin no longer qualifies.
+    fn require_guardian(
+        env: &Env,
+        market_id: u64,
+        signers: Option<Vec<Address>>,
+    ) -> Result<(), Error> {
+        let guardian = env
+            .storage()
+            .persistent()
+            .get::<_, GuardianRef>(&DataKey::MarketGuardian(market_id))
+            .or_else(|| env.storage().instance().get(&DataKey::Guardian));
+        match guardian {
+            None => Self::require_admin(env),
+            Some(g) => Self::require_guardian_ref(env, &g, signers),
+        }
+    }
+
+    fn require_guardian_ref(
+        env: &Env,
+        guardian: &GuardianRef,
+        signers: Option<Vec<Address>>,
+    ) -> Result<(), Error> {
+        match guardian {
+            GuardianRef::Address(a) => {
+                a.require_auth();
+                Ok(())
+            }
+            GuardianRef::Committee(id) => {
+                let signers = signers.ok_or(Error::Unauthorized)?;
+                let committee = Self::load_committee(env, *id)?;
+                let mut seen: Vec<Address> = Vec::new(env);
+                for s in signers.iter() {
+                    if !Self::contains(&committee.members, &s) {
+                        return Err(Error::NotSigner);
+                    }
+                    if Self::contains(&seen, &s) {
+                        return Err(Error::DuplicateMember);
+                    }
+                    s.require_auth();
+                    seen.push_back(s);
+                }
+                if seen.len() < committee.threshold {
+                    return Err(Error::ThresholdNotReached);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn accept_guardian_inner(env: &Env, signers: Option<Vec<Address>>) -> Result<(), Error> {
+        let pending: PendingGuardian = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingGuardian)
+            .ok_or(Error::NoPendingGuardian)?;
+        if env.ledger().timestamp() > pending.expires_at {
+            return Err(Error::PendingGuardianExpired);
+        }
+        Self::require_guardian_ref(env, &pending.guardian, signers)?;
+        let s = env.storage().instance();
+        s.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        let old: Option<GuardianRef> = s.get(&DataKey::Guardian);
+        s.set(&DataKey::Guardian, &pending.guardian);
+        s.remove(&DataKey::PendingGuardian);
+        GuardianChanged {
+            old,
+            new: pending.guardian,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// #344: pins the current global guardian to a market at reveal.
+    fn snapshot_guardian(env: &Env, market_id: u64, close_time: u64) {
+        if let Some(g) = env
+            .storage()
+            .instance()
+            .get::<_, GuardianRef>(&DataKey::Guardian)
+        {
+            Self::persist_market(env, &DataKey::MarketGuardian(market_id), &g, close_time);
+        }
+    }
+
+    /// #344: schedules the act instead of performing it when the market is at
+    /// or above the veto threshold. `Ok(true)` means scheduled.
+    fn schedule_if_large(
+        env: &Env,
+        market_id: u64,
+        kind: GuardianActKind,
+        reason: GuardianReason,
+        verdict: Verdict,
+    ) -> Result<bool, Error> {
+        let key = DataKey::PendingGuardianAct(market_id);
+        if env.storage().persistent().has(&key) {
+            return Err(Error::GuardianActPending);
+        }
+        let Some(cfg) = env
+            .storage()
+            .instance()
+            .get::<_, VetoConfig>(&DataKey::VetoConfig)
+        else {
+            return Ok(false);
+        };
+        let market_core: Address = Self::instance_get(env, DataKey::MarketCore)?;
+        let market =
+            core_call(MarketCoreClient::new(env, &market_core).try_get_market(&market_id))?;
+        if market.sets_minted < cfg.threshold_sets {
+            return Ok(false);
+        }
+        let now = env.ledger().timestamp();
+        let eta = now.saturating_add(cfg.delay_secs);
+        Self::persist_market(
+            env,
+            &key,
+            &PendingGuardianAct {
+                kind,
+                reason,
+                verdict,
+                scheduled_at: now,
+                eta,
+                vetoes: 0,
+            },
+            market.close_time,
+        );
+        GuardianActScheduled {
+            market_id,
+            kind,
+            reason,
+            eta,
+        }
+        .publish(env);
+        Ok(true)
+    }
+
+    /// Removes a market's scheduled act and the veto votes cast on it.
+    fn clear_guardian_act(env: &Env, market_id: u64) {
+        let storage = env.storage().persistent();
+        storage.remove(&DataKey::PendingGuardianAct(market_id));
+        if let Some(cfg) = env
+            .storage()
+            .instance()
+            .get::<_, VetoConfig>(&DataKey::VetoConfig)
+        {
+            if let Ok(c) = Self::load_committee(env, cfg.committee_id) {
+                for m in c.members.iter() {
+                    storage.remove(&DataKey::GuardianVeto(market_id, m));
+                }
+            }
+        }
     }
 
     fn load_pending(env: &Env) -> Option<PendingAdmin> {
@@ -4399,6 +4985,13 @@ impl Resolver {
             DataKey::TwapGrid(_) => "market",
             DataKey::TwapSamples(_) => "market",
             DataKey::ScaledSnapshot(_) => "market",
+            // #344
+            DataKey::Guardian => "global",
+            DataKey::PendingGuardian => "global",
+            DataKey::VetoConfig => "global",
+            DataKey::MarketGuardian(_) => "market",
+            DataKey::PendingGuardianAct(_) => "market",
+            DataKey::GuardianVeto(_, _) => "market",
         }
     }
 
@@ -4440,6 +5033,7 @@ impl Resolver {
                 (key, ResolutionState::HybridPricePending)
             }
         };
+        Self::snapshot_guardian(env, market_id, close_time);
         if let Some((_, policy)) = Self::evidence_config_internal(env) {
             let p_key = DataKey::EvidencePolicy(market_id);
             Self::persist_market(env, &p_key, &policy, close_time);
@@ -4467,6 +5061,7 @@ impl Resolver {
     fn store_scaled_rule(env: &Env, market_id: u64, cfg: &ScaledPriceConfig, close_time: u64) {
         let key = DataKey::PriceScaled(market_id);
         Self::persist_market(env, &key, cfg, close_time);
+        Self::snapshot_guardian(env, market_id, close_time);
         if let Some((_, policy)) = Self::evidence_config_internal(env) {
             let p_key = DataKey::EvidencePolicy(market_id);
             Self::persist_market(env, &p_key, &policy, close_time);
@@ -4512,6 +5107,7 @@ impl Resolver {
     fn store_twap_rule(env: &Env, market_id: u64, cfg: &TwapConfig, close_time: u64) {
         let key = DataKey::PriceTwap(market_id);
         Self::persist_market(env, &key, cfg, close_time);
+        Self::snapshot_guardian(env, market_id, close_time);
         if let Some((_, policy)) = Self::evidence_config_internal(env) {
             let p_key = DataKey::EvidencePolicy(market_id);
             Self::persist_market(env, &p_key, &policy, close_time);
@@ -9667,6 +10263,207 @@ mod test {
         f.env.ledger().set_timestamp(2_000 + ORACLE_GRACE_SECS + 1);
         let options = f.resolver.guardian_options(&f.market_id);
         assert!(!options.contains(&GuardianReason::OracleUnavailable));
+    }
+
+    // ---- #344 guardian role, snapshot, delayed acts and veto ----------------
+
+    fn set_guardian(f: &Fixture, g: &Address) {
+        f.resolver.propose_guardian(&GuardianRef::Address(g.clone()));
+        f.resolver.accept_guardian();
+    }
+
+    fn committee(f: &Fixture, n: usize, threshold: u32) -> (u64, std::vec::Vec<Address>) {
+        let members: std::vec::Vec<Address> = (0..n).map(|_| Address::generate(&f.env)).collect();
+        let mut v = Vec::new(&f.env);
+        for m in &members {
+            v.push_back(m.clone());
+        }
+        let id = f.resolver.create_committee(&f.admin, &v, &threshold, &86_400);
+        (id, members)
+    }
+
+    fn attest_no(f: &Fixture) {
+        f.env.ledger().set_timestamp(2_000);
+        f.resolver.attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
+        f.resolver.attest(&f.market_id, &f.signer_b, &AttestedOutcome::No);
+    }
+
+    #[test]
+    fn guardian_two_step_transfer_with_expiry() {
+        let f = signer_fixture();
+        let g = Address::generate(&f.env);
+        assert_eq!(f.resolver.guardian(), None);
+        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::NoPendingGuardian)));
+        f.resolver.propose_guardian(&GuardianRef::Address(g.clone()));
+        f.env.ledger().set_timestamp(1_000 + ADMIN_PROPOSAL_TTL_SECS + 1);
+        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::PendingGuardianExpired)));
+        f.resolver.propose_guardian(&GuardianRef::Address(g.clone()));
+        f.resolver.cancel_guardian_transfer();
+        assert_eq!(f.resolver.pending_guardian(), None);
+        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::NoPendingGuardian)));
+        set_guardian(&f, &g);
+        assert_eq!(f.resolver.guardian(), Some(GuardianRef::Address(g)));
+    }
+
+    #[test]
+    fn admin_cannot_act_as_guardian_after_accept_guardian() {
+        let f = signer_fixture();
+        let g = Address::generate(&f.env);
+        set_guardian(&f, &g);
+        f.env.ledger().set_timestamp(2_000 + SIGNER_GRACE_SECS);
+        f.env.set_auths(&[]);
+        let reason = GuardianReason::SignersStalled;
+        let invoke = MockAuthInvoke {
+            contract: &f.resolver_id,
+            fn_name: "guardian_void_market",
+            args: (f.market_id, reason).into_val(&f.env),
+            sub_invokes: &[],
+        };
+        assert!(f
+            .resolver
+            .mock_auths(&[MockAuth { address: &f.admin, invoke: &invoke }])
+            .try_guardian_void_market(&f.market_id, &reason)
+            .is_err());
+        f.resolver
+            .mock_auths(&[MockAuth { address: &g, invoke: &invoke }])
+            .guardian_void_market(&f.market_id, &reason);
+        assert!(f.resolver.state(&f.market_id).is_terminal());
+    }
+
+    #[test]
+    fn market_guardian_snapshotted_at_reveal() {
+        let f = fixture(|env, _r, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)));
+        let (g1, g2) = (Address::generate(&f.env), Address::generate(&f.env));
+        set_guardian(&f, &g1);
+        let ResolutionSpec::Signers(spec) = f.spec.clone() else {
+            unreachable!()
+        };
+        f.resolver.register_signer_spec(&f.market_id, &spec);
+        set_guardian(&f, &g2);
+        assert_eq!(f.resolver.market_guardian(&f.market_id), Some(GuardianRef::Address(g1.clone())));
+        assert_eq!(f.resolver.guardian(), Some(GuardianRef::Address(g2.clone())));
+        // The later guardian cannot act on the earlier market.
+        f.env.ledger().set_timestamp(2_000 + SIGNER_GRACE_SECS);
+        f.env.set_auths(&[]);
+        let reason = GuardianReason::SignersStalled;
+        assert!(f
+            .resolver
+            .mock_auths(&[MockAuth {
+                address: &g2,
+                invoke: &MockAuthInvoke {
+                    contract: &f.resolver_id,
+                    fn_name: "guardian_void_market",
+                    args: (f.market_id, reason).into_val(&f.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_guardian_void_market(&f.market_id, &reason)
+            .is_err());
+    }
+
+    #[test]
+    fn small_market_guardian_cancel_is_immediate() {
+        let f = signer_fixture();
+        let (id, _) = committee(&f, 3, 2);
+        f.resolver.set_veto_config(&Some(VetoConfig {
+            committee_id: id,
+            threshold_sets: i128::MAX,
+            delay_secs: 3_600,
+        }));
+        attest_no(&f);
+        f.resolver.cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        assert_eq!(f.resolver.pending_guardian_act(&f.market_id), None);
+        assert_eq!(f.resolver.cancel_count(&f.market_id), 1);
+    }
+
+    #[test]
+    fn large_market_guardian_act_is_scheduled_vetoed_and_executed_after_delay() {
+        let f = signer_fixture();
+        let (id, m) = committee(&f, 3, 2);
+        assert_eq!(
+            f.resolver.try_set_veto_config(&Some(VetoConfig {
+                committee_id: id,
+                threshold_sets: 1,
+                delay_secs: MAX_GUARDIAN_DELAY + 1,
+            })),
+            Err(Ok(Error::InvalidConfig))
+        );
+        f.resolver.set_veto_config(&Some(VetoConfig {
+            committee_id: id,
+            threshold_sets: 1,
+            delay_secs: 3_600,
+        }));
+        attest_no(&f);
+        f.resolver.cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        let act = f.resolver.pending_guardian_act(&f.market_id).unwrap();
+        assert_eq!(act.kind, GuardianActKind::CancelProposal);
+        assert_eq!(act.eta, 2_000 + 3_600);
+        assert_eq!(f.resolver.cancel_count(&f.market_id), 0, "nothing done yet");
+        assert_eq!(
+            f.resolver.try_cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld),
+            Err(Ok(Error::GuardianActPending))
+        );
+        assert_eq!(f.resolver.try_execute_guardian_act(&f.market_id), Err(Ok(Error::GuardianActNotReady)));
+
+        // Veto: one member is not enough, twice is refused, two cancel it.
+        let outsider = Address::generate(&f.env);
+        assert_eq!(f.resolver.try_veto_guardian_act(&f.market_id, &outsider), Err(Ok(Error::NotVetoMember)));
+        f.resolver.veto_guardian_act(&f.market_id, &m[0]);
+        assert_eq!(f.resolver.try_veto_guardian_act(&f.market_id, &m[0]), Err(Ok(Error::AlreadyVetoed)));
+        f.resolver.veto_guardian_act(&f.market_id, &m[1]);
+        assert_eq!(f.resolver.pending_guardian_act(&f.market_id), None);
+
+        // Scheduled again; the pending act freezes finalization past the window.
+        f.resolver.cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        f.env.ledger().set_timestamp(2_000 + 3_600);
+        assert_eq!(f.resolver.try_finalize_signers(&f.market_id), Err(Ok(Error::DisputeWindowOpen)));
+        assert!(f.resolver.execute_guardian_act(&f.market_id));
+        assert_eq!(f.resolver.cancel_count(&f.market_id), 1);
+        assert_eq!(f.resolver.try_finalize_signers(&f.market_id), Err(Ok(Error::NoProposal)));
+    }
+
+    #[test]
+    fn execute_rechecks_reason_and_drops_a_stale_act() {
+        let f = signer_fixture();
+        let (id, _) = committee(&f, 3, 2);
+        f.resolver.set_veto_config(&Some(VetoConfig {
+            committee_id: id,
+            threshold_sets: 1,
+            delay_secs: 3_600,
+        }));
+        let t = 2_000 + SIGNER_GRACE_SECS;
+        f.env.ledger().set_timestamp(t);
+        f.resolver.guardian_void_market(&f.market_id, &GuardianReason::SignersStalled);
+        assert!(f.resolver.pending_guardian_act(&f.market_id).is_some());
+        // Signers wake up: the stalled reason no longer holds at eta.
+        f.resolver.attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes);
+        f.resolver.attest(&f.market_id, &f.signer_b, &AttestedOutcome::Yes);
+        f.env.ledger().set_timestamp(t + 3_600);
+        assert!(!f.resolver.execute_guardian_act(&f.market_id));
+        assert!(!f.resolver.state(&f.market_id).is_terminal());
+        assert_eq!(f.resolver.pending_guardian_act(&f.market_id), None);
+    }
+
+    #[test]
+    fn committee_guardian_requires_threshold_signers() {
+        let f = signer_fixture();
+        let (id, m) = committee(&f, 3, 2);
+        f.resolver.propose_guardian(&GuardianRef::Committee(id));
+        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::Unauthorized)));
+        let one = Vec::from_array(&f.env, [m[0].clone()]);
+        let dup = Vec::from_array(&f.env, [m[0].clone(), m[0].clone()]);
+        let two = Vec::from_array(&f.env, [m[0].clone(), m[1].clone()]);
+        assert_eq!(f.resolver.try_accept_guardian_v2(&one), Err(Ok(Error::ThresholdNotReached)));
+        assert_eq!(f.resolver.try_accept_guardian_v2(&dup), Err(Ok(Error::DuplicateMember)));
+        f.resolver.accept_guardian_v2(&two);
+        f.env.ledger().set_timestamp(2_000 + SIGNER_GRACE_SECS);
+        let reason = GuardianReason::SignersStalled;
+        assert_eq!(
+            f.resolver.try_guardian_void_market(&f.market_id, &reason),
+            Err(Ok(Error::Unauthorized))
+        );
+        f.resolver.guardian_void_market_v2(&f.market_id, &reason, &two);
+        assert!(f.resolver.state(&f.market_id).is_terminal());
     }
 }
 
