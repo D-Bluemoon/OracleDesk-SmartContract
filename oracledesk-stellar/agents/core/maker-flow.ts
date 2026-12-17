@@ -5,7 +5,16 @@
  * are unit-testable.
  */
 import { NotSubmittedError, type AdapterResult } from "../stellar/adapter.js";
-import { validateCloseTime, validateSpec, type SpecJson } from "./spec.js";
+import {
+  generateSpecSalt,
+  toSpecV2Arg,
+  validateCloseTime,
+  validateSpec,
+  validateSpecV2,
+  type ResolutionSpecV2Arg,
+  type SpecJson,
+  type SpecV2Json,
+} from "./spec.js";
 import type { SpecHasher } from "./spec-hasher.js";
 import { newStoredSpec, revealStored, type RecoveryChain, type SpecStore, type StoredSpec } from "./spec-store.js";
 
@@ -77,4 +86,82 @@ export async function createMarketWithSpec(args: CreateWithSpecArgs): Promise<Cr
     log(`[market-maker] reveal for market ${entry.marketId} failed, recovery will retry: ${message}`);
     return { commitment, entry, create, revealed: false };
   }
+}
+
+export interface CreateAndRevealV2Args {
+  rule: SpecJson;
+  networkPassphrase: string;
+  marketCore: string;
+  salt?: string;
+  questionHash: Buffer;
+  closeTime: bigint;
+  closeMarginSecs?: number;
+  store: SpecStore;
+  hashV2: (spec: SpecV2Json) => Promise<string>;
+  createAndReveal: (specV2: ResolutionSpecV2Arg) => Promise<AdapterResult<bigint>>;
+  readOnChainResolutionHash?: (marketId: bigint) => Promise<string>;
+  now?: () => number;
+}
+
+/**
+ * Atomic V2 market creation and reveal (#364): validates and persists the
+ * salted V2 spec BEFORE submission, submits `agent_create_market_and_reveal`,
+ * and verifies the on-chain `resolution_hash` matches the stored commitment.
+ */
+export async function createAndRevealV2(args: CreateAndRevealV2Args): Promise<CreateWithSpecResult> {
+  const now = args.now ?? Date.now;
+  const specV2: SpecV2Json = {
+    version: 2,
+    networkPassphrase: args.networkPassphrase,
+    marketCore: args.marketCore,
+    salt: args.salt ?? generateSpecSalt(),
+    rule: args.rule,
+  };
+
+  validateSpecV2(specV2);
+  validateCloseTime(args.closeTime, Math.floor(now() / 1000), args.rule, args.closeMarginSecs);
+  const specArg = toSpecV2Arg(specV2);
+  const commitment = await args.hashV2(specV2);
+
+  let entry: StoredSpec = {
+    ...newStoredSpec({
+      commitment,
+      spec: args.rule,
+      questionHash: args.questionHash.toString("hex"),
+      closeTime: args.closeTime,
+      now: now(),
+    }),
+    version: 2,
+    salt: specV2.salt,
+    specV2,
+  };
+  // Durability barrier: salt and commitment are persisted before submission.
+  await args.store.put(entry);
+
+  entry = { ...entry, state: "submitted", updatedAt: now() };
+  await args.store.put(entry);
+
+  let create: AdapterResult<bigint>;
+  try {
+    create = await args.createAndReveal(specArg);
+  } catch (err) {
+    if (err instanceof NotSubmittedError) {
+      await args.store.put({ ...entry, state: "abandoned", lastError: err.message, updatedAt: now() });
+    }
+    throw err;
+  }
+  if (create.dryRun) return { commitment, entry, create };
+
+  if (args.readOnChainResolutionHash) {
+    const onChain = await args.readOnChainResolutionHash(create.value);
+    if (onChain !== commitment) {
+      const msg = `on-chain resolution_hash ${onChain} != stored commitment ${commitment}`;
+      await args.store.put({ ...entry, marketId: create.value.toString(), lastError: msg, updatedAt: now() });
+      throw new Error(msg);
+    }
+  }
+
+  entry = { ...entry, state: "revealed", marketId: create.value.toString(), updatedAt: now() };
+  await args.store.put(entry);
+  return { commitment, entry, create, revealed: true };
 }

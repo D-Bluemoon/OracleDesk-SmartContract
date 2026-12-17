@@ -5769,9 +5769,11 @@ impl Treasury {
         } else {
             0
         };
+        let yield_val = Self::yield_value(env).max(0);
         Ok(Self::idle(env, global)
             .checked_add(holdings)
             .and_then(|v| v.checked_add(carried))
+            .and_then(|v| v.checked_add(yield_val))
             .ok_or(Error::InvalidAmount)?
             .saturating_sub(Self::reserved(env))
             .max(0))
@@ -6703,6 +6705,38 @@ impl Treasury {
         Ok(())
     }
 
+    /// Converts Blend bToken supply shares to underlying collateral via `b_rate`,
+    /// rounding down (floor) so NAV never overstates vault value (#361).
+    pub(crate) fn blend_supply_to_underlying(
+        b_tokens: i128,
+        b_rate: i128,
+        scalar: i128,
+    ) -> Result<i128, Error> {
+        if b_tokens < 0 || b_rate < 0 || scalar <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if b_tokens == 0 || b_rate == 0 {
+            return Ok(0);
+        }
+        b_tokens
+            .checked_mul(b_rate)
+            .map(|p| p / scalar)
+            .ok_or(Error::InvalidAmount)
+    }
+
+    /// Applies an admin-configured haircut in basis points to underlying yield
+    /// value, flooring the result so NAV remains conservative (#361).
+    pub(crate) fn apply_yield_haircut(underlying: i128, haircut_bps: u32) -> Result<i128, Error> {
+        if underlying < 0 || haircut_bps > 10_000 {
+            return Err(Error::InvalidAmount);
+        }
+        let keep_bps = (10_000u32 - haircut_bps) as i128;
+        underlying
+            .checked_mul(keep_bps)
+            .map(|p| p / 10_000)
+            .ok_or(Error::InvalidAmount)
+    }
+
     fn yield_value(env: &Env) -> i128 {
         let storage = env.storage().instance();
         let venue: YieldVenue = match storage.get(&DataKey::YieldVenue) {
@@ -6711,8 +6745,10 @@ impl Treasury {
         };
         let client = BlendPoolClient::new(env, &venue.pool);
         let treasury = env.current_contract_address();
-        let pos = client.get_positions(&treasury);
-        pos.supply_shares
+        match client.try_get_positions(&treasury) {
+            Ok(Ok(pos)) => pos.supply_shares,
+            _ => 0,
+        }
     }
 
     fn ensure_liquid(env: &Env, global: &GlobalConfig, needed: i128) -> Result<(), Error> {

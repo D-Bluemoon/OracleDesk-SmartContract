@@ -1090,14 +1090,27 @@ impl MarketCore {
         Ok(())
     }
 
+    pub fn cancel_resolver_proposal(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if !env.storage().instance().has(&DataKey::PendingResolver) {
+            return Err(Error::NoPendingWiring);
+        }
+        env.storage().instance().remove(&DataKey::PendingResolver);
+        Ok(())
+    }
+
     pub fn accept_resolver(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
         let pending: Address = env
             .storage()
             .instance()
             .get(&DataKey::PendingResolver)
             .ok_or(Error::NoPendingWiring)?;
-        pending.require_auth();
-        if WiringPeerClient::new(&env, &pending).market_core() != env.current_contract_address() {
+        let peer_core = WiringPeerClient::new(&env, &pending)
+            .try_market_core()
+            .map_err(|_| Error::InvalidWiring)?
+            .map_err(|_| Error::InvalidWiring)?;
+        if peer_core != env.current_contract_address() {
             return Err(Error::InvalidWiring);
         }
         let old: Address = Self::instance_get(&env, &DataKey::Resolver)?;
@@ -1226,14 +1239,27 @@ impl MarketCore {
         Ok(())
     }
 
+    pub fn cancel_treasury_proposal(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if !env.storage().instance().has(&DataKey::PendingTreasury) {
+            return Err(Error::NoPendingWiring);
+        }
+        env.storage().instance().remove(&DataKey::PendingTreasury);
+        Ok(())
+    }
+
     pub fn accept_treasury(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
         let treasury: Address = env
             .storage()
             .instance()
             .get(&DataKey::PendingTreasury)
             .ok_or(Error::NoPendingWiring)?;
-        treasury.require_auth();
-        if WiringPeerClient::new(&env, &treasury).market_core() != env.current_contract_address() {
+        let peer_core = WiringPeerClient::new(&env, &treasury)
+            .try_market_core()
+            .map_err(|_| Error::InvalidWiring)?
+            .map_err(|_| Error::InvalidWiring)?;
+        if peer_core != env.current_contract_address() {
             return Err(Error::InvalidWiring);
         }
         let old: Address = Self::instance_get(&env, &DataKey::Treasury)?;
