@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+- #344: separate guardian role. Views `guardian`, `pending_guardian`,
+  `market_guardian`, `veto_config`, `pending_guardian_act`; admin
+  `propose_guardian`, `cancel_guardian_transfer`, `set_veto_config`;
+  `accept_guardian` / `accept_guardian_v2(signers)`; committee-guardian
+  variants `cancel_proposal_v2`, `guardian_void_market_v2`,
+  `settle_dispute_v2`; `veto_guardian_act`, `execute_guardian_act`. Types
+  `GuardianRef`, `PendingGuardian`, `VetoConfig`, `GuardianActKind`,
+  `PendingGuardianAct`; errors 50–56; events `GuardianTransferProposed`,
+  `GuardianChanged`, `GuardianTransferCancelled`, `VetoConfigChanged`,
+  `GuardianActScheduled`, `GuardianActVetoed`, `GuardianActExecuted`.
+  Existing signatures are unchanged.
+
 ## 0.2.0
 
 - Regenerated from source; the committed bindings had drifted from the

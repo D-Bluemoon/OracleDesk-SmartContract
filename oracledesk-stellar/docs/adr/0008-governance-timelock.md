@@ -110,3 +110,57 @@ With the timelock as its own admin and `execute` handling the `set_roles` /
 (`governance_selfadmin.cfg`); today `execute` supports only `set_default_delay`,
 so that handover cannot happen yet
 (`model_trace_timelock_cannot_accept_its_own_admin`).
+
+## Addendum: the resolver guardian (#344)
+
+The resolver's guardian powers (`cancel_proposal`, `guardian_void_market`,
+`settle_dispute` for `Escalation::Guardian`) used to belong to whoever held
+`DataKey::Admin`. Under this ADR that admin is the timelock, which is too
+slow for a dispute window that can be an hour long, and an admin handover
+moved guardian power over every open market at once.
+
+- **Separate role.** `DataKey::Guardian` holds a `GuardianRef`: an address or
+  a committee of the resolver's registry (acting with its threshold through
+  the `_v2` entrypoints, which take `signers`). It changes only through
+  `propose_guardian` (admin, i.e. scheduled through the timelock) and
+  `accept_guardian`/`accept_guardian_v2` by the guardian-elect within 7 days;
+  `cancel_guardian_transfer` withdraws a proposal. Once a guardian is set the
+  admin can no longer act as guardian.
+- **Migration default.** The constructor is unchanged. Until a guardian is
+  accepted the admin keeps acting as guardian, exactly as before.
+  `deploy-testnet.sh` proposes `RESOLVER_GUARDIAN` when set and warns loudly
+  when it is not.
+- **Per-market snapshot.** Every reveal path (`store_rule`,
+  `store_scaled_rule`, `store_twap_rule`) pins the current guardian in
+  `MarketGuardian(market_id)`. A later guardian change affects only markets
+  revealed afterwards. Markets revealed before any guardian was set fall back
+  to the global guardian (then the admin).
+- **Delay and veto for large markets.** With `set_veto_config(Some(cfg))`
+  (admin, through the timelock), a guardian act on a market whose
+  `sets_minted >= cfg.threshold_sets` is not performed: after the usual
+  reason checks it is stored as a `PendingGuardianAct` with
+  `eta = now + cfg.delay_secs`. Members of `cfg.committee_id` can
+  `veto_guardian_act`; at the committee threshold the act is deleted. After
+  `eta` anyone may `execute_guardian_act`, which re-checks the reason (a
+  recovered feed or a reappeared proposal drops the act instead) and then
+  performs it. Acts scheduled inside a dispute window may execute after it.
+  While an act is pending, `finalize_signers` returns `DisputeWindowOpen`, so
+  `delay_secs` is bounded by `MAX_GUARDIAN_DELAY` (3 days). Dispute bonds
+  are refunded only on execution.
+- **Tightening vs loosening.** All `set_veto_config` calls go through the
+  timelock. Operators should treat tightening (a lower threshold, a longer
+  delay) as routine and loosening (a higher threshold, a shorter delay, or
+  `None`) as a change that needs the full review window, since it widens what
+  one guardian signature can do at once.
+- **Timelock emergency path.** `emergency` may call `cancel_proposal`, but
+  the resolver now authenticates the guardian, so that path works only if the
+  timelock itself is the guardian. Scoping the emergency allow-list by target
+  remains #255.
+- **Audit.** `GuardianTransferProposed`, `GuardianChanged`,
+  `GuardianTransferCancelled`, `VetoConfigChanged`, `GuardianActScheduled`,
+  `GuardianActVetoed` and `GuardianActExecuted` are emitted; `GuardianAction`
+  is still emitted when an act is actually performed.
+- **Model.** `docs/formal/resolver.tla` adds `pendingAct`/`actAge`,
+  `ScheduleAct`, `VetoAct`, `ExecuteAct` and the action properties
+  `NoLargeVoidWithoutDelay` and `NoLargeCancelWithoutDelay`, checked by
+  `resolver_veto.cfg`.

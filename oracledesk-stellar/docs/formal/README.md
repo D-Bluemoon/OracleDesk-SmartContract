@@ -31,6 +31,7 @@ admin bypass, and time.
 | `Cancel` | `cancel_proposal(DisputeUpheld)` (inside the window, ≤ `MAX_CANCELS_PER_MARKET`, keeps counts) |
 | `Finalize` | `finalize_signers` (window elapsed, quorum still holds; Yes/No → `resolve`, Invalid → `void_market`) |
 | `GuardianVoid` | `guardian_void_market` with each `GuardianReason`'s on-chain precondition |
+| `ScheduleAct`, `VetoAct`, `ExecuteAct` | #344: on a `Large` market (`sets_minted >= VetoConfig.threshold_sets`) the guardian's cancel/void is scheduled, `veto_guardian_act` deletes it, `execute_guardian_act` performs it after `Delay` if its reason still holds; a pending act blocks `Finalize`. `Cancel`/`GuardianVoid` are the immediate path, enabled only when `~Large`. The guardian is a role distinct from the admin |
 | `ResolvePrice(o)`, `OracleFlip` | `resolve_price`; the oracle's outcome and availability are environment non-determinism |
 | `Expire` | `expire_market` (deadline; settles from a usable price; refuses while a quorum-backed proposal exists; otherwise voids) |
 | `AdminBypass` | market-core admin installs another resolver (`propose_resolver`/`accept_resolver`) which resolves; this resolver never sees it |
@@ -74,6 +75,7 @@ the thresholds; symmetry over signers is used for the safety configs.
 | `WindowRespected` | signer finalization only after the dispute window | action property |
 | `NoResolveBeforeClose` | nothing resolves or voids before `close_time` (except bypass) | invariant |
 | `ProposalTimestampStable` | later attestations never replace a pending proposal except by an Invalid quorum | action property |
+| `NoLargeVoidWithoutDelay` / `NoLargeCancelWithoutDelay` | #344: on a `Large` market a guardian void / cancel only happens from a scheduled act that waited `Delay` (`resolver_veto.cfg`) | action property |
 | `Liveness` | `<>(status ∈ {Yes, No})` under fairness | temporal |
 | `NoStrandedQuorum` | witness: quorum exists but no proposal | invariant (expected to fail) |
 | `NoInvalidDisplacement` | witness: Invalid never displaces Yes/No | action property (expected to fail) |
