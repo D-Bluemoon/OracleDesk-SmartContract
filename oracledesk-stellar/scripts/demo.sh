@@ -195,7 +195,7 @@ TRACE
   cp "$TRACE_JSON" "$TRACE_DIR/$TRACE_CID"
   TRACE_ID=$(invoke "$REGISTRY" "$AGENT_KEY" publish_trace \
     --agent "$AGENT" --market_id "$MARKET_ID" --action CreateMarket \
-    --trace_hash "$TRACE_HASH" --ipfs_cid "\"$TRACE_CID\"")
+    --trace_hash "$TRACE_HASH" --ipfs_cid "\"ipfs://$TRACE_CID\"")
   echo "trace id: $TRACE_ID"
   VERIFIED=$(read_only "$REGISTRY" verify_trace --trace_id "$TRACE_ID" --received_hash "$TRACE_HASH")
   echo "verify_trace(correct hash) = $VERIFIED"
@@ -246,7 +246,7 @@ TRACE
   cp "$TRACE_JSON" "$TRACE_DIR/$TRACE_CID"
   TRACE_ID=$(invoke "$REGISTRY" "$AGENT_KEY" publish_trace \
     --agent "$AGENT" --market_id "$MARKET_ID" --action CreateMarket \
-    --trace_hash "$TRACE_HASH" --ipfs_cid "\"$TRACE_CID\"")
+    --trace_hash "$TRACE_HASH" --ipfs_cid "\"ipfs://$TRACE_CID\"")
   echo "trace id: $TRACE_ID"
   echo
 

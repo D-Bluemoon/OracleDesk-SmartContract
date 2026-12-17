@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+- #351: `sweep_closed_markets` and `protocol_windfall`, the `ClosedMarketsSwept` and
+  `FinalizeWindfallBooked` events, and error `MarketClosedOut` (107).
+- Regenerated from source: the committed bindings had drifted from the contract.
+- New functions since the last release: `close_epoch`, `epoch`,
+  `pending_deposit`, `pending_redeem`, `protocol_windfall`, `settle_deposit`,
+  `settle_redeem`, `sweep_closed_markets`.
+
 ## 0.3.0
 
 - Regenerated from source; the committed bindings had drifted from the

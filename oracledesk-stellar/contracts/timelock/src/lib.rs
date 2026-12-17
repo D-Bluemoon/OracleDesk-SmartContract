@@ -651,7 +651,7 @@ impl Timelock {
         for i in 0..constraints.len() {
             let constraint = constraints.get_unchecked(i);
             let value = args.get_unchecked(i);
-            let matched = match constraint {
+            let matched = match &constraint {
                 ArgConstraint::Any => true,
                 ArgConstraint::BoolEq(expected) => {
                     bool::try_from_val(env, &value).ok().as_ref() == Some(expected)

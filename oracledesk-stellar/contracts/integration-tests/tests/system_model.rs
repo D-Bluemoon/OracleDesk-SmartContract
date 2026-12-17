@@ -425,7 +425,7 @@ impl Harness {
             return false;
         };
         self.w.set_time(time);
-        let action = String::from_str(&self.w.env, "buy");
+        let action = integration_tests::reasoning_registry::TraceAction::Buy;
         let hash = BytesN::from_array(&self.w.env, &[3u8; 32]);
         let cid = String::from_str(&self.w.env, "ipfs://model");
         let args = (

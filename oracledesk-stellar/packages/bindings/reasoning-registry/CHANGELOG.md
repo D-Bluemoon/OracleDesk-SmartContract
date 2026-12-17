@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Regenerated from source: the committed bindings had drifted from the contract.
+
+Breaking interface changes (from `interface-manifest check`):
+
+- fn availability_reporter: return type changed
+
 ## 0.2.0
 
 - Added the `#325` delegated availability reporter interface:

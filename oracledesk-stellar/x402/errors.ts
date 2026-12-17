@@ -87,6 +87,7 @@ export type X402ErrorKind =
   | "registry_restore_required"
   | "trace_not_found"
   | "gateway_unavailable"
+  | "trace_too_large"
   | "trace_hash_mismatch"
   | "trace_invalid_json"
   | "ledger_unavailable"
@@ -107,6 +108,7 @@ export const X402_ERROR_KINDS: readonly X402ErrorKind[] = [
   "registry_restore_required",
   "trace_not_found",
   "gateway_unavailable",
+  "trace_too_large",
   "trace_hash_mismatch",
   "trace_invalid_json",
   "ledger_unavailable",
@@ -128,6 +130,7 @@ export const X402_ERROR_STATUS: Record<X402ErrorKind, number> = {
   registry_restore_required: 503,
   trace_not_found: 404,
   gateway_unavailable: 502,
+  trace_too_large: 502,
   trace_hash_mismatch: 502,
   trace_invalid_json: 502,
   ledger_unavailable: 503,
@@ -150,6 +153,7 @@ const MESSAGES: Record<X402ErrorKind, string> = {
     "Trace registry entry is archived and must be restored",
   trace_not_found: "Trace not found",
   gateway_unavailable: "Trace content gateway unavailable",
+  trace_too_large: "Trace content exceeds the size limit",
   trace_hash_mismatch: "Trace failed on-chain hash verification",
   trace_invalid_json: "Trace content is not valid JSON",
   ledger_unavailable: "Payment ledger unavailable",

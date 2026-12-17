@@ -405,6 +405,31 @@ pub struct FinalizePreview {
     pub lp_recipient: Address,
 }
 
+/// What `finalize_market` actually paid, and to whom (issue #351). Stored so a
+/// holder that is itself a contract (the treasury) can book its share after
+/// the fact: positions read as zero once the market is closed and events are
+/// not readable on-chain.
+/// `protocol_fees + unclaimed_user + dust + lp_claim + lp_fees == swept`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalizeReceipt {
+    /// How the market resolved, so shares can be valued from this alone.
+    pub status: MarketStatus,
+    pub swept: i128,
+    pub protocol_fees: i128,
+    pub protocol_recipient: Address,
+    /// Reserved for shares never redeemed; paid to `residual_recipient`.
+    pub unclaimed_user: i128,
+    /// Void rounding residue; paid to `residual_recipient`.
+    pub dust: i128,
+    pub residual_recipient: Address,
+    /// The unclaimed LP pool remainder; paid to `lp_recipient`.
+    pub lp_claim: i128,
+    /// Unclaimed LP fees; paid to `lp_recipient`.
+    pub lp_fees: i128,
+    pub lp_recipient: Address,
+}
+
 /// Fee destination and split, snapshotted per market at creation as a side
 /// entry (`DataKey::FeeTerms`) so `Market`'s XDR shape never changes.
 ///
@@ -594,6 +619,8 @@ pub enum DataKey {
     Locked(Address),
     // temporary storage (expires on its own, one entry per market)
     Band(u64),
+    // persistent, written once by `finalize_market` (#351)
+    FinalizeReceipt(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,6 +2245,24 @@ impl MarketCore {
             }
         }
 
+        let receipt_key = DataKey::FinalizeReceipt(market_id);
+        env.storage().persistent().set(
+            &receipt_key,
+            &FinalizeReceipt {
+                status: m.status.clone(),
+                swept,
+                protocol_fees,
+                protocol_recipient: protocol_recipient.clone(),
+                unclaimed_user,
+                dust,
+                residual_recipient: residual_recipient.clone(),
+                lp_claim,
+                lp_fees,
+                lp_recipient: lp_recipient.clone(),
+            },
+        );
+        ttl::bump_persistent(&env, &receipt_key, ttl::long_lived_target(&env));
+
         MarketFinalized {
             market_id,
             swept,
@@ -2432,6 +2477,32 @@ impl MarketCore {
 
     pub fn is_closed(env: Env, market_id: u64) -> bool {
         Self::settle_closed(&env, market_id)
+    }
+
+    /// For each id, the earliest time `finalize_market` could close it: 0 if
+    /// it is closed already, `u64::MAX` if it never can be (unknown or legacy
+    /// id), and now plus its horizon while it is still Open. One call for a
+    /// whole portfolio (issue #351); raw reads, so no TTL is bumped.
+    pub fn close_deadlines(env: Env, market_ids: Vec<u64>) -> Vec<u64> {
+        let now = env.ledger().timestamp();
+        let mut out = Vec::new(&env);
+        for id in market_ids.iter() {
+            out.push_back(match Self::get_settle_raw(&env, id) {
+                Some(s) if s.closed => 0,
+                Some(s) if s.finalized_at > 0 => s.finalized_at.saturating_add(s.horizon_secs),
+                Some(s) => now.saturating_add(s.horizon_secs),
+                None => u64::MAX,
+            });
+        }
+        out
+    }
+
+    /// What `finalize_market` paid out and to whom (issue #351). `None` until
+    /// the market is closed, and for markets closed before receipts existed.
+    pub fn finalize_receipt(env: Env, market_id: u64) -> Option<FinalizeReceipt> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FinalizeReceipt(market_id))
     }
 
     /// Returns zero for a closed market. Historical amounts must be recovered
@@ -5931,6 +6002,67 @@ mod test {
         assert_eq!(
             token.balance(&new_creator),
             new_creator_before + preview.lp_amount
+        );
+    }
+
+    /// Issue #351: the stored receipt says exactly what the events said.
+    #[test]
+    fn finalize_receipt_matches_event_amounts() {
+        let (env, client, creator, trader, _, _) = setup_market_full(5_000, None);
+        let market_id = create_market_with(&env, &client, &creator, 6800, 60_000);
+        client.buy(&trader, &market_id, &Outcome::Yes, &100_000_001, &0);
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + 60_001);
+        client.void_market(&market_id);
+        env.ledger()
+            .set_timestamp(client.redeem_deadline(&market_id).unwrap() + 1);
+        assert_eq!(client.finalize_receipt(&market_id), None);
+        let deadline = client.redeem_deadline(&market_id).unwrap();
+        assert_eq!(
+            client.close_deadlines(&soroban_sdk::vec![&env, market_id, 99]),
+            soroban_sdk::vec![&env, deadline, u64::MAX]
+        );
+        let swept = client.finalize_market(&market_id);
+        let emitted = env
+            .events()
+            .all()
+            .filter_by_contract(&client.address)
+            .events()
+            .to_vec();
+
+        assert_eq!(
+            client.close_deadlines(&soroban_sdk::vec![&env, market_id]),
+            soroban_sdk::vec![&env, 0]
+        );
+        let r = client.finalize_receipt(&market_id).unwrap();
+        assert_eq!(r.status, MarketStatus::Void);
+        assert_eq!(r.swept, swept);
+        assert!(r.protocol_fees > 0 && r.lp_fees > 0 && r.lp_claim > 0);
+        assert_eq!(
+            r.protocol_fees + r.unclaimed_user + r.dust + r.lp_claim + r.lp_fees,
+            swept
+        );
+        let finalized = MarketFinalized {
+            market_id,
+            swept: r.swept,
+            unclaimed_user: r.unclaimed_user,
+            dust: r.dust,
+        };
+        let split = MarketFinalizedSplit {
+            market_id,
+            protocol_fees: r.protocol_fees,
+            protocol_recipient: r.protocol_recipient,
+            residual: r.unclaimed_user + r.dust,
+            residual_recipient: r.residual_recipient,
+            lp_amount: r.lp_claim + r.lp_fees,
+            lp_recipient: r.lp_recipient,
+        };
+        assert_eq!(
+            emitted,
+            [
+                finalized.to_xdr(&env, &client.address),
+                split.to_xdr(&env, &client.address)
+            ]
         );
     }
 

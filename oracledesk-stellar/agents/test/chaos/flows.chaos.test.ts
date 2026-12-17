@@ -7,13 +7,19 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { rpc } from "@stellar/stellar-sdk";
+import { join } from "node:path";
+import { Keypair, rpc } from "@stellar/stellar-sdk";
+import type { Task } from "../../runtime/runtime.js";
+import { MemoryStateStore } from "../../runtime/state.js";
 import { SIGNALS } from "../../runtime/tasks/maker.js";
-import { TRACES, type PendingTrace } from "../../runtime/tasks/traces.js";
+import { publishChain } from "../../runtime/tasks/trace-chain.js";
+import { recordPendingTrace, TRACES, type PendingTrace } from "../../runtime/tasks/traces.js";
+import { TransactionJournal } from "../../stellar/journal.js";
+import { localTraceSigner } from "../../stellar/signers/trace-signer.js";
 import { FaultPlan } from "../fake-rpc/faults.js";
 import { artifacts, blockRealNetwork, startFakeNetwork, type FakeNetwork } from "../fake-rpc/network.js";
 import { eventValue } from "../fake-rpc/server.js";
-import { LIFECYCLE_ISSUE, makerFor, runtimeFor, tick, tracelessTrades, tradeJournal, traderFor } from "./helpers.js";
+import { LIFECYCLE_ISSUE, makerFor, runtimeFor, tick, tracelessTrades, tradeJournal, traceDir, traderFor } from "./helpers.js";
 
 let unblock: () => void;
 before(() => {
@@ -222,3 +228,37 @@ for (const seed of [1n, 2n, 3n, 7n, 9n]) {
   });
 }
 
+test("a chained publish whose response is lost leaves no duplicate sequence and no fork (#349)", async () => {
+  const signer = localTraceSigner(Keypair.fromRawEd25519Seed(Buffer.alloc(32, 0x42)).secret());
+  const hashes = ["11", "22", "33"].map((b) => b.repeat(32));
+  // The second publish is accepted and applied, but its response never arrives.
+  const plan = FaultPlan.script([
+    { method: "sendTransaction", fn: "publish_chained_trace_signed", nth: 2, times: 1, fault: { kind: "reset-after-accept" } },
+  ]);
+  const net = await startFakeNetwork({ plan, journal: new TransactionJournal(join(await traceDir(), "journal.jsonl")) });
+  try {
+    const adapter = net.adapter();
+    const publisher: Task = {
+      name: "publisher",
+      mode: "live",
+      intervalMs: 1,
+      run: async (ctx) => {
+        for (const traceHash of hashes) {
+          recordPendingTrace(ctx, { agent: adapter.agent, marketId: net.market.id, action: "buy", traceHash, cid: `ipfs://${traceHash}` });
+        }
+        await publishChain(ctx, adapter, { mode: "chained", signer });
+      },
+    };
+    const state = new MemoryStateStore();
+    await tick(runtimeFor(net, publisher, { state }).runtime);
+    assert.deepEqual(plan.history.map((f) => f.fault.kind), ["reset-after-accept"]);
+    net.rpc.clock.closeTime += 600; // past any backoff
+    await tick(runtimeFor(net, publisher, { state }).runtime);
+
+    assert.deepEqual(net.rpc.state.traces.map((t) => t.traceHash), hashes);
+    assert.equal(net.rpc.state.chainHeads[adapter.agent]?.seq, 3n);
+    assert.deepEqual(state.entries<PendingTrace>(TRACES).map(([, t]) => [t.status, t.seq]), [["published", 1n], ["published", 2n], ["published", 3n]]);
+  } finally {
+    await net.stop();
+  }
+});

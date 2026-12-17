@@ -108,9 +108,11 @@ pub fn check(pkg: &Path, base: &str) -> Result<String, Box<dyn std::error::Error
     if old.schema != new.schema || old.contract != new.contract {
         return Err("Manifest schema/contract mismatch".into());
     }
-    let old_pkg: serde_json::Value = serde_json::from_slice(
-        &git_file(base, &format!("{rel}/package.json"))?.ok_or("Missing base package.json")?,
-    )?;
+    let old_pkg =
+        git_file(base, &format!("{rel}/package.json"))?.ok_or("Missing base package.json")?;
+    // Some published package.json files start with a UTF-8 byte-order mark.
+    let old_pkg: serde_json::Value =
+        serde_json::from_slice(old_pkg.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&old_pkg))?;
     let a = Version::parse(old_pkg["version"].as_str().ok_or("Missing old version")?)?;
     let report = crate::diff::diff(&old, &new);
     validate(&report, &a, &b, &changelog)?;
