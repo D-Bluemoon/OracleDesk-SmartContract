@@ -237,6 +237,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `execute_agent` | Permissionless | delayed admin proposal is the authority |
 | `treasury` | `cancel_agent` | Signer | Admin |
 | `treasury` | `remove_agent` | Signer | Admin |
+| `treasury` | `reclaim_agent_slot` | Signer | Admin |
 | `treasury` | `agent_halt` | Signer | Agent |
 | `treasury` | `get_agent` | View | spec-verified pure read |
 | `treasury` | `pending_agent` | View | spec-verified pure read |
