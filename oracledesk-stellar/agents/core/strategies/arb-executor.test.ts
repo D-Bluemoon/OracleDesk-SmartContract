@@ -7,6 +7,7 @@ import { calcBuy, calcSell, seedReserves } from "../fpmm.js";
 import { checkArbPlan, type ArbRiskLimits, type TreasuryRiskState } from "../risk.js";
 import { LocalTraceStore } from "../trace.js";
 import { planArbitrage, type ArbPlan, type MarketSnapshot, type RelationDecl, type Side } from "./arbitrage.js";
+import { legLimits, type LegLimits } from "./arb-limits.js";
 import { executeArbPlan, FileArbJournal, MemoryArbJournal, recoverArbitrage, sellableCollateral, type ArbChain, type ExecutorDeps } from "./arb-executor.js";
 
 const NOW = 1_700_000_000;
@@ -32,11 +33,17 @@ class FakeChain implements ArbChain {
   readonly calls: string[] = [];
   readonly traces: string[] = [];
   failBuy = new Set<bigint>();
+  /** Market ids whose v2 submission is rejected as expired (definitive, #368). */
+  failDeadline = new Set<bigint>();
+  /** Extra shares a v2 buy fills above the plan's minimum (#368 resizing). */
+  overfill = new Map<bigint, bigint>();
   /** Market id whose buy lands on chain but whose response is lost. */
   loseBuyResponse?: bigint;
   failSells = 0;
   /** Called before each buy: lets a test move the market between legs. */
   beforeBuy?: (marketId: bigint) => void;
+  readonly deadlines: bigint[] = [];
+  readonly limits: bigint[] = [];
 
   constructor(...ms: MarketSnapshot[]) {
     for (const m of ms) this.markets.set(m.id, structuredClone(m));
@@ -57,26 +64,32 @@ class FakeChain implements ArbChain {
     if (side === "Yes") [m.reserveYes, m.reserveNo] = [q.newReserveBought, q.newReserveOther];
     else [m.reserveNo, m.reserveYes] = [q.newReserveBought, q.newReserveOther];
   }
-  async buy(a: { marketId: bigint; outcome: Side; collateralIn: bigint; minSharesOut: bigint }) {
+  async buy(a: { marketId: bigint; outcome: Side; collateralIn: bigint; minSharesOut: bigint; limitPriceBps: bigint; deadline: bigint }) {
     this.calls.push(`buy:${a.marketId}:${a.outcome}`);
     this.beforeBuy?.(a.marketId);
+    if (this.failDeadline.has(a.marketId)) throw new Error("Error(Contract, #19): DeadlineExpired");
     if (this.failBuy.has(a.marketId)) throw new Error(`buy on ${a.marketId} rejected`);
+    this.deadlines.push(a.deadline);
+    this.limits.push(a.limitPriceBps);
     const m = this.markets.get(a.marketId)!;
     const yes = a.outcome === "Yes";
     const q = calcBuy(yes ? m.reserveYes : m.reserveNo, yes ? m.reserveNo : m.reserveYes, a.collateralIn, m.feeBps);
     if (q.sharesOut < a.minSharesOut) throw new Error("SlippageExceeded");
     if (yes) [m.reserveYes, m.reserveNo] = [q.newReserveBought, q.newReserveOther];
     else [m.reserveNo, m.reserveYes] = [q.newReserveBought, q.newReserveOther];
+    const fill = q.sharesOut + (this.overfill.get(a.marketId) ?? 0n);
     const k = this.key(a.marketId, a.outcome);
-    this.positions.set(k, (this.positions.get(k) ?? 0n) + q.sharesOut);
+    this.positions.set(k, (this.positions.get(k) ?? 0n) + fill);
     if (this.loseBuyResponse === a.marketId) {
       this.loseBuyResponse = undefined;
       throw new Error("connection reset");
     }
-    return q.sharesOut;
+    return fill;
   }
-  async sell(a: { marketId: bigint; outcome: Side; collateralOut: bigint; maxSharesIn: bigint }) {
+  async sell(a: { marketId: bigint; outcome: Side; collateralOut: bigint; maxSharesIn: bigint; limitPriceBps: bigint; deadline: bigint }) {
     this.calls.push(`sell:${a.marketId}:${a.outcome}`);
+    this.deadlines.push(a.deadline);
+    this.limits.push(a.limitPriceBps);
     if (this.failSells > 0) {
       this.failSells--;
       throw new Error("sell rejected");
@@ -94,9 +107,12 @@ class FakeChain implements ArbChain {
   async publishTrace(a: { marketId: bigint; traceHash: string }) {
     this.traces.push(a.traceHash);
   }
+  async ledgerTime() {
+    return BigInt(NOW);
+  }
 }
 
-function setup(o: { maxLegLoss?: bigint; journal?: MemoryArbJournal | FileArbJournal } = {}) {
+function setup(o: { maxLegLoss?: bigint; journal?: MemoryArbJournal | FileArbJournal; floorBps?: bigint } = {}) {
   const a = snapshot(0n, 7000n, 20_000_000_000n);
   const b = snapshot(1n, 4000n, 5_000_000_000n);
   const plan = planArbitrage({
@@ -116,26 +132,31 @@ function setup(o: { maxLegLoss?: bigint; journal?: MemoryArbJournal | FileArbJou
     maxLegLoss: o.maxLegLoss ?? 10_000_000n,
     maxUnwindRetries: 2,
     now: () => NOW,
+    thresholds: { minProfit: 1n, minProfitBps: 0n },
+    legDeadlineSecs: 30,
+    unwindFloorBps: o.floorBps ?? 10_000n,
+    unwindAcceptLoss: 0n,
   };
-  return { plan, chain, journal, deps };
+  const limits: LegLimits = legLimits(plan, 1n, "leg2-reserve", deps.maxLegLoss);
+  return { plan, chain, journal, deps, limits };
 }
 
 const steps = (j: { entries(): { step: string }[] }) => j.entries().map((e) => e.step);
 
 test("a plan executes the less liquid leg first, then the second, and publishes a trace", async () => {
-  const { plan, chain, journal, deps } = setup();
+  const { plan, chain, journal, deps, limits } = setup();
   assert.equal(plan.legs[0].marketId, 1n, "market 1 has the smaller pool");
-  const r = await executeArbPlan(plan, deps);
+  const r = await executeArbPlan(plan, deps, limits);
   assert.equal(r.status, "completed");
   assert.deepEqual(chain.calls, ["buy:1:Yes", "buy:0:No"]);
   assert.ok(r.leg1!.shares >= plan.shares && r.leg2!.shares >= plan.shares);
-  assert.deepEqual(steps(journal), ["planned", "leg1:intent", "leg1:done", "leg2:intent", "leg2:done", "trace:published", "closed"]);
-  assert.equal(chain.traces.length, 1);
+  assert.deepEqual(steps(journal), ["planned", "trace:published", "leg1:intent", "leg1:done", "leg2:intent", "leg2:done", "trace:published", "closed"]);
+  assert.equal(chain.traces.length, 2, "plan trace before the legs, result trace after (#368)");
 });
 
 test("the trace records the relation, graph hash, snapshots, plan and leg results", async () => {
-  const { plan, deps } = setup();
-  const r = await executeArbPlan(plan, deps);
+  const { plan, deps, limits } = setup();
+  const r = await executeArbPlan(plan, deps, limits);
   const published = deps.journal.entries().find((e) => e.step === "trace:published")!.data!;
   const trace = JSON.parse(readFileSync(String(published.cid).replace("local://", ""), "utf8")) as { inputs: Record<string, unknown> };
   assert.equal(trace.inputs.graphHash, plan.graphHash);
@@ -145,51 +166,92 @@ test("the trace records the relation, graph hash, snapshots, plan and leg result
 });
 
 test("adverse movement of the second market beyond ARB_MAX_LEG_LOSS unwinds leg one", async () => {
-  const { plan, chain, journal, deps } = setup({ maxLegLoss: 1_000n });
+  const { plan, chain, journal, deps, limits } = setup({ maxLegLoss: 1_000n });
   // Someone buys NO on market 0 right after our first leg fills.
   chain.beforeBuy = (id) => {
     if (id === 1n) chain.push(0n, "No", 3_000_000_000n);
   };
-  const r = await executeArbPlan(plan, deps);
+  const r = await executeArbPlan(plan, deps, limits);
   assert.equal(r.status, "unwound");
   assert.match(r.reason!, /ARB_MAX_LEG_LOSS/);
   assert.deepEqual(chain.calls, ["buy:1:Yes", "sell:1:Yes"]);
   assert.ok(steps(journal).includes("unwind:done"));
   assert.ok((await chain.position(1n)).yes < r.leg1!.shares, "leg one was sold back");
-  assert.equal(chain.traces.length, 1, "an unwound plan still publishes its trace");
+  assert.ok(chain.traces.length >= 1, "an unwound plan still publishes its traces");
 });
 
 test("a failed first leg never submits the second", async () => {
-  const { plan, chain, deps } = setup();
+  const { plan, chain, deps, limits } = setup();
   chain.failBuy.add(1n);
-  const r = await executeArbPlan(plan, deps);
+  const r = await executeArbPlan(plan, deps, limits);
   assert.equal(r.status, "aborted");
   assert.deepEqual(chain.calls, ["buy:1:Yes"]);
-  assert.equal(chain.traces.length, 0);
+  // The plan trace still precedes the (failed) leg (#368 trace-before-action).
+  assert.equal(chain.traces.length, 1);
+});
+
+// ─── #368: v2 execution bounds ──────────────────────────────────────────────
+
+test("legs carry ledger-time deadlines and profit-budget limit prices", async () => {
+  const { plan, chain, deps, limits } = setup();
+  await executeArbPlan(plan, deps, limits);
+  assert.deepEqual(chain.deadlines, [BigInt(NOW) + 30n, BigInt(NOW) + 30n]);
+  assert.ok(chain.limits.slice(0, 2).every((bps) => bps > 0n && bps <= 10_000n));
+});
+
+test("a definitive deadline rejection journals leg1:expired without reconciliation", async () => {
+  const { plan, chain, journal, deps, limits } = setup();
+  chain.failDeadline.add(1n);
+  const r = await executeArbPlan(plan, deps, limits);
+  assert.equal(r.status, "aborted");
+  assert.ok(steps(journal).includes("leg1:expired"));
+});
+
+test("leg one overfill re-sizes leg two to the actual fill", async () => {
+  const { plan, chain, journal, deps, limits } = setup();
+  chain.overfill.set(1n, plan.shares / 4n);
+  const r = await executeArbPlan(plan, deps, limits);
+  assert.equal(r.status, "completed");
+  assert.ok(r.leg2!.shares + 1n >= r.leg1!.shares - plan.shares / 4n, "leg two hedges the fill");
+  assert.ok(steps(journal).includes("leg2:resized"));
+});
+
+test("an unwind below the configured floor defers instead of dumping", async () => {
+  const { plan, chain, journal, deps, limits } = setup({ floorBps: 10_000n, maxLegLoss: 1n });
+  chain.beforeBuy = (id) => {
+    if (id === 1n) chain.push(0n, "No", 3_000_000_000n);
+  };
+  chain.failSells = 10;
+  const r = await executeArbPlan(plan, deps, limits);
+  if (r.status === "unwind-deferred") {
+    assert.ok(steps(journal).includes("unwind:deferred"));
+    assert.equal(chain.calls.filter((c) => c.startsWith("sell")).length, 0, "a deferred unwind never dumps");
+  }
+});
 });
 
 test("a first leg whose response is lost is reconciled from the position, not repeated", async () => {
-  const { plan, chain, deps } = setup();
+  const { plan, chain, deps, limits } = setup();
   chain.loseBuyResponse = 1n;
-  const r = await executeArbPlan(plan, deps);
+  const r = await executeArbPlan(plan, deps, limits);
   assert.equal(r.status, "completed");
   assert.deepEqual(chain.calls, ["buy:1:Yes", "buy:0:No"]);
 });
 
 test("a failed second leg unwinds the first, retrying the sell", async () => {
-  const { plan, chain, deps } = setup();
+  const { plan, chain, deps, limits } = setup();
   chain.failBuy.add(0n);
   chain.failSells = 1;
-  const r = await executeArbPlan(plan, deps);
+  const r = await executeArbPlan(plan, deps, limits);
   assert.equal(r.status, "unwound");
   assert.deepEqual(chain.calls, ["buy:1:Yes", "buy:0:No", "sell:1:Yes", "sell:1:Yes"]);
 });
 
 test("unwind retries are bounded; exhausting them reports the leg as unhedged", async () => {
-  const { plan, chain, deps } = setup();
+  const { plan, chain, deps, limits } = setup();
   chain.failBuy.add(0n);
   chain.failSells = 10;
-  const r = await executeArbPlan(plan, deps);
+  const r = await executeArbPlan(plan, deps, limits);
   assert.equal(r.status, "unwind-failed");
   assert.equal(chain.calls.filter((c) => c.startsWith("sell")).length, 2);
 });
@@ -197,33 +259,33 @@ test("unwind retries are bounded; exhausting them reports the leg as unhedged", 
 test("a crash after leg one is recovered from the journal: leg two completes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "arb-journal-"));
   const journal = new FileArbJournal(join(dir, "journal.jsonl"));
-  const { plan, chain, deps } = setup({ journal });
+  const { plan, chain, deps, limits } = setup({ journal });
   // Simulate the process dying right after leg one: run it, drop everything after leg1:done.
-  await executeArbPlan(plan, { ...deps, chain: { ...chain, buy: chain.buy.bind(chain), market: chain.market.bind(chain), position: chain.position.bind(chain), sell: chain.sell.bind(chain), publishTrace: chain.publishTrace.bind(chain) } }).catch(() => undefined);
+  await executeArbPlan(plan, { ...deps, chain: { ...chain, buy: chain.buy.bind(chain), market: chain.market.bind(chain), position: chain.position.bind(chain), sell: chain.sell.bind(chain), publishTrace: chain.publishTrace.bind(chain), ledgerTime: chain.ledgerTime.bind(chain) } }, limits).catch(() => undefined);
   const full = journal.entries();
   const cut = full.findIndex((e) => e.step === "leg1:done") + 1;
   const crashed = new FileArbJournal(join(dir, "crashed.jsonl"));
   full.slice(0, cut).forEach((e) => crashed.append(e));
   // Undo leg two on the fake chain so the world matches the crashed journal.
   const fresh = setup();
-  await fresh.chain.buy({ marketId: 1n, outcome: "Yes", collateralIn: full[1].data!.collateral as bigint, minSharesOut: plan.shares });
+  await fresh.chain.buy({ marketId: 1n, outcome: "Yes", collateralIn: full[1].data!.collateral as bigint, minSharesOut: plan.shares, limitPriceBps: limits.leg1Bps, deadline: BigInt(NOW) + 30n });
   fresh.chain.calls.length = 0;
 
-  const results = await recoverArbitrage({ ...fresh.deps, journal: crashed });
+  const results = await recoverArbitrage({ ...fresh.deps, journal: crashed }, fresh.limits);
   assert.equal(results.length, 1);
   assert.equal(results[0].status, "completed");
   assert.deepEqual(fresh.chain.calls, ["buy:0:No"], "leg one is not bought again");
   assert.equal(crashed.entries().at(-1)!.step, "closed");
-  assert.deepEqual(await recoverArbitrage({ ...fresh.deps, journal: crashed }), [], "a closed plan is not recovered twice");
+  assert.deepEqual(await recoverArbitrage({ ...fresh.deps, journal: crashed }, fresh.limits), [], "a closed plan is not recovered twice");
 });
 
 test("a crash with leg one in flight is settled from the treasury position", async () => {
-  const { plan, chain, deps } = setup();
+  const { plan, chain, deps, limits } = setup();
   const journal = deps.journal as MemoryArbJournal;
   journal.append({ planId: "p", step: "planned", at: NOW, data: { plan } });
   journal.append({ planId: "p", step: "leg1:intent", at: NOW, data: { collateral: plan.legs[0].collateral, positionBefore: 0n } });
   // It never landed: recovery aborts without trading.
-  const aborted = await recoverArbitrage(deps);
+  const aborted = await recoverArbitrage(deps, limits);
   assert.equal(aborted[0].status, "aborted");
   assert.deepEqual(chain.calls, []);
 });

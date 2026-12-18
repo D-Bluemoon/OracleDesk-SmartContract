@@ -855,6 +855,63 @@ export class StellarAdapter {
     );
   }
 
+  /**
+   * #366: the treasury's active price policy, so arbitrage can cap its
+   * per-share limits by the on-chain band (`max_buy_price_bps`) rather than
+   * trip `LimitPriceExceeded` on a fill the treasury itself would accept.
+   */
+  async treasuryPricePolicy(): Promise<{ maxBuyBps: bigint; minSellBps: bigint }> {
+    const policy = await this.treasuryView<{ max_buy_price_bps: bigint | number; min_sell_price_bps: bigint | number }>(
+      "get_price_policy",
+    );
+    return { maxBuyBps: BigInt(policy.max_buy_price_bps), minSellBps: BigInt(policy.min_sell_price_bps) };
+  }
+
+  /** #366: idle vs Blend-deployed capital, and the queue's reservation. */
+  async treasuryCapital(): Promise<{
+    liquid: bigint;
+    yieldPrincipal: bigint;
+    queueReserved: bigint;
+  }> {
+    const [breakdown, reserved] = await Promise.all([
+      this.treasuryView<{ liquid: bigint; yield_principal: bigint }>("capital_breakdown"),
+      this.treasuryView<bigint>("queue_reserved"),
+    ]);
+    return {
+      liquid: BigInt(breakdown.liquid),
+      yieldPrincipal: BigInt(breakdown.yield_principal),
+      queueReserved: BigInt(reserved),
+    };
+  }
+
+  /**
+   * Calls a treasury view by name. The generated binding gains new
+   * entrypoints with the next `make bindings`; until then the call is
+   * dispatched dynamically so the adapter compiles against either binding
+   * generation and fails with a readable error when the entrypoint is absent.
+   */
+  private async treasuryView<T>(method: string): Promise<T> {
+    const client = await this.client("treasury", "@oracledesk/bindings-treasury");
+    const fn = (client as unknown as Record<string, undefined | (() => Promise<{ result: unknown }>)>)[method];
+    if (typeof fn !== "function") {
+      throw new Error(`treasury binding lacks ${method}; run make bindings`);
+    }
+    return unwrapContractResult(method, (await fn.call(client)).result) as T;
+  }
+
+  /** #366: keeper `rebalance_yield` — permissionless liquidity rebalance. */
+  async rebalanceYield(maxTickets = 8): Promise<AdapterResult<unknown>> {
+    const call = { max_tickets: maxTickets };
+    return this.run<never, unknown>(
+      "treasury",
+      "@oracledesk/bindings-treasury",
+      "rebalance_yield",
+      call,
+      (client, options) =>
+        (client as unknown as Record<string, (c: unknown, o: unknown) => Promise<unknown>>)["rebalance_yield"](call, options),
+    );
+  }
+
   async agentHalt(reason: number): Promise<AdapterResult<void>> {
     const call = { agent: this.agent, reason };
     return this.run<TypedTreasuryClient, void>(

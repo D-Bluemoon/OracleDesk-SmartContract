@@ -549,6 +549,18 @@ fn tr_settle_8_tickets() -> Metrics {
     tr_settle(8)
 }
 
+/// #366: one permissionless `rebalance_yield` call serving the full head
+/// window of eight queued tickets from idle collateral.
+fn tr_rebalance_yield_8_tickets() -> Metrics {
+    let f = tr_fixture(8, 1);
+    let owed = f.treasury.queue_reserved();
+    f.token_admin.mint(&f.treasury.address, &owed);
+    let env = f.env.clone();
+    measure_tr(&env, || {
+        f.treasury.rebalance_yield(&8u32);
+    })
+}
+
 /// Full head window (8 tickets) paid pro rata from a partial payment.
 fn tr_drain_pro_rata_window() -> Metrics {
     let f = tr_fixture(8, 1);
@@ -608,6 +620,10 @@ fn scenarios() -> Vec<Scenario> {
         ("treasury.settle_market.queue_0", tr_settle_0_tickets),
         ("treasury.settle_market.queue_1", tr_settle_1_ticket),
         ("treasury.settle_market.queue_8", tr_settle_8_tickets),
+        (
+            "treasury.rebalance_yield.queue_8",
+            tr_rebalance_yield_8_tickets,
+        ),
         ("treasury.claim_withdraw.pro_rata_window", tr_drain_pro_rata_window),
         ("treasury.cancel_withdraw.markets_12", tr_cancel_12_markets),
         (

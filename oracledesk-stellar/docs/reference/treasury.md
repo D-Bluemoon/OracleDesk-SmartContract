@@ -19,7 +19,7 @@ Generated deterministically from `packages/bindings/treasury/interface.json` (de
 | [`agent_daily_usage`](#fn-agent-daily-usage) | anyone (read-only) | `Result<DailyUsage, Error>` | `agent`'s own sliding-window usage, counted against its `max_daily`. |
 | [`agent_sell`](#fn-agent-sell) | authorized agent (require_auth) | `Result<i128, Error>` | Sells `outcome` shares back into the pool for exactly `collateral_out` (`ROLE_TRADE`). This returns capital to the treasury (market-core pays out of its own balance), so it is not capped and does not need the nested-transfer pre-authorization that buying does. It frees net headroom (`collateral_out` is recorded) but never lifetime headroom. Price-checked, see `do_agent_sell`. |
 | [`agent_sell_v2`](#fn-agent-sell-v2) | authorized agent (require_auth) | `Result<i128, Error>` | `agent_sell` with a per-share limit price (`limit_price_bps`, 0 = no limit) and a deadline (unix seconds, network time), both enforced by market-core's `sell_v2`. |
-| [`allocate_to_yield`](#fn-allocate-to-yield) | admin (require_auth) | `Result<(), Error>` | — |
+| [`allocate_to_yield`](#fn-allocate-to-yield) | admin (require_auth) | `Result<(), Error>` | Admin supply into Blend; enforces the venue's enabled/health state, allocation cap and the liquidity-policy idle floor (#366). |
 | [`available_capital`](#fn-available-capital) | anyone (read-only) | `Result<i128, Error>` | Total capital deployable: liquid collateral balance plus supplied yield value. |
 | [`cancel_agent`](#fn-cancel-agent) | admin (require_auth) | `Result<(), Error>` | — |
 | [`cancel_config`](#fn-cancel-config) | admin (require_auth) | `Result<(), Error>` | — |
@@ -66,7 +66,14 @@ Generated deterministically from `packages/bindings/treasury/interface.json` (de
 | [`queue_reserved`](#fn-queue-reserved) | anyone (read-only) | `i128` | Collateral owed to queued withdrawals; agents cannot spend it. |
 | [`realize`](#fn-realize) | anyone (permissionless after settlement) | `Result<(), Error>` | — |
 | [`realized`](#fn-realized) | anyone (read-only) | `Realized` | — |
-| [`recall_from_yield`](#fn-recall-from-yield) | admin (require_auth) | `Result<(), Error>` | — |
+| [`recall_from_yield`](#fn-recall-from-yield) | admin (require_auth) | `Result<i128, Error>` | Partial-capable recall: books the balance delta the pool actually returned (#366). |
+| [`rebalance_yield`](#fn-rebalance-yield) | anyone | `Result<RebalanceReport, Error>` | Permissionless keeper: recalls to the policy target, serves the withdrawal queue FIFO and supplies excess above the high watermark (#366). |
+| [`liquidity_policy`](#fn-liquidity-policy) | anyone | `LiquidityPolicy` | Active liquidity policy (bands, idle floor, impairment trigger) (#366). |
+| [`set_liquidity_policy`](#fn-set-liquidity-policy) | admin (require_auth) | `Result<(), Error>` | Tighten immediately; loosen through the config timelock (#366). |
+| [`execute_liquidity_policy`](#fn-execute-liquidity-policy) | anyone | `Result<(), Error>` | Applies a loosened policy after the timelock delay (#366). |
+| [`cancel_liquidity_policy`](#fn-cancel-liquidity-policy) | admin (require_auth) | `Result<(), Error>` | Drops a pending loosened policy (#366). |
+| [`venue_health`](#fn-venue-health) | anyone | `VenueHealth` | Rolling recall-failure accounting behind impairment (#366). |
+| [`clear_impairment`](#fn-clear-impairment) | admin (require_auth) | `Result<(), Error>` | Re-enables allocation into an impaired venue (#366). |
 | [`redeem`](#fn-redeem) | authorized agent (require_auth) | `Result<i128, Error>` | Redeems the treasury's position in a resolved/voided market (`ROLE_SETTLE`). |
 | [`remove_agent`](#fn-remove-agent) | admin (require_auth) | `Result<(), Error>` | Deactivates `agent` at once, keeping its usage history. At least one active agent with `ROLE_SETTLE` must remain, so open positions can always be settled. |
 | [`request_withdraw`](#fn-request-withdraw) | depositor (require_auth) | `Result<(i128, u64), Error>` | Burns `shares` of `owner` at the current NAV, pays what free idle collateral allows now and queues the rest as a ticket (FIFO, paid by `claim_withdraw` as capital returns). Returns `(paid_now, ticket_id)`, `ticket_id` 0 when nothing was queued. |
@@ -659,8 +666,48 @@ fn realized(market_id: u64) -> Realized
 ### `recall_from_yield`
 
 ```rust
-fn recall_from_yield(amount: i128) -> Result<(), Error>
+fn recall_from_yield(amount: i128) -> Result<i128, Error>
 ```
+
+Returns the balance delta the pool actually delivered; `YieldPrincipal` is
+reduced by that measured amount, never by the requested one (#366).
+
+### `rebalance_yield`
+
+```
+fn rebalance_yield(max_tickets: u32) -> Result<RebalanceReport, Error>
+```
+
+Permissionless keeper entrypoint (#366): recalls idle capital up to the
+policy target when the withdrawal queue is owed money or idle is below the
+low watermark (partially when the pool is thin), serves queued tickets
+head-first, and supplies idle above the high watermark when the venue is
+enabled and healthy. One-ledger cool-down (`RebalanceCooldown`).
+
+### `liquidity_policy` / `set_liquidity_policy` / `execute_liquidity_policy` / `cancel_liquidity_policy`
+
+```
+fn liquidity_policy() -> LiquidityPolicy
+fn set_liquidity_policy(policy: LiquidityPolicy) -> Result<(), Error>
+fn execute_liquidity_policy() -> Result<(), Error>
+fn cancel_liquidity_policy() -> Result<(), Error>
+```
+
+`LiquidityPolicy { target_idle_bps, low_bps, high_bps, min_idle,
+max_failures, failure_window_secs }`; validation requires
+`low < target < high <= 10_000`. Tightening applies immediately; loosening
+waits out the config timelock (#366).
+
+### `venue_health` / `clear_impairment`
+
+```
+fn venue_health() -> VenueHealth
+fn clear_impairment() -> Result<(), Error>
+```
+
+Impairment blocks new allocation (`VenueImpaired`) after repeated short or
+failed recalls; recalls keep working, a full recall clears it automatically,
+and the admin can force-clear it (#366).
 
 - **Caller / Auth:** admin (require_auth)
 
@@ -1128,6 +1175,13 @@ Collateral still owed to `owner` for shares already burned.
 | 56 | `YieldCapExceeded` | — |
 | 57 | `YieldWithdrawFailed` | — |
 | 58 | `VenueHasPrincipal` | — |
+| 108 | `InvalidLiquidityPolicy` | `set_liquidity_policy` given bands outside `low < target < high <= BPS` or a non-positive failure window (#366). |
+| 109 | `RebalanceCooldown` | `rebalance_yield` within one ledger of the previous rebalance (#366). |
+| 110 | `VenueImpaired` | The yield venue is impaired: repeated short recalls stopped new allocations until a full recall or admin `clear_impairment` (#366). |
+
+> Codes 59–107 are unchanged from the generated spec; regenerate this table
+> with `make docs-reference` after building the treasury wasm so the enum
+> tail (63–107) is re-emitted from the compiled spec instead of by hand.
 
 ## Events
 

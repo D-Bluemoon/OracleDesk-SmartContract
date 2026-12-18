@@ -8,7 +8,7 @@
  *   npm run agentd -- rearm --operator alice
  *
  * --once     run each enabled task exactly once and exit (the old CLIs)
- * --tasks    comma-separated subset of: maker, trader, guard, watcher, availability
+ * --tasks    comma-separated subset of: maker, trader, guard, watcher, availability, arbitrage
  *            (default maker,trader,guard; the watcher needs WATCHER_ENABLED=1 and
  *            WATCHER_SECRET_KEY, the availability task needs its own AVAIL_REPORTER_SECRET)
  * --config   JSON object of env-style overrides, e.g. {"TRADER_INTERVAL_MS": "30000"}
@@ -200,6 +200,17 @@ function defaultFactories(
       return availabilityTask(availabilityDeps(adapter, store, env), {
         intervalMs: intEnv(env, "AVAIL_INTERVAL_MS", 15 * 60_000, 1),
         jitterMs: intEnv(env, "AVAIL_JITTER_MS", 5_000),
+      });
+    },
+    // Cross-market arbitrage (#108/#368): registered, off unless ARB_ENABLED=1.
+    arbitrage: async (env) => {
+      const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      if (!cfg.arb.enabled) throw new ConfigError("the arbitrage task needs ARB_ENABLED=1");
+      scope.treasury ??= cfg.deployments.contracts.treasury;
+      const adapter = buildAdapter(cfg, sendGuard);
+      return arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
+        intervalMs: intEnv(env, "ARB_INTERVAL_MS", 60_000),
+        jitterMs: intEnv(env, "ARB_JITTER_MS", 5_000),
       });
     },
     guard: async (env) => {

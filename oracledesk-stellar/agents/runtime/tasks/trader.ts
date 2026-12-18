@@ -116,6 +116,34 @@ export async function fixtureCandidates(nowSecs: number): Promise<TraderCandidat
   return [{ market: { marketId: 0, question: "demo", yesBps: 4000, closeTime: nowSecs + 3600 }, fairValueBps: 6000 }];
 }
 
+const REBALANCE = "trader.rebalance";
+
+/**
+ * #366: throttle the keeper call to `rebalanceIntervalMs` and only submit it
+ * when the chain needs it — `QueueReserved > 0`, or idle capital below about
+ * a fifth of the vault while some capital sits in Blend. Errors are logged
+ * and swallowed: the keeper is permissionless and retried on the next due
+ * tick, and a drawdown pause still permits the sells and recalls it performs.
+ */
+async function maybeRebalanceYield(deps: TraderDeps, ctx: TaskContext): Promise<void> {
+  const interval = deps.rebalanceIntervalMs ?? 0;
+  const adapter = deps.adapter;
+  if (interval <= 0 || !adapter.rebalanceYield || !adapter.treasuryCapital) return;
+  const last = ctx.state.get<number>(REBALANCE, "last") ?? 0;
+  if (ctx.now() - last < interval) return;
+  ctx.state.set(REBALANCE, "last", ctx.now());
+  try {
+    const capital = await adapter.treasuryCapital();
+    const nav = capital.liquid + capital.yieldPrincipal;
+    const lowIdle = capital.yieldPrincipal > 0n && capital.liquid * 5n < nav;
+    if (capital.queueReserved <= 0n && !lowIdle) return;
+    const result = await ctx.submit(() => adapter.rebalanceYield!(8), "treasury:rebalance_yield");
+    ctx.log.info("TRADER_REBALANCE", { outcome: result.dryRun ? "dry-run" : "submitted" });
+  } catch (err) {
+    ctx.log.warn("TRADER_REBALANCE_FAILED", { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
   if (live) await publishChain(ctx, deps.adapter, deps.traceChain);

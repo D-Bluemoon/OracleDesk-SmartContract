@@ -320,6 +320,16 @@ export const EnvSchema = z.object({
   ARB_MAX_LEG_LOSS: stroopsField(10_000_000n, 0n),
   ARB_MAX_OPEN_LEGS: intField(2, 2, 64),
   ARB_MAX_UNWIND_RETRIES: intField(3, 1, 20),
+  // #368: v2 execution bounds — ledger-time deadlines per leg, and an unwind
+  // price floor with an explicit loss budget that relaxes stepwise per retry.
+  ARB_LEG_DEADLINE_SECS: intField(30, 1, 3_600),
+  ARB_UNWIND_FLOOR_BPS: bpsField(9_000),
+  ARB_UNWIND_MAX_LOSS_BPS: bpsField(200),
+  ARB_UNWIND_ACCEPT_LOSS: stroopsField(0n, 0n),
+  ARB_USE_ROUTER: z.enum(["0", "1", "false", "true"]).default("0"),
+  // #366: how often the trader task drives the treasury's keeper
+  // `rebalance_yield` (0 = never; recall/queue service is permissionless).
+  TRADER_REBALANCE_INTERVAL_MS: intField(0, 0, 3_600_000),
   FEE_POLICY_FILE: nonEmptyPath,
   AGENT_FEE_PAYER_SECRET: secretField,
   RESTORE_MAX_FEE_STROOPS: stroopsField(DEFAULT_RESTORE_MAX_FEE, 0n),
@@ -359,13 +369,16 @@ export const DeploymentsSchema = z.looseObject({
   deployer: publicKey,
   agent: publicKey,
   agents: z.object({ maker: publicKey, trader: publicKey }).optional(),
-  contracts: z.looseObject({
+    contracts: z.looseObject({
     usdc: contractId,
     market_core: contractId,
     resolver: contractId,
     treasury: contractId,
     reasoning_registry: contractId,
     timelock: contractId.optional(),
+    /** #368: the atomic multi-leg router, when the deployment has one. */
+    router: contractId.optional(),
+    test_oracle: contractId.optional(),
   }),
   wired: z.boolean().optional(),
   agent_registered: z.boolean().optional(),
@@ -612,6 +625,16 @@ export interface ArbConfig {
   maxLegLoss: bigint;
   maxOpenLegs: number;
   maxUnwindRetries: number;
+  /** #368: seconds of ledger headroom granted to each leg's v2 deadline. */
+  legDeadlineSecs: number;
+  /** #368: never unwind below this share (bps) of the leg-one average cost. */
+  unwindFloorBps: bigint;
+  /** #368: proceeds may undercut the floor by at most this many bps. */
+  unwindMaxLossBps: bigint;
+  /** #368: explicit stroop budget that lets the floor relax per retry. */
+  unwindAcceptLoss: bigint;
+  /** #368: prefer the router's atomic multi-leg path when deployed. */
+  useRouter: boolean;
 }
 
 export interface MakerConfig {
@@ -764,7 +787,14 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
       maxLegLoss: e.ARB_MAX_LEG_LOSS,
       maxOpenLegs: e.ARB_MAX_OPEN_LEGS!,
       maxUnwindRetries: e.ARB_MAX_UNWIND_RETRIES!,
+      legDeadlineSecs: e.ARB_LEG_DEADLINE_SECS!,
+      unwindFloorBps: BigInt(e.ARB_UNWIND_FLOOR_BPS!),
+      unwindMaxLossBps: BigInt(e.ARB_UNWIND_MAX_LOSS_BPS!),
+      unwindAcceptLoss: e.ARB_UNWIND_ACCEPT_LOSS,
+      useRouter: e.ARB_USE_ROUTER === "1" || e.ARB_USE_ROUTER === "true",
     },
+    /** #366: trader-driven keeper cadence for `rebalance_yield`. */
+    rebalanceIntervalMs: e.TRADER_REBALANCE_INTERVAL_MS!,
     restore: {
       maxFeeStroops: e.RESTORE_MAX_FEE_STROOPS,
       dailyBudgetStroops: e.RESTORE_DAILY_BUDGET_STROOPS,

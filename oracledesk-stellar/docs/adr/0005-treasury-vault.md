@@ -481,3 +481,19 @@ Bounded entry and exit fees (maximum 100 bps) reduce residual intra-epoch drift;
   - **Unindexed positions** (pre-migration, or received from a predecessor)
     are valued at zero until redeemed.
 - Agent activity is capped at 12 markets with open capital at once.
+
+## Queue servicing from Blend (#366)
+
+Queued withdrawal tickets are no longer hostage to whatever idle collateral
+happens to be outside Blend. A permissionless keeper entrypoint
+(`treasury.rebalance_yield`) recalls idle up to the liquidity policy's target
+whenever `QueueReserved > 0` or idle is below the low watermark — partially,
+when the pool is thin — and then serves the queue head-first through the same
+FIFO window drain that deposits and settlements use. Every spend path
+(`agent_buy(_v2)`, `agent_create_market*`, admin `withdraw`) runs one
+spendability check that recalls `amount + QueueReserved − idle` before
+refusing, so an agent trade cannot strand a ticket behind a
+`CapitalReserved` failure that a recall would have cured. See
+[ADR 0006](0006-blend-integration.md) for the policy bands, partial recalls
+and venue impairment.
+

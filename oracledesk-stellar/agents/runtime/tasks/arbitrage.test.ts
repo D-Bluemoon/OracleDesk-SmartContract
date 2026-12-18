@@ -33,9 +33,12 @@ function fakeAdapter(mode: "live" | "dry-run", calls: string[]): ArbAdapter {
     treasuryPosition: async (id) => ({ yes: held.get(`${id}:Yes`) ?? 0n, no: held.get(`${id}:No`) ?? 0n }),
     riskCaps: async () => ({ maxTrade: 10n ** 12n, maxMarket: 10n ** 13n, maxDaily: 10n ** 13n, dailyUsed: 0n }),
     marketSpent: async () => 0n,
-    agentBuy: async (a) => {
+    ledgerTime: async () => BigInt(NOW),
+    agentBuyV2: async (a) => {
       calls.push(`buy:${a.market_id}:${a.outcome.tag}`);
-      if (mode === "dry-run") return { dryRun: true, contractId: "T", method: "agent_buy", args: a };
+      if (a.limit_price_bps <= 0n) calls.push("buy-without-limit");
+      if (a.deadline <= BigInt(NOW)) calls.push("buy-with-stale-deadline");
+      if (mode === "dry-run") return { dryRun: true, contractId: "T", method: "agent_buy_v2", args: a };
       const p = pools.get(a.market_id)!;
       const yes = a.outcome.tag === "Yes";
       const q = calcBuy(yes ? p.yes : p.no, yes ? p.no : p.yes, a.collateral_in, 100n);
@@ -44,7 +47,7 @@ function fakeAdapter(mode: "live" | "dry-run", calls: string[]): ArbAdapter {
       held.set(`${a.market_id}:${a.outcome.tag}`, (held.get(`${a.market_id}:${a.outcome.tag}`) ?? 0n) + q.sharesOut);
       return { dryRun: false, value: q.sharesOut };
     },
-    agentSell: async (a) => {
+    agentSellV2: async (a) => {
       calls.push(`sell:${a.market_id}`);
       return { dryRun: false, value: 0n };
     },
@@ -67,6 +70,11 @@ const CFG: ArbConfig = {
   maxLegLoss: 10_000_000n,
   maxOpenLegs: 4,
   maxUnwindRetries: 2,
+  legDeadlineSecs: 30,
+  unwindFloorBps: 9_000n,
+  unwindMaxLossBps: 200n,
+  unwindAcceptLoss: 0n,
+  useRouter: false,
 };
 
 function relations(over: Record<string, unknown> = {}) {
@@ -117,10 +125,15 @@ test("dry-run plans the arbitrage and logs it without trading", async () => {
 
 test("live mode executes both legs, less liquid market first, and publishes the trace", async () => {
   const r = await run("live");
-  assert.deepEqual(r.calls, ["buy:1:Yes", "buy:0:No", "trace"]);
+  assert.deepEqual(r.calls, ["buy:1:Yes", "buy:0:No", "trace", "trace"]);
+  assert.ok(!r.calls.includes("buy-without-limit"), "every leg carries a limit price (#368)");
+  assert.ok(!r.calls.includes("buy-with-stale-deadline"), "every leg carries a ledger-time deadline (#368)");
   const result = r.events.find((e) => e.event === "ARB_RESULT");
   assert.equal(result?.fields?.status, "completed");
   assert.equal(r.journal.log.at(-1)!.step, "closed");
+  // Trace-before-action (#368): the plan trace precedes leg one in the journal.
+  const steps = r.journal.log.map((e) => e.step);
+  assert.ok(steps.indexOf("trace:published") < steps.indexOf("leg1:intent"));
 });
 
 test("an incompatible relation is rejected before anything executes", async () => {
