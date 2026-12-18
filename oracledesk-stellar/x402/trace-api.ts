@@ -16,8 +16,16 @@ import type { PaymentPayload, PaymentRequirements } from "@x402/core/types";
 import { ExpressAdapter } from "@x402/express";
 import { validateStellarDestinationAddress } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/server";
+import { GatewayPool } from "./gateway-pool.js";
 import {
-  ipfsUrl,
+  fetchVerified,
+  GatewaysExhaustedError,
+  MemoryLruStore,
+  TraceTooLargeError,
+  VerifiedTraceCache,
+  type FetchVerifiedOptions,
+} from "./trace-cache.js";
+import {
   verifyTraceHash,
   type TraceRecord,
   type TraceVerdict,
@@ -27,9 +35,11 @@ import {
   MemoryPaymentLedger,
   paymentIdentity,
   type PaymentLedger,
+  type FencedTransition,
   type PaymentEntry,
   type RefundState,
 } from "./payment-ledger.js";
+import type { PaymentLease, PaymentLeases } from "./payment-leases.js";
 import { approveRefund, rejectRefund } from "./refunds.js";
 import {
   decodeCursor,
@@ -123,7 +133,18 @@ export interface TraceApiOptions {
   registryRepository?: RegistryTraceRepository;
   /** Verdict policy loaded from X402_VERDICT_POLICY (#306). */
   verdictPolicy?: VerdictPolicy;
+  /** The only gateway when `gateways` is not set. */
   ipfsGateway: string;
+  /** Ordered gateways for failover (`IPFS_GATEWAY_URLS`, #350). */
+  gateways?: string[];
+  /** Verified trace bytes; defaults to a 32 MiB memory cache per API. */
+  cache?: VerifiedTraceCache;
+  /** Largest trace accepted from a gateway (default 256 KiB). */
+  traceMaxBytes?: number;
+  /** Time one gateway gets to answer (default 4 s). */
+  gatewayTimeoutMs?: number;
+  /** Wait before also asking the next gateway (default 300 ms). */
+  gatewayHedgeMs?: number;
   price: string;
   networks: TracePaymentNetwork[];
   fetchImpl?: typeof fetch;
@@ -151,6 +172,14 @@ export interface TraceApiOptions {
   metrics?: X402Metrics;
   /** #330: when set, every settled payment gets a signed delivery receipt. */
   receiptSigner?: ReceiptSigner;
+  /**
+   * #343: per-payment leases shared by every replica (`X402_STORE=redis`).
+   * When set, a payment is processed only under its lease and every ledger
+   * transition carries the lease's fence.
+   */
+  leases?: PaymentLeases;
+  /** #343: this replica's id, recorded as the entry `owner`. */
+  instanceId?: string;
 }
 
 function queryDigest(value: string): string {
@@ -179,6 +208,7 @@ function parseAgent(value: unknown): string | undefined {
   return typeof value === "string" && /^G[A-Z2-7]+$/.test(value) ? value : undefined;
 }
 
+export const DEFAULT_TRACE_CACHE_BYTES = 32 * 1024 * 1024;
 const REFUNDED_STATES = new Set(["refund_pending", "refunding", "refunded"]);
 export class MapTraceRepository implements TraceRepository {
   constructor(private readonly records: ReadonlyMap<string, TraceRecord>) {}
@@ -305,14 +335,22 @@ async function timedUpstream<T>(
   } catch (error) {
     metrics.observeUpstream(
       upstream,
-      (error as { name?: unknown })?.name === "AbortError" ? "timeout" : "error",
+      (error as { name?: unknown })?.name === "AbortError" ||
+        (error instanceof GatewaysExhaustedError && error.commonReason === "timeout")
+        ? "timeout"
+        : "error",
       since(start),
     );
     throw error;
   }
 }
+interface TraceSource {
+  cache: VerifiedTraceCache;
+  fetch: Omit<FetchVerifiedOptions, "cid" | "expectedHash" | "signal">;
+}
 async function loadVerifiedTrace(
   options: TraceApiOptions,
+  traces: TraceSource,
   metrics: X402Metrics,
   traceId: string,
   signal: AbortSignal,
@@ -321,26 +359,31 @@ async function loadVerifiedTrace(
     options.repository.get(traceId),
   );
   if (!record) return undefined;
-  let response: globalThis.Response;
+  let bytes: Uint8Array;
   try {
-    response = await timedUpstream(metrics, "ipfs", () =>
-      (options.fetchImpl ?? fetch)(ipfsUrl(options.ipfsGateway, record.ipfsCid), {
-        signal,
-      }),
-    );
+    bytes = await traces.cache.get(record.traceHash, {
+      source: record.ipfsCid,
+      signal,
+      // Shared between requests, so it has its own deadline, not `signal`.
+      load: () =>
+        timedUpstream(metrics, "ipfs", () =>
+          fetchVerified({
+            ...traces.fetch,
+            cid: record.ipfsCid,
+            expectedHash: record.traceHash,
+          }),
+        ),
+    });
   } catch (e) {
-    throw new X402Error("gateway_unavailable", undefined, e);
-  }
-  if (!response.ok)
+    if (e instanceof TraceTooLargeError) throw new X402Error("trace_too_large", undefined, e);
     throw new X402Error(
-      "gateway_unavailable",
+      e instanceof GatewaysExhaustedError && e.commonReason === "mismatch"
+        ? "trace_hash_mismatch"
+        : "gateway_unavailable",
       undefined,
-      undefined,
-      `IPFS gateway returned HTTP ${response.status}`,
+      e,
     );
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (!verifyTraceHash(bytes, record.traceHash))
-    throw new X402Error("trace_hash_mismatch");
+  }
   let content: unknown;
   try {
     content = JSON.parse(new TextDecoder().decode(bytes));
@@ -435,6 +478,29 @@ export function createTraceApi(options: TraceApiOptions): Express {
       countByState: () => baseLedger.countByState(),
     });
   const ledger = instrumentLedger(baseLedger, metrics);
+  const traces: TraceSource = {
+    cache:
+      options.cache ??
+      new VerifiedTraceCache([new MemoryLruStore(DEFAULT_TRACE_CACHE_BYTES)], metrics.trace),
+    fetch: {
+      pool: new GatewayPool({
+        gateways: options.gateways ?? [options.ipfsGateway],
+        failureThreshold: 3,
+        openMs: 30_000,
+        halfOpenProbes: 1,
+      }),
+      maxBytes: options.traceMaxBytes ?? 262_144,
+      timeoutMs: options.gatewayTimeoutMs ?? 4000,
+      deadlineMs: loadTimeout,
+      hedgeDelayMs: options.gatewayHedgeMs ?? 300,
+      fetchImpl: options.fetchImpl,
+      metrics: metrics.trace,
+    },
+  };
+  // A NaN limit would compare false against every size and disable it.
+  for (const key of ["maxBytes", "timeoutMs", "hedgeDelayMs"] as const)
+    if (!Number.isSafeInteger(traces.fetch[key]) || traces.fetch[key] <= 0)
+      throw new Error(`Trace gateway ${key} must be a positive integer`);
   const signer = options.receiptSigner;
   const app = express();
   const cursorKeys = options.cursorKeys ?? parseCursorKeys() ?? {
@@ -724,6 +790,8 @@ export function createTraceApi(options: TraceApiOptions): Express {
   app.get("/traces/:traceId", async (req, res) => {
     let paymentId: string | undefined;
     let ownsClaim = false;
+    let lease: PaymentLease | undefined;
+    let fence: FencedTransition | undefined;
     let stage: Stage = "prepare";
     let network: string | undefined;
     let plog: Logger = req.log;
@@ -734,7 +802,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
     function deliver(entry: PaymentEntry, replay: boolean) {
       if (!replay) res.on("finish", () => {
         void ledger
-          .transition(entry.paymentId, ["settled", "delivered"], "delivered")
+          .transition(entry.paymentId, ["settled", "delivered"], "delivered", {}, fence)
           .catch((err) =>
             plog.error({ err }, "x402 payment delivery record failed"),
           );
@@ -756,7 +824,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
     try {
       const payment = await ready;
       if (!payment) {
-        const trace = await loadVerifiedTrace(options, metrics, traceId, AbortSignal.timeout(loadTimeout));
+        const trace = await loadVerifiedTrace(options, traces, metrics, traceId, AbortSignal.timeout(loadTimeout));
         if (!trace) {
           fail(res, "trace_not_found");
           return;
@@ -931,7 +999,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
       let prepared: Awaited<ReturnType<typeof loadVerifiedTrace>>;
       try {
         prepared = await Promise.race([
-          loadVerifiedTrace(options, metrics, traceId, controller.signal),
+          loadVerifiedTrace(options, traces, metrics, traceId, controller.signal),
           timeout,
         ]);
       } finally {
@@ -1002,6 +1070,19 @@ export function createTraceApi(options: TraceApiOptions): Express {
           return;
         }
         const identity = paymentIdentity(payload);
+        if (options.leases) {
+          lease = await options.leases.acquire(paymentId);
+          if (!lease) {
+            res.set("Retry-After", "2");
+            fail(res, "payment_conflict", {
+              error: "payment_in_progress",
+              message: "Payment in progress on another instance",
+              retryAfter: 2,
+            });
+            return;
+          }
+          fence = { fence: lease.fence, ...(options.instanceId ? { owner: options.instanceId } : {}) };
+        }
         const claim = await ledger.claim({
           paymentId,
           traceId,
@@ -1017,7 +1098,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           responseBody: body,
           traceBytes: Buffer.from(prepared.bytes).toString("base64"),
           requirementsKey: requirementsKey(payload),
-        });
+        }, fence);
         if (!claim.created) {
           res.set("Retry-After", "2");
           fail(res, "payment_conflict", {
@@ -1042,7 +1123,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
         if (paymentId) {
           await ledger.transition(paymentId, ["verifying"], "failed", {
             error: "Payment verification rejected",
-          });
+          }, fence);
           metrics.observeStage("verify", "error", network, verifyMs / 1000);
           metrics.observeError("verify_rejected");
           plog.info({ stage: "verify", outcome: "rejected" }, "x402 payment verification rejected");
@@ -1075,7 +1156,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           if (paymentId)
             await ledger.transition(paymentId, ["verifying"], "failed", {
               error: "verdict changed before settlement",
-            }).catch(() => {});
+            }, fence).catch(() => {});
           if (verified)
             await verified.cancellationDispatcher
               .cancel({ reason: "handler_threw", error: new Error("verdict changed") })
@@ -1092,8 +1173,11 @@ export function createTraceApi(options: TraceApiOptions): Express {
       stage = "settle";
       // Timing uses performance.now() only: no await is added between the
       // durable verifying → settling CAS and the facilitator settle call.
+      // #343: last point a lost lease can stop the settle. After the fenced
+      // verifying → settling CAS nothing aborts it.
+      if (lease) await options.leases!.assertHeld(lease);
       const settleStart = performance.now();
-      await ledger.transition(paymentId, ["verifying"], "settling");
+      await ledger.transition(paymentId, ["verifying"], "settling", { settleStartedAt: Date.now() }, fence);
       const s = await http.processSettlement(
         result.paymentPayload,
         result.paymentRequirements,
@@ -1111,7 +1195,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           await ledger.transition(paymentId, ["settling"], "failed_unconfirmed", {
             error: s.errorReason,
             facilitatorTx: s.transaction,
-          });
+          }, fence);
         if ((await ledger.get(paymentId))?.state === "indeterminate") {
           metrics.observeStage("settle", "timeout", network, settleMs / 1000);
           plog.error(
@@ -1173,6 +1257,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           settledAt,
           receipt,
         },
+        fence,
       );
       stage = "deliver";
       // Set X-Trace-Verdict header when a verdict was recorded at sale (#306).
@@ -1205,13 +1290,13 @@ export function createTraceApi(options: TraceApiOptions): Express {
           await ledger
             .transition(paymentId, ["settling"], "indeterminate", {
               error: "Settlement interrupted; operator reconciliation required",
-            })
+            }, fence)
             .catch(() => {});
         else if (e?.state === "verifying")
           await ledger
             .transition(paymentId, ["verifying"], "failed", {
               error: "Payment processing interrupted",
-            })
+            }, fence)
             .catch(() => {});
       }
       const typed = toX402Error(error, stage);
@@ -1231,6 +1316,8 @@ export function createTraceApi(options: TraceApiOptions): Express {
           ...(paymentId ? { paymentId } : {}),
         });
       }
+    } finally {
+      if (lease) await options.leases!.release(lease).catch(() => {});
     }
   });
   /** Bearer check shared by the admin routes (the signed-admin item replaces it). */

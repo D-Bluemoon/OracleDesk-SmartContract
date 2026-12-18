@@ -225,6 +225,51 @@ The quote-based `min_shares_out` that `bin/trader.ts` already uses is
 necessary but not sufficient. Use a private submission path, or bounds
 derived from an independent price, before trading against adversarial flow.
 
+### D. Trader exit policy: hold vs exit
+
+`exit-policy.json` (#342): 10 noise traders, 2 informed traders, a sandwicher
+(ordering policy `sandwich`) and one OracleDesk trader, whose `exit` block
+mirrors the runtime's `EXIT_*` defaults (take-profit 25%, stop-loss 20% with
+200 bps hysteresis, reversal 300 bps, pre-close 30 min keeping 50%, cooldown
+10 min, impact ≤ 500 − 50 bps). The trader reconciles its cost basis from its
+observed fills and sells through `SimTreasury.agentSell` with the exact
+`sizeExit` arguments the runtime sends.
+
+`sim/exit-compare.ts` runs both arms on the **same** 200 world seeds (a
+paired comparison; `cli.ts` sweeps draw fresh seeds per point). PnL is the
+treasury's final PnL in USDC; max drawdown is the peak-to-trough fall of its
+mark-to-market equity (cash plus open positions at the pool price), sampled
+every step; the Sharpe-like ratio is mean / stdev of per-run PnL.
+
+```sh
+npx tsx sim/exit-compare.ts --config sim/configs/exit-policy.json --seed 1 --runs 200
+```
+
+| arm | mean PnL | stdev | worst run | mean max DD | worst max DD | Sharpe-like |
+|---|---|---|---|---|---|---|
+| hold | 125.08 | 410.87 | −1,217.04 | 186.79 | 1,336.13 | 0.304 |
+| exit | −40.27 | 316.32 | −972.16 | 296.06 | 1,072.88 | −0.127 |
+
+exit − hold: −165.35 ± 22.99 USDC (mean ± s.e.); exit is better in 60 of 200
+runs.
+
+- **Exits cut the tails, not the losses.** The stdev, the worst run and the
+  worst drawdown all fall by about 20%, but the mean drops by about
+  165 USDC per run, roughly seven standard errors.
+- **Likely causes** (not isolated rule by rule): every round trip pays the
+  1% fee twice plus the price impact; the take-profit and pre-close rules
+  give up the resolution payoff of positions the signal was right about; and
+  in this drift model a stop-out locks in a loss that holding would often
+  have recovered by close, which is consistent with the higher *mean*
+  drawdown.
+- **Decision:** the policy is not better on a risk-adjusted basis, so
+  `EXIT_ENABLED` stays `0` by default. It remains available for operators
+  who value the lower variance or must reduce exposure before close, and the
+  same config is the place to tune the thresholds before turning it on.
+
+The tests check that `exit-policy.json` is deterministic for a fixed seed and
+that the exit arm actually sells.
+
 ## Extending
 
 - **New agent:** implement `SimAgent` in `sim/agents/`, add a config variant in

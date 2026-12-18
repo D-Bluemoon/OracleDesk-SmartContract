@@ -37,6 +37,27 @@ make formal                                      # TLC model check (needs Java)
 cd agents && npm test                            # FPMM (BigInt), trace, strategy, adapter
 ```
 
+### CI stages
+
+CI lives only in the repository root's `.github/workflows/` (GitHub never
+runs workflows from a nested `.github/`). `ci.yml` runs in stages, and each
+stage is a Makefile target so you can reproduce it locally:
+
+| Job | Needs | Runs | Local |
+|---|---|---|---|
+| `build` | | fmt, clippy, build all wasm and sync the vendored copies until stable, fail on drift, stale-wasm negative test (#58) | `make ci-build` |
+| `test-rust` | `build` | `cargo test --workspace` (incl. `auth_matrix`, `system_model`), `check-no-mock-all-auths.sh`, `budget-tests` against `docs/budgets/baseline.json`, spec-hash, interface-manifest | `make ci-test` |
+| `reproducible-wasm` | `build` | two clean builds compared byte for byte | `make verify-wasm` |
+| `cross-language` | `build` | `fpmm-diff` (Rust/Python/TS), `fpmm_model.py`, `fpmm_bounds.py --quick`, `system_model.py --selftest` | `make ci-cross` |
+| `fuzz-smoke` | `build` | every fuzz target, 20k runs or 60 s each | `make ci-fuzz-smoke` |
+| `node` | `build` | bindings regen and staleness, interface check, x402, agents, chaos | see `ci.yml` |
+
+`make ci-build ci-test ci-cross` reproduces the Rust and model stages in that
+order; `ci-test` needs the wasm `ci-build` produced. `fuzz-nightly.yml` runs
+each fuzz target for 15 minutes on a schedule. Never set `BUDGET_UPDATE` in
+CI: refresh the budget baseline locally with `make budget-update` and commit
+it with the change that moved it.
+
 Contract changes need:
 
 - A test for every new state transition.
@@ -163,8 +184,7 @@ while keeping downstream versions truthful. Hash roots live in `roots.toml`.
 An absent base manifest is an initial release and requires a nonzero version plus
 an initial changelog, not an artificial breaking-change report. CI compares
 against the PR base branch and also rejects stale generated manifests. GitHub
-runs the workflow at the repository root; the nested workflow is retained for
-standalone use of `oracledesk-stellar/`.
+runs the workflow at the repository root only (see [CI stages](#ci-stages)).
 
 ## Supply-chain security
 

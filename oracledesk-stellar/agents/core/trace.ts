@@ -113,8 +113,13 @@ export type TraceRejection = (typeof TERMINAL_TRACE_ERRORS)[keyof typeof TERMINA
 
 /** The registry error a failed publish carries, when it is terminal. */
 export function terminalTraceError(err: unknown): TraceRejection | undefined {
+  return registryErrorName(err, TERMINAL_TRACE_ERRORS);
+}
+
+/** The first `table` entry whose code or name appears in `err`. */
+export function registryErrorName<N extends string>(err: unknown, table: Record<number, N>): N | undefined {
   const text = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
-  for (const [code, name] of Object.entries(TERMINAL_TRACE_ERRORS)) {
+  for (const [code, name] of Object.entries(table) as [string, N][]) {
     if (new RegExp(`Error\\(Contract, #${code}\\)|#${code}\\b|\\b${name}\\b`).test(text)) {
       return name;
     }

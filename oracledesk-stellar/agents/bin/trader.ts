@@ -32,7 +32,7 @@ import { ConfigError, EXIT_CONFIG, EXIT_TEMPFAIL } from "../runtime/config.js";
 import { LeaseHeldError } from "../runtime/lease.js";
 import { Runtime } from "../runtime/runtime.js";
 import { traderTask } from "../runtime/tasks/trader.js";
-import { buildAdapter, createLease, createStateStore, runtimeOptions, traderDeps } from "../runtime/wiring.js";
+import { buildAdapter, createLease, createStateStore, runtimeOptions, traceChainFor, traderDeps } from "../runtime/wiring.js";
 import type { StellarAdapter } from "../stellar/adapter.js";
 
 /**
@@ -61,7 +61,7 @@ export async function main(
 /** The arbitrage task when ARB_ENABLED (#108); see runtime/tasks/arbitrage.ts. */
 function arbTasks(run: Tunables, adapter: StellarAdapter, now: () => number, intervalMs: number) {
   if (!run.arb.enabled) return [];
-  return [arbitrageTask({ adapter, cfg: run.arb, traceStore: new LocalTraceStore(run.traceStoreDir), nowSecs: now }, { intervalMs })];
+  return [arbitrageTask({ adapter, cfg: run.arb, traceStore: new LocalTraceStore(run.traceStoreDir), traceChain: traceChainFor(run), nowSecs: now }, { intervalMs })];
 }
 
 /**

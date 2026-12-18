@@ -1,17 +1,24 @@
 import "dotenv/config";
 import { pathToFileURL } from "node:url";
 import { rpc } from "@stellar/stellar-sdk";
-import { MemoryPaymentLedger, SqlitePaymentLedger } from "./payment-ledger.js";
+import { hostname } from "node:os";
+import { MemoryPaymentLedger, SqlitePaymentLedger, type PaymentLedger } from "./payment-ledger.js";
+import { PaymentLeases } from "./payment-leases.js";
+import { RedisPaymentLedger } from "./redis-payment-ledger.js";
+import { createStore, type SharedStore } from "./store.js";
+import { DiskStore, MemoryLruStore, VerifiedTraceCache } from "./trace-cache.js";
 import {
   createTraceApi,
+  DEFAULT_TRACE_CACHE_BYTES,
   MapTraceRepository,
   type TraceListRepository,
   type TraceRecord,
+  type TraceApiOptions,
   type TraceRepository,
 } from "./trace-api.js";
 import { createRegistryTraceRepository, type RegistryTraceRepository } from "./registry-trace-repository.js";
 import { logger } from "./logger.js";
-import { createMetrics, startMetricsServer } from "./metrics.js";
+import { createMetrics, startMetricsServer, type X402Metrics } from "./metrics.js";
 import { receiptSignerFromEnv } from "./receipt-keys.js";
 import {
   RefundExecutor,
@@ -67,15 +74,82 @@ export async function buildRepository(
   };
 }
 
+export function instanceId(env: NodeJS.ProcessEnv): string {
+  return env.X402_INSTANCE_ID || hostname();
+}
+
+/**
+ * #343: `X402_STORE=memory|sqlite|redis` selects the payment ledger.
+ * `redis` also builds the shared lease store; the ledger is then the only
+ * payment state and every transition is fenced. `X402_LEDGER` is the
+ * deprecated alias.
+ */
+export async function buildLedger(env: NodeJS.ProcessEnv): Promise<{
+  ledger: PaymentLedger;
+  leases?: PaymentLeases;
+  store?: SharedStore;
+}> {
+  if (env.X402_LEDGER && !env.X402_STORE)
+    logger.warn({ event: "x402_deprecated_env" }, "X402_LEDGER is deprecated; use X402_STORE");
+  const mode = env.X402_STORE ?? env.X402_LEDGER ?? "sqlite";
+  if (mode === "memory") return { ledger: new MemoryPaymentLedger() };
+  if (mode === "sqlite")
+    return { ledger: new SqlitePaymentLedger(env.X402_LEDGER_PATH ?? "./.x402-ledger.sqlite") };
+  if (mode !== "redis") throw new Error("X402_STORE must be memory, sqlite or redis");
+  if (!env.REDIS_URL) throw new Error("X402_STORE=redis requires REDIS_URL");
+  const ledger = await RedisPaymentLedger.connect(env.REDIS_URL, {
+    retentionDays: Number(env.X402_LEDGER_RETENTION_DAYS ?? 30),
+    ...(env.X402_REDIS_MAX_BODY_BYTES ? { maxBodyBytes: Number(env.X402_REDIS_MAX_BODY_BYTES) } : {}),
+  });
+  try {
+    await ledger.assertDurable(env.X402_ALLOW_VOLATILE_REDIS === "1");
+    const store = await createStore("redis", env.REDIS_URL);
+    const leases = new PaymentLeases(store, {
+      ttlMs: Number(env.X402_LOCK_TTL_MS ?? 30_000),
+      onLost: (l) => logger.warn({ event: "x402_lease_lost", paymentId: l.paymentId }, "payment lease lost"),
+    });
+    return { ledger, leases, store };
+  } catch (error) {
+    ledger.close();
+    throw error;
+  }
+}
+
+/** Gateway failover and trace cache settings (#350). */
+export function traceOptionsFromEnv(
+  env: NodeJS.ProcessEnv,
+  metrics: X402Metrics,
+): Pick<
+  TraceApiOptions,
+  "gateways" | "ipfsGateway" | "cache" | "traceMaxBytes" | "gatewayTimeoutMs" | "gatewayHedgeMs"
+> {
+  const number = (name: string) => (env[name] ? Number(env[name]) : undefined);
+  const gateways = (env.IPFS_GATEWAY_URLS ?? "").split(",").map((g) => g.trim()).filter(Boolean);
+  return {
+    ipfsGateway: env.IPFS_GATEWAY_URL || "https://ipfs.io/ipfs",
+    gateways: gateways.length ? gateways : undefined,
+    traceMaxBytes: number("X402_TRACE_MAX_BYTES"),
+    gatewayTimeoutMs: number("X402_GATEWAY_TIMEOUT_MS"),
+    gatewayHedgeMs: number("X402_GATEWAY_HEDGE_MS"),
+    cache: new VerifiedTraceCache(
+      [
+        new MemoryLruStore(number("X402_TRACE_CACHE_BYTES") ?? DEFAULT_TRACE_CACHE_BYTES),
+        ...(env.X402_TRACE_CACHE_DIR
+          ? [
+              new DiskStore(
+                env.X402_TRACE_CACHE_DIR,
+                number("X402_TRACE_CACHE_DISK_BYTES") ?? 256 * 1024 * 1024,
+              ),
+            ]
+          : []),
+      ],
+      metrics.trace,
+    ),
+  };
+}
+
 async function main() {
-  const mode = process.env.X402_LEDGER ?? "sqlite";
-  if (!["memory", "sqlite"].includes(mode))
-    throw new Error("X402_LEDGER must be memory or sqlite");
-  const ledgerPath = process.env.X402_LEDGER_PATH ?? "./.x402-ledger.sqlite";
-  const ledger =
-    mode === "memory"
-      ? new MemoryPaymentLedger()
-      : new SqlitePaymentLedger(ledgerPath);
+  const { ledger, leases, store } = await buildLedger(process.env);
   // Refunds (#279): settled-but-undelivered payments past the redelivery
   // window are refunded from a dedicated account. Fail fast on a missing key.
   const refundPolicy = refundPolicyFromEnv(process.env);
@@ -104,7 +178,7 @@ async function main() {
   // (the reconciler then decides their fate from chain state). Live requests
   // owned by another replica are never touched.
   const reconcile = () =>
-    ledger.reconcileStuck(settleBound).then((n) => {
+    ledger.reconcileStuck(settleBound, leases ? (id) => leases.held(id) : undefined).then((n) => {
       if (n > 0)
         logger.warn(
           { event: "x402_reconciled", count: n },
@@ -160,6 +234,8 @@ async function main() {
     metrics,
     receiptSigner,
     ledger,
+    leases,
+    instanceId: instanceId(process.env),
     redeliveryWindowSecs: refundPolicy.redeliveryWindowMs / 1000,
     ledgerSequence: async (network) => {
       return (
@@ -175,7 +251,7 @@ async function main() {
     ),
     ...built,
     paymentsDisabled,
-    ipfsGateway: process.env.IPFS_GATEWAY_URL ?? "https://ipfs.io/ipfs",
+    ...traceOptionsFromEnv(process.env, metrics),
     price: process.env.TRACE_PRICE_USDC ?? "0.01",
     networks,
   });
@@ -232,7 +308,9 @@ async function main() {
       if (reconcileTimer) clearInterval(reconcileTimer);
       metricsServer?.close();
       server.close(() => {
+        leases?.close();
         ledger.close();
+        void store?.close();
       });
     });
 }

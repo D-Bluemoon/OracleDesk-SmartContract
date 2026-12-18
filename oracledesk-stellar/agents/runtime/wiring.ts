@@ -11,7 +11,7 @@ import { Server } from "@stellar/stellar-sdk/rpc";
 import { IpfsTraceStore } from "../core/ipfs-store.js";
 import { SnapshotCache } from "../core/state/state_cache.js";
 import { ChainStateReader } from "../core/state/reader.js";
-import { existingQuestionHashes, tradableMarkets } from "../core/state/select.js";
+import { existingQuestionHashes, heldMarkets, tradableMarkets } from "../core/state/select.js";
 import { toMarketState } from "../core/state/types.js";
 import { fairValueFor, type MarketFairValueSource, type MarketSignal, type SignalSource } from "../core/strategy.js";
 import { createReflectorFeed } from "../core/reflector.js";
@@ -32,6 +32,8 @@ import type { RuntimeOptions } from "./runtime.js";
 import { FileStateStore, MemoryStateStore, type StateStore } from "./state.js";
 import type { AvailabilityDeps } from "./tasks/availability.js";
 import type { MakerDeps } from "./tasks/maker.js";
+import type { TraceChainConfig } from "./tasks/trace-chain.js";
+import { localTraceSigner, remoteTraceSigner } from "../stellar/signers/trace-signer.js";
 import type { WatcherTaskDeps } from "./tasks/watcher.js";
 import { fixtureCandidates, type TraderCandidate, type TraderDeps, type TraderRiskCheck } from "./tasks/trader.js";
 import { inventoryTask, type InventoryCandidate, type InventoryDeps } from "./tasks/inventory.js";
@@ -211,6 +213,57 @@ export function chainCandidates(
   };
 }
 
+/**
+ * #342: every market the treasury holds a position in, as trader candidates
+ * for the exit pass. Enumerates the treasury's `open_market_at` index (or,
+ * on an adapter without it, the snapshot's held markets) and, unlike
+ * `chainCandidates`, does NOT filter markets that are close to
+ * `close_time`: that is exactly when pre-close de-risking applies. A market
+ * with no fair value is still evaluated (pre-close and take-profit do not
+ * need one) at its own price, i.e. with zero edge.
+ */
+export function heldCandidates(
+  t: Tunables,
+  deployments: Deployments,
+  adapter: TraderDeps["adapter"],
+  sources: readonly MarketFairValueSource[] = [],
+  nowSecs: () => number = () => Math.floor(Date.now() / 1000),
+): () => Promise<TraderCandidate[]> {
+  const reader = stateReader(t.rpcUrl, deployments);
+  return async () => {
+    if (!adapter.treasuryPosition) return [];
+    const ids = adapter.openMarkets ? await adapter.openMarkets() : undefined;
+    const snapshot = await reader.readSnapshot(ids ?? []);
+    const markets = ids
+      ? ids.map((id) => snapshot.markets.get(id)).filter((m): m is NonNullable<typeof m> => m !== undefined)
+      : heldMarkets(snapshot);
+    const out = await Promise.all(markets.filter((m) => m.status === "open").map(async (m) => {
+      const holdings = await adapter.treasuryPosition!(m.marketId);
+      if (holdings.yes <= 0n && holdings.no <= 0n) return undefined;
+      const market = toMarketState(m);
+      const fair = await fairValueFor(
+        sources,
+        t.trading.fairValueBps,
+        { marketId: m.marketId, closeTime: m.closeTime },
+        BigInt(nowSecs()),
+      );
+      const c: TraderCandidate = {
+        market,
+        fairValueBps: fair?.fairValueBps ?? market.yesBps,
+        ...(fair?.uncertaintyBps !== undefined ? { uncertaintyBps: fair.uncertaintyBps } : {}),
+        creator: m.creator,
+        questionHash: m.questionHash,
+        ledger: snapshot.ledgers.max,
+        ledgerCloseTime: Number(snapshot.ledgerCloseTime),
+        holdings,
+        setsMinted: m.setsMinted,
+      };
+      return c;
+    }));
+    return out.filter((c): c is TraderCandidate => c !== undefined);
+  };
+}
+
 export function traderRiskCheck(
   adapter: Pick<StellarAdapter, "riskCaps" | "getAgent" | "marketExposure">,
 ): TraderRiskCheck {
@@ -269,11 +322,28 @@ export function traderRiskCheck(
   };
 }
 
+/**
+ * The trace-chain config every publishing task shares (#349). The signer is
+ * a dedicated key (TRACE_SIGNING_SECRET) or a remote signer, never the
+ * transaction key. Absent `traceChain` (older test tunables) means legacy.
+ */
+export function traceChainFor(t: Pick<Tunables, "traceChain"> | Partial<Pick<Tunables, "traceChain">>): TraceChainConfig {
+  const c = t.traceChain;
+  if (!c) return { mode: "legacy" };
+  const signer = c.signingSecret
+    ? localTraceSigner(c.signingSecret)
+    : c.signerUrl && c.signerPubkey
+      ? remoteTraceSigner({ url: c.signerUrl, publicKey: c.signerPubkey })
+      : undefined;
+  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch };
+}
+
 export function makerDeps(t: Tunables, adapter: StellarAdapter, deployments: Deployments, store?: TraceStore): MakerDeps {
   const reader = stateReader(t.rpcUrl, deployments);
   return {
     adapter,
     traceStore: sharedTraceStore(t, store),
+    traceChain: traceChainFor(t),
     signals: demoSignalSource,
     knownQuestionHashes: async () => existingQuestionHashes(await reader.readSnapshot([])),
     confidenceThresholdBps: t.maker.confidenceThresholdBps,
@@ -298,6 +368,7 @@ export function traderDeps(
   return {
     adapter,
     traceStore: sharedTraceStore(t, store),
+    traceChain: traceChainFor(t),
     candidates: deployments
       ? chainCandidates(
           t,
@@ -324,7 +395,41 @@ export function traderDeps(
     nowSecs,
     dueDiligence,
     riskCheck,
-    rebalanceIntervalMs: t.rebalanceIntervalMs,
+    exit: t.trading.exit?.enabled && deployments ? exitDeps(t, deployments, adapter, nowSecs) : undefined,
+  };
+}
+
+/** #342 exit-policy deps from config (`EXIT_*`); only built when `EXIT_ENABLED`. */
+export function exitDeps(
+  t: Tunables,
+  deployments: Deployments,
+  adapter: TraderDeps["adapter"],
+  nowSecs: () => number,
+): NonNullable<TraderDeps["exit"]> {
+  const x = t.trading.exit;
+  return {
+    heldCandidates: heldCandidates(
+      t,
+      deployments,
+      adapter,
+      hasEstimatorReads(adapter) ? fairValueSources(t, adapter) : [],
+      nowSecs,
+    ),
+    params: {
+      takeProfitBps: BigInt(x.takeProfitBps),
+      stopLossBps: BigInt(x.stopLossBps),
+      reversalBps: BigInt(x.reversalBps),
+      preCloseSecs: BigInt(x.preCloseSecs),
+      preCloseKeepFraction: BigInt(x.preCloseKeepBps),
+      hysteresisBps: BigInt(x.hysteresisBps),
+      cooldownSecs: BigInt(x.cooldownSecs),
+    },
+    sizing: {
+      impactMarginBps: BigInt(x.impactMarginBps),
+      minExitStroops: BigInt(x.minExitStroops),
+      limitToleranceBps: BigInt(x.limitToleranceBps),
+      deadlineSecs: BigInt(t.trading.deadlineSecs),
+    },
   };
 }
 
@@ -332,6 +437,7 @@ export function inventoryDeps(t: Tunables, adapter: StellarAdapter, deployments:
   return {
     adapter,
     traceStore: new LocalTraceStore(t.traceStoreDir),
+    traceChain: traceChainFor(t),
     treasury: deployments.contracts.treasury,
     candidates: async () => {
       const count = await adapter.marketCount();
@@ -448,6 +554,7 @@ export function watcherDeps(cfg: AgentConfig, adapter: StellarAdapter, store?: T
     adapter,
     sources,
     traceStore: sharedTraceStore(cfg, store),
+    traceChain: traceChainFor(cfg),
     budget: (state) =>
       new BondBudget(state, {
         maxBondStroops: cfg.watcher.maxBondStroops,

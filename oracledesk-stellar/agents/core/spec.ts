@@ -8,7 +8,7 @@
  * Every u64/i128 is a decimal string so a stored spec round-trips through
  * JSON without precision loss.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { StrKey } from "@stellar/stellar-sdk";
 
 export type PriceDirectionJson = "above" | "at-or-above" | "below" | "at-or-below";
@@ -237,4 +237,95 @@ export function buildSpec(env: NodeJS.ProcessEnv, defaultSigner: string, priceRu
   spec = canonicalizeSpec(spec);
   validateSpec(spec);
   return spec;
+}
+
+/** Salted V2 resolution spec committed and revealed atomically via treasury (#364). */
+export interface SpecV2Json {
+  version: 2;
+  networkPassphrase: string;
+  marketCore: string;
+  /** 64-character lowercase hex string encoding 32 non-zero random bytes. */
+  salt: string;
+  rule: SpecJson;
+}
+
+export interface ResolutionSpecV2Arg {
+  version: 2;
+  network_id: Buffer;
+  market_core: string;
+  salt: Buffer;
+  rule:
+    | { tag: "Signers"; values: readonly [SignerConfigArg] }
+    | { tag: "Price"; values: readonly [PriceConfigArg] };
+}
+
+const HEX_32_BYTES = /^[0-9a-fA-F]{64}$/;
+const ZERO_SALT = "0".repeat(64);
+
+export function generateSpecSalt(): string {
+  for (;;) {
+    const salt = randomBytes(32).toString("hex");
+    if (salt !== ZERO_SALT) return salt;
+  }
+}
+
+export function validateSpecV2(spec: SpecV2Json): void {
+  if (spec.version !== 2) {
+    throw new InvalidSpecError(`V2 spec requires version 2, got ${String(spec.version)}`);
+  }
+  if (!spec.networkPassphrase) {
+    throw new InvalidSpecError("networkPassphrase must be non-empty");
+  }
+  if (!StrKey.isValidContract(spec.marketCore)) {
+    throw new InvalidSpecError(`marketCore '${spec.marketCore}' is not a C... contract address`);
+  }
+  if (!HEX_32_BYTES.test(spec.salt)) {
+    throw new InvalidSpecError("salt must be 64 hex characters (32 bytes)");
+  }
+  if (spec.salt === ZERO_SALT) {
+    throw new InvalidSpecError("salt must be non-zero");
+  }
+  validateSpec(spec.rule);
+}
+
+export function toSpecV2Arg(spec: SpecV2Json): ResolutionSpecV2Arg {
+  validateSpecV2(spec);
+  const canonicalRule = canonicalizeSpec(spec.rule);
+  const network_id = createHash("sha256").update(spec.networkPassphrase).digest();
+  const salt = Buffer.from(spec.salt, "hex");
+  const rule =
+    canonicalRule.mode === "signers"
+      ? ({
+          tag: "Signers",
+          values: [
+            {
+              signers: canonicalRule.signers,
+              threshold: canonicalRule.threshold,
+              dispute_window: parseUint("disputeWindow", canonicalRule.disputeWindow, U64_MAX),
+            },
+          ] as const,
+        } as const)
+      : ({
+          tag: "Price",
+          values: [
+            {
+              reflector: canonicalRule.reflector,
+              asset:
+                "stellar" in canonicalRule.asset
+                  ? ({ tag: "Stellar", values: [canonicalRule.asset.stellar] as const } as const)
+                  : ({ tag: "Other", values: [canonicalRule.asset.other] as const } as const),
+              threshold: parseI128("threshold", canonicalRule.threshold),
+              direction: { tag: DIRECTIONS[canonicalRule.direction], values: undefined as void },
+              max_staleness: parseUint("maxStaleness", canonicalRule.maxStaleness, U64_MAX),
+            },
+          ] as const,
+        } as const);
+
+  return {
+    version: 2,
+    network_id,
+    market_core: spec.marketCore,
+    salt,
+    rule,
+  };
 }

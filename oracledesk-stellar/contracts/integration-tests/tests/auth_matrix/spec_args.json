@@ -723,6 +723,14 @@
       "address"
     ],
     "resolver::accept_admin": [],
+    "resolver::accept_guardian": [],
+    "resolver::accept_guardian_v2": [
+      {
+        "vec": {
+          "element_type": "address"
+        }
+      }
+    ],
     "resolver::accept_market_core_role": [],
     "resolver::admin": [],
     "resolver::attest": [
@@ -748,11 +756,25 @@
     "resolver::cancel_count": [
       "u64"
     ],
+    "resolver::cancel_guardian_transfer": [],
     "resolver::cancel_proposal": [
       "u64",
       {
         "udt": {
           "name": "GuardianReason"
+        }
+      }
+    ],
+    "resolver::cancel_proposal_v2": [
+      "u64",
+      {
+        "udt": {
+          "name": "GuardianReason"
+        }
+      },
+      {
+        "vec": {
+          "element_type": "address"
         }
       }
     ],
@@ -809,6 +831,9 @@
     "resolver::evidence_count": [
       "u64"
     ],
+    "resolver::execute_guardian_act": [
+      "u64"
+    ],
     "resolver::execute_rotation": [
       "u64"
     ],
@@ -824,6 +849,7 @@
     "resolver::get_committee": [
       "u64"
     ],
+    "resolver::guardian": [],
     "resolver::guardian_options": [
       "u64"
     ],
@@ -835,14 +861,34 @@
         }
       }
     ],
+    "resolver::guardian_void_market_v2": [
+      "u64",
+      {
+        "udt": {
+          "name": "GuardianReason"
+        }
+      },
+      {
+        "vec": {
+          "element_type": "address"
+        }
+      }
+    ],
     "resolver::market_committee_epoch": [
       "u64"
     ],
     "resolver::market_core": [],
+    "resolver::market_guardian": [
+      "u64"
+    ],
     "resolver::open_fallback": [
       "u64"
     ],
     "resolver::pending_admin": [],
+    "resolver::pending_guardian": [],
+    "resolver::pending_guardian_act": [
+      "u64"
+    ],
     "resolver::pin_committee_epoch": [
       "u64"
     ],
@@ -851,6 +897,13 @@
     ],
     "resolver::propose_admin": [
       "address"
+    ],
+    "resolver::propose_guardian": [
+      {
+        "udt": {
+          "name": "GuardianRef"
+        }
+      }
     ],
     "resolver::propose_rotation": [
       "u64",
@@ -953,11 +1006,35 @@
         }
       }
     ],
+    "resolver::set_veto_config": [
+      {
+        "option": {
+          "value_type": {
+            "udt": {
+              "name": "VetoConfig"
+            }
+          }
+        }
+      }
+    ],
     "resolver::settle_dispute": [
       "u64",
       {
         "udt": {
           "name": "Verdict"
+        }
+      }
+    ],
+    "resolver::settle_dispute_v2": [
+      "u64",
+      {
+        "udt": {
+          "name": "Verdict"
+        }
+      },
+      {
+        "vec": {
+          "element_type": "address"
         }
       }
     ],
@@ -1005,6 +1082,11 @@
     ],
     "resolver::trade_status": [
       "u64"
+    ],
+    "resolver::veto_config": [],
+    "resolver::veto_guardian_act": [
+      "u64",
+      "address"
     ],
     "router::__constructor": [
       "address",
@@ -3972,6 +4054,32 @@
           }
         ],
         "name": "GuardianReason"
+      }
+    },
+    "GuardianRef": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Address",
+              "type_": [
+                "address"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                "u64"
+              ]
+            }
+          }
+        ],
+        "name": "GuardianRef"
       }
     },
     "HybridConfig": {
@@ -7712,6 +7820,26 @@
           }
         ],
         "name": "Verdict"
+      }
+    },
+    "VetoConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "fields": [
+          {
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "name": "delay_secs",
+            "type_": "u64"
+          },
+          {
+            "name": "threshold_sets",
+            "type_": "i128"
+          }
+        ],
+        "name": "VetoConfig"
       }
     },
     "WeightedKey": {

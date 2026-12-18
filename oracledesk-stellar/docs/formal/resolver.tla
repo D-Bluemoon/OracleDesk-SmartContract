@@ -24,7 +24,11 @@ CONSTANTS
     D,              \* resolution deadline (close_time + RESOLUTION_GRACE_SECS)
     MaxCancels,     \* MAX_CANCELS_PER_MARKET
     AllowPrice,     \* BOOLEAN: price mode (and a flapping oracle) is reachable
-    AllowGuardian,  \* BOOLEAN: the admin may cancel a proposal / void
+    AllowGuardian,  \* BOOLEAN: the guardian (#344: a role distinct from the
+                    \* admin) may cancel a proposal / void
+    Large,          \* BOOLEAN (#344): sets_minted >= VetoConfig.threshold_sets,
+                    \* so guardian acts are scheduled, vetoable and delayed
+    Delay,          \* VetoConfig.delay_secs, in ticks
     AllowExpire,    \* BOOLEAN: anyone may call expire_market
     AllowBypass,    \* BOOLEAN: the market-core admin swaps in another resolver
     Honest          \* signers that (under fairness) attest "Yes" when they can
@@ -45,11 +49,15 @@ Perm == Permutations(Signers)
 VARIABLES
     now, status, mode, state, attested, proposal, cancels, oracleUp,
     \* history (auditing only, never read by an action's enabling condition)
-    propSeq, cancelled, resolvedBy, resolvedAfterClose, finalSeq, exits
+    propSeq, cancelled, resolvedBy, resolvedAfterClose, finalSeq, exits,
+    \* #344: the scheduled guardian act ("none" | "cancel" | "void") and its
+    \* age in ticks, saturating at Delay.
+    pendingAct, actAge
 
 vars == << now, status, mode, state, attested, proposal, cancels, oracleUp,
            propSeq, cancelled, resolvedBy, resolvedAfterClose, finalSeq,
-           exits >>
+           exits, pendingAct, actAge >>
+gvars == << pendingAct, actAge >>
 
 NoProp == [outcome |-> "none", age |-> 0, seq |-> 0]
 HasProp == proposal.outcome /= "none"
@@ -71,6 +79,8 @@ Init ==
     /\ resolvedAfterClose = FALSE
     /\ finalSeq = 0
     /\ exits = 0
+    /\ pendingAct = "none"
+    /\ actAge = 0
 
 (* market-core status leaves Open exactly once. `resolve` needs now >= C;  *)
 (* `void_market` has no time guard but is only ever called with one.       *)
@@ -140,6 +150,7 @@ Cancel ==
 \* finalized or voided market fails inside market-core (MarketNotOpen).
 Finalize ==
     /\ mode = "signers"
+    /\ pendingAct = "none"      \* #344: a scheduled act freezes finalization
     /\ HasProp
     /\ proposal.age >= W
     /\ Quorum(proposal.outcome)
@@ -150,14 +161,19 @@ Finalize ==
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp, propSeq,
                     cancelled >>
 
-\* resolver.guardian_void_market with each GuardianReason's on-chain check.
-GuardianVoid ==
-    /\ AllowGuardian
+\* The GuardianReason predicates of guardian_void_market. `window`: FALSE
+\* when executing an act scheduled inside the dispute window (#344).
+VoidReason(window) ==
     /\ state \notin Terminal
-    /\ \/ (mode = "signers" /\ HasProp /\ proposal.age < W)       \* DisputeUpheld
+    /\ \/ (mode = "signers" /\ HasProp /\ (proposal.age < W \/ ~window)) \* DisputeUpheld
        \/ (mode = "signers" /\ ~HasProp /\ now >= C + SG)         \* SignersStalled
        \/ (mode = "none" /\ now >= C + RG)                        \* UnrevealedSpec
        \/ (mode = "price" /\ now >= C + OG /\ ~oracleUp)          \* OracleUnavailable
+
+\* resolver.guardian_void_market with each GuardianReason's on-chain check.
+GuardianVoid ==
+    /\ AllowGuardian
+    /\ VoidReason(TRUE)
     /\ Leave("Void", "guardian")
     /\ state' = "Finalized"
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp, propSeq,
@@ -201,25 +217,70 @@ Expire ==
 Tick ==
     /\ \/ now < D
        \/ (HasProp /\ proposal.age < W)
+       \/ (pendingAct /= "none" /\ actAge < Delay)
     /\ now' = Min(now + 1, D)
     /\ proposal' = IF HasProp
                    THEN [proposal EXCEPT !.age = Min(@ + 1, W)]
                    ELSE proposal
+    /\ actAge' = IF pendingAct /= "none" THEN Min(actAge + 1, Delay) ELSE actAge
     /\ UNCHANGED << status, mode, state, attested, cancels, oracleUp, propSeq,
                     cancelled, resolvedBy, resolvedAfterClose, finalSeq,
-                    exits >>
+                    exits, pendingAct >>
+
+(* #344: on a Large market the guardian's cancel / void is scheduled after  *)
+(* its checks pass, then vetoed by the committee or executed after Delay,   *)
+(* with the reason re-checked (an act whose reason lapsed is dropped).      *)
+ScheduleAct ==
+    /\ AllowGuardian /\ Large /\ pendingAct = "none"
+    /\ \/ /\ mode = "signers" /\ HasProp /\ proposal.age < W /\ cancels < MaxCancels
+          /\ pendingAct' = "cancel"
+       \/ /\ VoidReason(TRUE)
+          /\ pendingAct' = "void"
+    /\ actAge' = 0
+    /\ UNCHANGED << now, status, mode, state, attested, proposal, cancels,
+                    oracleUp, propSeq, cancelled, resolvedBy,
+                    resolvedAfterClose, finalSeq, exits >>
+
+VetoAct ==
+    /\ pendingAct /= "none"
+    /\ pendingAct' = "none" /\ actAge' = 0
+    /\ UNCHANGED << now, status, mode, state, attested, proposal, cancels,
+                    oracleUp, propSeq, cancelled, resolvedBy,
+                    resolvedAfterClose, finalSeq, exits >>
+
+ExecuteAct ==
+    /\ pendingAct /= "none" /\ actAge >= Delay
+    /\ pendingAct' = "none" /\ actAge' = 0
+    /\ IF pendingAct = "cancel" /\ HasProp /\ cancels < MaxCancels
+       THEN /\ proposal' = NoProp
+            /\ cancels' = cancels + 1
+            /\ cancelled' = cancelled \cup {proposal.seq}
+            /\ UNCHANGED << now, status, mode, state, attested, oracleUp,
+                            propSeq, resolvedBy, resolvedAfterClose, finalSeq,
+                            exits >>
+       ELSE IF pendingAct = "void" /\ VoidReason(FALSE)
+       THEN /\ Leave("Void", "guardian")
+            /\ state' = "Finalized"
+            /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp,
+                            propSeq, cancelled, finalSeq >>
+       ELSE UNCHANGED << now, status, mode, state, attested, proposal, cancels,
+                         oracleUp, propSeq, cancelled, resolvedBy,
+                         resolvedAfterClose, finalSeq, exits >>
 
 Next ==
-    \/ RegisterSigners
-    \/ RegisterPrice
-    \/ \E s \in Signers, o \in Outcomes : Attest(s, o)
-    \/ Cancel
-    \/ Finalize
-    \/ GuardianVoid
-    \/ \E o \in {"Yes", "No"} : ResolvePrice(o)
-    \/ OracleFlip
-    \/ Expire
+    \/ RegisterSigners /\ UNCHANGED gvars
+    \/ RegisterPrice /\ UNCHANGED gvars
+    \/ (\E s \in Signers, o \in Outcomes : Attest(s, o)) /\ UNCHANGED gvars
+    \/ Cancel /\ ~Large /\ UNCHANGED gvars
+    \/ Finalize /\ UNCHANGED gvars
+    \/ GuardianVoid /\ ~Large /\ UNCHANGED gvars
+    \/ (\E o \in {"Yes", "No"} : ResolvePrice(o)) /\ UNCHANGED gvars
+    \/ OracleFlip /\ UNCHANGED gvars
+    \/ Expire /\ UNCHANGED gvars
     \/ Tick
+    \/ ScheduleAct
+    \/ VetoAct
+    \/ ExecuteAct
 
 Spec == Init /\ [][Next]_vars
 
@@ -228,9 +289,9 @@ Spec == Init /\ [][Next]_vars
 LiveSpec ==
     /\ Spec
     /\ WF_vars(Tick)
-    /\ WF_vars(RegisterSigners)
-    /\ WF_vars(Finalize)
-    /\ \A s \in Honest : WF_vars(Attest(s, "Yes"))
+    /\ WF_vars(RegisterSigners /\ UNCHANGED gvars)
+    /\ WF_vars(Finalize /\ UNCHANGED gvars)
+    /\ \A s \in Honest : WF_vars(Attest(s, "Yes") /\ UNCHANGED gvars)
 
 (***************************************************************************)
 (* Properties                                                              *)
@@ -290,6 +351,14 @@ NoInvalidDisplacement ==
 NoStrandedQuorum ==
     ~(mode = "signers" /\ state = "SignersPending" /\ ~HasProp
       /\ \E o \in Outcomes : Quorum(o))
+
+\* #344: on a Large market no guardian void or cancel happens without a
+\* scheduled act that waited the full Delay.
+NoLargeVoidWithoutDelay ==
+    [][(Large /\ status = "Open" /\ resolvedBy' = "guardian")
+       => (pendingAct = "void" /\ actAge >= Delay)]_vars
+NoLargeCancelWithoutDelay ==
+    [][(Large /\ cancels' > cancels) => (pendingAct = "cancel" /\ actAge >= Delay)]_vars
 
 \* Liveness: honest signers attesting Yes lead to a Resolved market.
 Liveness == <>(status \in {"Yes", "No"})

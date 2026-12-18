@@ -29,6 +29,7 @@ import type { TraceStore } from "../../core/trace.js";
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import { openingsAllowed } from "./mode.js";
 import { recordPendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 import type { Task, TaskContext } from "../runtime.js";
 
 export type ArbAdapter = Pick<
@@ -50,6 +51,8 @@ export interface ArbDeps {
   adapter: ArbAdapter;
   cfg: ArbConfig;
   traceStore: TraceStore;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
   nowSecs: () => number;
   journal?: ArbJournal;
   readFile?: (path: string) => string;
@@ -60,8 +63,12 @@ function value<T>(r: { dryRun: boolean; value?: T }, what: string): T {
   return r.value as T;
 }
 
-/** The executor's chain operations, through the real adapter's v2 calls. */
-export function adapterChain(adapter: ArbAdapter): ArbChain {
+/**
+ * The executor's chain operations, through the real adapter. The executor
+ * runs inside `ctx.submit`, so `publishTrace` only queues the trace (a nested
+ * submit would deadlock the FIFO mutex); the tick publishes it afterwards.
+ */
+export function adapterChain(adapter: ArbAdapter, ctx: TaskContext): ArbChain {
   return {
     async market(id) {
       const m = await adapter.getMarket(id);
@@ -97,7 +104,7 @@ export function adapterChain(adapter: ArbAdapter): ArbChain {
       return value(r, "agent_sell_v2");
     },
     async publishTrace(a) {
-      await adapter.publishTrace({ agent: adapter.agent, market_id: a.marketId, action: "buy", trace_hash: Buffer.from(a.traceHash, "hex"), ipfs_cid: a.cid });
+      recordPendingTrace(ctx, { agent: adapter.agent, marketId: a.marketId, action: a.action, traceHash: a.traceHash, cid: a.cid });
     },
   };
 }
@@ -130,7 +137,7 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
   const live = d.adapter.mode === "live";
   const chain = adapterChain(d.adapter);
   const executor: ExecutorDeps = {
-    chain,
+    chain: adapterChain(d.adapter, ctx),
     journal,
     traceStore: d.traceStore,
     maxLegLoss: d.cfg.maxLegLoss,
@@ -152,7 +159,8 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
   };
   const defaultLimits: LegLimits = { leg1Bps: BPS, leg2Bps: BPS };
   if (live) {
-    for (const r of await ctx.submit(() => recoverArbitrage(executor, defaultLimits), "arb:recover")) ctx.log.info("ARB_RECOVERED", { ...r });
+    for (const r of await ctx.submit(() => recoverArbitrage(executor), "arb:recover")) ctx.log.info("ARB_RECOVERED", { ...r });
+    await publishChain(ctx, d.adapter, d.traceChain);
   }
 
   // Recovery above may unwind (a reduction); planning new legs opens exposure.
@@ -160,6 +168,7 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
   const graph = parseRelations((d.readFile ?? ((p) => readFileSync(p, "utf8")))(d.cfg.relationsFile!));
   const caps = await d.adapter.riskCaps();
   const dailyRemaining = caps.maxDaily > caps.dailyUsed ? caps.maxDaily - caps.dailyUsed : 0n;
+  const chain = adapterChain(d.adapter, ctx);
   const usable = (caps.maxMarket * (10_000n - d.cfg.marketHeadroomBps)) / 10_000n;
 
   for (const rel of graph.relations) {
@@ -209,6 +218,7 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
     const limits = await limitsFor(d.adapter, d.cfg, plan);
     const outcome = await ctx.submit(() => executeArbPlan(plan, executor, limits), `arb:${rel.id}`);
     ctx.log.info("ARB_RESULT", { ...outcome });
+    if (live) await publishChain(ctx, d.adapter, d.traceChain);
   }
 }
 

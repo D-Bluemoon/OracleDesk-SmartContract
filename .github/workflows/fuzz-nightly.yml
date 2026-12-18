@@ -1,0 +1,57 @@
+name: Fuzz nightly
+
+# Long libFuzzer campaign over every target (#352). PRs get the bounded
+# `fuzz-smoke` stage in ci.yml; this runs 15 minutes per target from the
+# committed corpus. Crashes are uploaded as artifacts.
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: oracledesk-stellar
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_calc_buy
+          - fuzz_calc_sell
+          - fuzz_seed_reserves
+          - fuzz_mul_div
+          - fuzz_sell_inverse
+          - fuzz_market_core_sequence
+          - fuzz_resolver_signatures
+          - fuzz_registry_sequence
+          - fuzz_resolver_committee
+          - fuzz_resolver_spec_decode
+          - fuzz_timelock_sequence
+    env:
+      ORACLEDESK_FUZZ_ALLOW: dup-signers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "oracledesk-stellar/fuzz -> target"
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz for 900 s
+        run: make ci-fuzz-smoke FUZZ_TARGETS=${{ matrix.target }} FUZZ_RUNS=-1 FUZZ_SECONDS=900
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashes-${{ matrix.target }}
+          path: oracledesk-stellar/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

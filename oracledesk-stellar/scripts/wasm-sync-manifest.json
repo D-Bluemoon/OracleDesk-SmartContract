@@ -9,20 +9,20 @@
       "topo_order": 1,
       "copies": [
         {
-          "destination": "oracledesk-stellar/contracts/resolver/market_core.wasm",
-          "pin_file": "oracledesk-stellar/contracts/resolver/market_core.wasm.sha256"
+          "destination": "contracts/resolver/market_core.wasm",
+          "pin_file": "contracts/resolver/market_core.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/treasury/market_core.wasm",
-          "pin_file": "oracledesk-stellar/contracts/treasury/market_core.wasm.sha256"
+          "destination": "contracts/treasury/market_core.wasm",
+          "pin_file": "contracts/treasury/market_core.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/router/market_core.wasm",
-          "pin_file": "oracledesk-stellar/contracts/router/market_core.wasm.sha256"
+          "destination": "contracts/router/market_core.wasm",
+          "pin_file": "contracts/router/market_core.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/integration-tests/wasm/market_core.wasm",
-          "pin_file": "oracledesk-stellar/contracts/integration-tests/wasm/market_core.wasm.sha256"
+          "destination": "contracts/integration-tests/wasm/market_core.wasm",
+          "pin_file": "contracts/integration-tests/wasm/market_core.wasm.sha256"
         }
       ]
     },
@@ -32,16 +32,16 @@
       "topo_order": 1,
       "copies": [
         {
-          "destination": "oracledesk-stellar/contracts/resolver/reasoning_registry.wasm",
-          "pin_file": "oracledesk-stellar/contracts/resolver/reasoning_registry.wasm.sha256"
+          "destination": "contracts/resolver/reasoning_registry.wasm",
+          "pin_file": "contracts/resolver/reasoning_registry.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/router/reasoning_registry.wasm",
-          "pin_file": "oracledesk-stellar/contracts/router/reasoning_registry.wasm.sha256"
+          "destination": "contracts/router/reasoning_registry.wasm",
+          "pin_file": "contracts/router/reasoning_registry.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/integration-tests/wasm/reasoning_registry.wasm",
-          "pin_file": "oracledesk-stellar/contracts/integration-tests/wasm/reasoning_registry.wasm.sha256"
+          "destination": "contracts/integration-tests/wasm/reasoning_registry.wasm",
+          "pin_file": "contracts/integration-tests/wasm/reasoning_registry.wasm.sha256"
         }
       ]
     },
@@ -49,19 +49,22 @@
       "name": "resolver",
       "build_output": "target/wasm32v1-none/release/resolver.wasm",
       "topo_order": 2,
-      "depends_on": ["market_core", "reasoning_registry"],
+      "depends_on": [
+        "market_core",
+        "reasoning_registry"
+      ],
       "copies": [
         {
-          "destination": "oracledesk-stellar/contracts/treasury/resolver.wasm",
-          "pin_file": "oracledesk-stellar/contracts/treasury/resolver.wasm.sha256"
+          "destination": "contracts/treasury/resolver.wasm",
+          "pin_file": "contracts/treasury/resolver.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/router/resolver.wasm",
-          "pin_file": "oracledesk-stellar/contracts/router/resolver.wasm.sha256"
+          "destination": "contracts/router/resolver.wasm",
+          "pin_file": "contracts/router/resolver.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/integration-tests/wasm/resolver.wasm",
-          "pin_file": "oracledesk-stellar/contracts/integration-tests/wasm/resolver.wasm.sha256"
+          "destination": "contracts/integration-tests/wasm/resolver.wasm",
+          "pin_file": "contracts/integration-tests/wasm/resolver.wasm.sha256"
         }
       ]
     },
@@ -69,15 +72,18 @@
       "name": "treasury",
       "build_output": "target/wasm32v1-none/release/treasury.wasm",
       "topo_order": 3,
-      "depends_on": ["market_core", "resolver"],
+      "depends_on": [
+        "market_core",
+        "resolver"
+      ],
       "copies": [
         {
-          "destination": "oracledesk-stellar/contracts/router/treasury.wasm",
-          "pin_file": "oracledesk-stellar/contracts/router/treasury.wasm.sha256"
+          "destination": "contracts/router/treasury.wasm",
+          "pin_file": "contracts/router/treasury.wasm.sha256"
         },
         {
-          "destination": "oracledesk-stellar/contracts/integration-tests/wasm/treasury.wasm",
-          "pin_file": "oracledesk-stellar/contracts/integration-tests/wasm/treasury.wasm.sha256"
+          "destination": "contracts/integration-tests/wasm/treasury.wasm",
+          "pin_file": "contracts/integration-tests/wasm/treasury.wasm.sha256"
         }
       ]
     },
@@ -88,8 +94,25 @@
       "depends_on": [],
       "copies": [
         {
-          "destination": "oracledesk-stellar/contracts/integration-tests/wasm/timelock.wasm",
-          "pin_file": "oracledesk-stellar/contracts/integration-tests/wasm/timelock.wasm.sha256"
+          "destination": "contracts/integration-tests/wasm/timelock.wasm",
+          "pin_file": "contracts/integration-tests/wasm/timelock.wasm.sha256"
+        }
+      ]
+    },
+    {
+      "name": "router",
+      "build_output": "target/wasm32v1-none/release/router.wasm",
+      "topo_order": 4,
+      "depends_on": [
+        "market_core",
+        "reasoning_registry",
+        "resolver",
+        "treasury"
+      ],
+      "copies": [
+        {
+          "destination": "contracts/integration-tests/wasm/router.wasm",
+          "pin_file": "contracts/integration-tests/wasm/router.wasm.sha256"
         }
       ]
     }

@@ -80,7 +80,8 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::AgentConsumerSlot(_, _)
         | DataKey::AgentDefaultConsumer(_)
         | DataKey::AgentMissedRevealCount(_)
-        | DataKey::AllowedOther(_) => RetentionClass::Identity,
+        | DataKey::AllowedOther(_)
+        | DataKey::AvailabilityReporter(_) => RetentionClass::Identity,
 
         DataKey::Trace(_)
         | DataKey::TraceLedger(_)
@@ -94,7 +95,9 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::FlagHistory(_, _)
         | DataKey::AgentTrace(_, _)
         | DataKey::MarketClose(_)
-        | DataKey::TraceLate(_) => RetentionClass::Audit,
+        | DataKey::TraceLate(_)
+        | DataKey::AvailabilityToggle(_)
+        | DataKey::AvailabilityFlag(_) => RetentionClass::Audit,
 
         DataKey::MarketTraceCount(_)
         | DataKey::MarketTrace(_, _)

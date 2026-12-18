@@ -16,8 +16,8 @@
 use crate::math::{
     apply_pool_claim, apply_redeem, batch_redeem_step, calc_buy, calc_sell, calc_sell_shares,
     finalize_residual, finalize_sweep, isqrt, mul_div_ceil, mul_div_floor, price_yes_bps,
-    seed_reserves, settle_upper, settle_value, SettleLedger, Settlement, BPS, MAX_PROB_BPS,
-    MAX_SETS, MIN_PROB_BPS,
+    seed_reserves, settle_upper, settle_value, split_fee, SettleLedger, Settlement, BPS,
+    MAX_PROB_BPS, MAX_SETS, MIN_PROB_BPS,
 };
 use kani::assume;
 
@@ -40,6 +40,21 @@ fn assume_reserve(r: i128) {
 /// wider domain (any fee `< BPS`) but the contract never passes one.
 fn assume_contract_fee(fee_bps: u32) {
     assume(fee_bps <= CONTRACT_MAX_FEE_BPS);
+}
+
+/// A trade fee is `ceil(amount * f / BPS)` with `amount <= MAX_SETS` (buy:
+/// `collateral_in`, bounded by `MAX_SETS` in `buy`; sell: `gross <
+/// r_other <= MAX_SETS`) and `f <= MAX_FEE_BPS < BPS`, so it never exceeds
+/// `MAX_SETS`. `accrue_fees` passes it to `split_fee` unchanged.
+fn assume_fee_amount(fee: i128) {
+    assume(fee >= 0);
+    assume(fee <= MAX_SETS);
+}
+
+/// `set_fee_terms` / the constructor reject `protocol_share_bps > BPS`
+/// (`contracts/market-core/src/lib.rs`).
+fn assume_protocol_share(share_bps: u32) {
+    assume(share_bps as i128 <= BPS);
 }
 
 #[kani::proof]
@@ -715,4 +730,29 @@ fn proof_calc_sell_shares_le_calc_sell() {
             );
         }
     }
+}
+
+/// `split_fee` is exact: the protocol and LP portions sum to the fee, the
+/// LP portion is within `[0, fee]`, and the protocol portion is the
+/// ceiling of its real share, so the LP's rounding loss per trade is below
+/// one stroop (`docs/fpmm-economics.md` §3.5, F1).
+#[kani::proof]
+#[kani::unwind(1)]
+fn proof_split_fee_exact() {
+    let fee: i128 = kani::any();
+    let share_bps: u32 = kani::any();
+    assume_fee_amount(fee);
+    assume_protocol_share(share_bps);
+
+    let (protocol, lp) = split_fee(fee, share_bps).expect("in-domain split_fee succeeds");
+    assert!(protocol + lp == fee, "split must conserve the fee");
+    assert!(lp >= 0 && lp <= fee, "LP portion within [0, fee]");
+    // protocol >= fee*s/BPS, and protocol - fee*s/BPS < 1.
+    let scaled = fee * share_bps as i128;
+    assert!(protocol * BPS >= scaled, "protocol portion rounds up");
+    assert!(
+        protocol * BPS < scaled + BPS,
+        "protocol rounds up by < 1 stroop"
+    );
+    kani::cover!(lp > 0 && protocol > 0, "a genuinely split fee is reachable");
 }

@@ -6,7 +6,7 @@ services:
     image: redis:7-alpine
     ports:
       - "6379:6379"
-    command: redis-server --appendonly yes
+    command: redis-server --appendonly yes --appendfsync everysec
     volumes:
       - redis-data:/data
     healthcheck:
@@ -17,14 +17,13 @@ services:
 
   x402-1:
     build:
-      context: .
-      dockerfile: Dockerfile.x402
+      context: oracledesk-stellar
+      dockerfile: ../Dockerfile.x402
     environment:
       X402_STORE: redis
       REDIS_URL: redis://redis:6379/0
+      X402_INSTANCE_ID: x402-1
       X402_LOCK_TTL_MS: "30000"
-      X402_LOCK_WAIT_MS: "1000"
-      X402_RESULT_TTL_MS: "600000"
       LOG_LEVEL: info
       PORT: "3000"
       METRICS_PORT: "9090"
@@ -35,7 +34,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/health"]
+      test: ["CMD", "node", "-e", "require('net').connect(3000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -43,17 +42,16 @@ services:
 
   x402-2:
     build:
-      context: .
-      dockerfile: Dockerfile.x402
+      context: oracledesk-stellar
+      dockerfile: ../Dockerfile.x402
     environment:
       X402_STORE: redis
       REDIS_URL: redis://redis:6379/0
+      X402_INSTANCE_ID: x402-2
       X402_LOCK_TTL_MS: "30000"
-      X402_LOCK_WAIT_MS: "1000"
-      X402_RESULT_TTL_MS: "600000"
       LOG_LEVEL: info
-      PORT: "3001"
-      METRICS_PORT: "9091"
+      PORT: "3000"
+      METRICS_PORT: "9090"
     ports:
       - "3001:3000"
       - "9091:9090"
@@ -61,7 +59,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/health"]
+      test: ["CMD", "node", "-e", "require('net').connect(3000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3

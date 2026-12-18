@@ -6,10 +6,12 @@ import test from "node:test";
 import { calcBuy, calcSell, seedReserves } from "../core/fpmm.js";
 import { executionOrder, runSimulation, type SimConfig } from "./engine.js";
 import { checkInvariants, Ledger, SimContractError, SimMarketCore, type Outcome } from "./market.js";
-import { runExperiment, toJson, type ExperimentConfig } from "./report.js";
+import { compareExit } from "./exit-compare.js";
+import { runExperiment, substitute, toJson, type ExperimentConfig } from "./report.js";
 import { Rng } from "./rng.js";
 import { BUCKET_SECONDS, SimTreasury } from "./treasury.js";
 import type { PendingOrder } from "./types.js";
+import { OracleDeskTrader } from "./agents/oracledesk.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const loadConfig = (name: string) => JSON.parse(readFileSync(join(HERE, "configs", `${name}.json`), "utf8")) as ExperimentConfig;
@@ -245,4 +247,50 @@ test("void settlement pays (yes+no)/2 floor and records dust", () => {
   assert.ok(c.market(id).balance >= 0n);
   const runs = runSimulation({ ...loadConfig("mixed"), steps: 200 }, 11n).markets.filter((x) => x.resolution === "void");
   assert.ok(runs.every((x) => x.dust >= 0n));
+});
+
+test("exit-policy config is deterministic, sells only with exits on, and never oversells (#342)", () => {
+  const cfg = loadConfig("exit-policy");
+  const { sweep: _sweep, ...base } = cfg;
+  const arm = (enabled: boolean) => ({ ...substitute(base as SimConfig, "exit", enabled), steps: 120 });
+  const a = runSimulation(arm(true), 5n);
+  const b = runSimulation(arm(true), 5n);
+  assert.equal(toJson(a), toJson(b), "same seed, same result");
+  const hold = runSimulation(arm(false), 5n);
+  assert.notEqual(toJson(hold.pnl), toJson(a.pnl), "the exit arm trades differently");
+  assert.ok(a.maxDrawdown >= 0n && hold.maxDrawdown >= 0n);
+  const c = compareExit(cfg, 3n, 2);
+  assert.deepEqual(c, compareExit(cfg, 3n, 2));
+});
+
+test("OracleDeskTrader exit sells within the held position and respects the impact clamp (#342)", () => {
+  const exit = {
+    params: { takeProfitBps: 2_500n, stopLossBps: 2_000n, reversalBps: 300n, preCloseSecs: 1_800n, preCloseKeepFraction: 5_000n, hysteresisBps: 200n, cooldownSecs: 600n },
+    sizing: { impactMarginBps: 50n, minExitStroops: 1_000_000n, limitToleranceBps: 200n, deadlineSecs: 300n },
+    policy: { maxImpactBps: 500n, maxSlippageBps: 100n, minSellPriceBps: 0n },
+    uncertaintyBps: 300n,
+  };
+  const ctx = { signal: () => 7_000, nextMarketSignal: () => 5_000 };
+  const trader = new OracleDeskTrader("od", "treasury:od", ctx, {
+    signalGroup: "od", signalNoiseBps: 0, minEdgeBps: 300, tradeSize: 100n * USDC, sizing: "fixed", slippageBps: 50, exit,
+  });
+  const [reserveYes, reserveNo] = [1_000n * USDC, 1_000n * USDC];
+  const market = { id: 0, yesBps: 5_000n, reserveYes, reserveNo, feeBps: 100n, closeTime: 100_000n, creator: "lp" };
+  // Step 1: buys YES (fair 70% vs price 50%).
+  const buys = trader.act({ t: 0n, markets: [market], mempool: [], balance: 1_000n * USDC, positions: {} });
+  assert.equal(buys[0]?.kind, "buy");
+  // Step 2: the buy filled; 30 minutes from close, so pre-close sells half.
+  const held = 180n * USDC;
+  const orders = trader.act({ t: 98_500n, markets: [market], mempool: [], balance: 900n * USDC, positions: { 0: { yes: held, no: 0n } } });
+  assert.equal(orders.length, 1);
+  const o = orders[0]!;
+  assert.equal(o.kind, "sell");
+  if (o.kind !== "sell") return;
+  assert.ok(o.maxSharesIn <= held);
+  const q = calcSell(reserveYes, reserveNo, o.collateralOut, 100n);
+  assert.ok(q.sharesIn <= held / 2n + 1n, "pre-close keeps half");
+  const after = (q.newReserveOther * 10_000n) / (q.newReserveSold + q.newReserveOther);
+  assert.ok(5_000n - after <= 450n, "impact within max - margin");
+  // Step 3: cooldown, no re-entry in that market.
+  assert.deepEqual(trader.act({ t: 98_600n, markets: [market], mempool: [], balance: 900n * USDC, positions: { 0: { yes: held, no: 0n } } }), []);
 });

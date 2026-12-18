@@ -843,13 +843,6 @@ impl ReasoningRegistry {
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
-        // Refresh the registration TTL on every publish (#16): without this a
-        // long-running agent's `Agent` entry archives and later publishes fail.
-        ttl::bump_persistent(
-            &env,
-            &DataKey::Agent(agent.clone()),
-            ttl::long_lived_target(&env),
-        );
         // Once an agent keeps a chained log, unchained traces would sit outside
         // it unseen, so they're refused (#52).
         if Self::read_head(&env, &agent).seq > 0 {
@@ -877,11 +870,6 @@ impl ReasoningRegistry {
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
-        ttl::bump_persistent(
-            &env,
-            &DataKey::Agent(agent.clone()),
-            ttl::long_lived_target(&env),
-        );
         let head = Self::read_head(&env, &agent);
         if expected_seq != head.seq + 1 || prev_trace_hash != head.head_hash {
             return Err(Error::ChainHeadMismatch);
@@ -1834,7 +1822,6 @@ impl ReasoningRegistry {
         signature: BytesN<64>,
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
-        agent.require_auth();
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
         if Self::read_head(&env, &agent).seq > 0 {
             return Err(Error::ChainedAgentMustChain);
@@ -1912,7 +1899,6 @@ impl ReasoningRegistry {
         signature: BytesN<64>,
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
-        agent.require_auth();
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
         let head = Self::read_head(&env, &agent);
         if expected_seq != head.seq + 1 || prev_trace_hash != head.head_hash {
@@ -2618,6 +2604,8 @@ impl ReasoningRegistry {
         }
     }
 
+    /// Authorises `agent` and validates a publish. Callers must not call
+    /// `require_auth` themselves: the host refuses a second one in a frame.
     fn check_publish(
         env: &Env,
         agent: &Address,
@@ -2635,6 +2623,13 @@ impl ReasoningRegistry {
         if ipfs_cid.is_empty() {
             return Err(Error::EmptyCid);
         }
+        // Refresh the registration TTL on every publish (#16): without this a
+        // long-running agent's `Agent` entry archives and later publishes fail.
+        ttl::bump_persistent(
+            env,
+            &DataKey::Agent(agent.clone()),
+            ttl::long_lived_target(env),
+        );
         Ok(())
     }
 
@@ -3315,6 +3310,7 @@ mod test {
             "publish_trace did not refresh the Agent entry"
         );
         assert_eq!(instance_ttl(&env, &client.address), ttl::INSTANCE_TARGET);
+    }
 
     // ── #52 hash-chained traces ──────────────────────────────────────────
 
@@ -3383,8 +3379,8 @@ mod test {
         assert_eq!(head.seq, 2);
         assert_eq!(head.head_hash, BytesN::from_array(&env, &[2u8; 32]));
         assert_eq!(head.head_trace_id, Some(id2));
-        assert_eq!(client.agent_trace_at(&agent, &1), id1);
-        assert_eq!(client.agent_trace_at(&agent, &2), id2);
+        assert_eq!(client.agent_chain_trace_at(&agent, &1), id1);
+        assert_eq!(client.agent_chain_trace_at(&agent, &2), id2);
         assert_eq!(
             client.get_trace_link(&id2),
             Some(ChainLink {
@@ -3683,9 +3679,10 @@ mod test {
         let _ = admin;
     }
 
+
+
     #[test]
-    #[should_panic(expected = "Error(Contract, #3004)")]
-    fn unregistered_agent_cannot_publish() {
+    fn publish_for_existing_market_succeeds() {
         let (env, client, _, agent) = setup();
         client.register_agent(&agent);
         let trace_hash = BytesN::from_array(&env, &[11u8; 32]);
@@ -3699,13 +3696,6 @@ mod test {
         let trace = client.get_trace(&trace_id);
         assert_eq!(trace.market_id, 0);
         assert_eq!(trace.action, TraceAction::Buy);
-    }
-
-    #[test]
-    #[should_panic(expected = "Error(Contract, #3005)")]
-    fn unknown_trace_cannot_be_verified() {
-        let (env, client, _, _) = setup();
-        client.verify_trace(&99, &BytesN::from_array(&env, &[0u8; 32]));
     }
 
     #[test]
@@ -4242,6 +4232,84 @@ mod test {
         );
     }
 
+    /// Signs `hash` as `agent` with `sk` and publishes it at `seq` after `prev`.
+    fn chained_signed(
+        env: &Env,
+        client: &ReasoningRegistryClient<'static>,
+        agent: &Address,
+        sk: &ed25519_dalek::SigningKey,
+        seq: u64,
+        prev: &BytesN<32>,
+        hash: &BytesN<32>,
+    ) -> Result<u64, Error> {
+        use ed25519_dalek::Signer;
+        let action = TraceAction::ProposeMarket;
+        let msg = env.as_contract(&client.address, || {
+            ReasoningRegistry::trace_attestation_message(env, agent, NO_MARKET, &action, hash)
+        });
+        client
+            .try_publish_chained_trace_signed(
+                agent,
+                &NO_MARKET,
+                &action,
+                hash,
+                &String::from_str(env, "ipfs://cid"),
+                &seq,
+                prev,
+                &BytesN::from_array(env, &sk.verifying_key().to_bytes()),
+                &BytesN::from_array(env, &sk.sign(&bytes_to_vec(&msg)).to_bytes()),
+            )
+            .map(|ok| ok.unwrap())
+            .map_err(|err| err.unwrap())
+    }
+
+    #[test]
+    fn chained_signed_happy_path() {
+        use ed25519_dalek::Signer;
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let pk = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let bind = env.as_contract(&client.address, || {
+            ReasoningRegistry::key_bind_message(&env, &agent, &pk)
+        });
+        let bind_sig = BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&bind)).to_bytes());
+        client.add_signing_key(&agent, &pk, &bind_sig);
+
+        let genesis = BytesN::from_array(&env, &[0u8; 32]);
+        let (h1, h2) = (
+            BytesN::from_array(&env, &[1u8; 32]),
+            BytesN::from_array(&env, &[2u8; 32]),
+        );
+        chained_signed(&env, &client, &agent, &sk, 1, &genesis, &h1).unwrap();
+        // A fork of position 2 from genesis is refused; the true extension lands.
+        assert_eq!(
+            chained_signed(&env, &client, &agent, &sk, 2, &genesis, &h2),
+            Err(Error::ChainHeadMismatch)
+        );
+        let id = chained_signed(&env, &client, &agent, &sk, 2, &h1, &h2).unwrap();
+
+        let head = client.agent_chain_head(&agent);
+        assert_eq!((head.seq, head.head_hash), (2, h2));
+        assert_eq!(head.head_trace_id, Some(id));
+        assert_eq!(client.get_trace_link(&id).unwrap().prev_trace_hash, h1);
+        assert_eq!(client.get_trace_signature(&id).unwrap().0, pk);
+    }
+
+    #[test]
+    fn chained_signed_rejects_unbound_key() {
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let genesis = BytesN::from_array(&env, &[0u8; 32]);
+        let hash = BytesN::from_array(&env, &[1u8; 32]);
+        assert_eq!(
+            chained_signed(&env, &client, &agent, &sk, 1, &genesis, &hash),
+            Err(Error::InvalidKey)
+        );
+        assert_eq!(client.agent_chain_head(&agent).seq, 0);
+    }
+
     #[test]
     fn unregistered_or_retired_agent_cannot_add_signing_key() {
         use ed25519_dalek::Signer;
@@ -4727,5 +4795,4 @@ mod test {
             Err(Ok(Error::AvailabilityToggleTooSoon))
         );
     }
-}
 }

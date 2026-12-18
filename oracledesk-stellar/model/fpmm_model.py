@@ -334,6 +334,29 @@ def sell_within_limit(collateral_out: int, shares_in: int, limit_bps: int) -> bo
     return collateral_out * BPS >= shares_in * limit_bps
 
 
+U32_MAX = (1 << 32) - 1
+
+
+def breaker_allows(pre_bps: int, post_bps: int, ref_bps: int, max_impact_bps: int, band_bps: int) -> bool:
+    """Circuit-breaker decision for one trade. Mirrors math.rs::breaker_allows
+    and market-core `check_breakers` under the `LedgerOpen` band anchor:
+    reject when the trade moves the YES price strictly more than
+    `max_impact_bps` from `pre_bps`, or lands strictly more than `band_bps`
+    from the ledger's band reference `ref_bps`. A zero limit disables that
+    check; exact equality passes (strict `>`)."""
+    for p in (pre_bps, post_bps, ref_bps):
+        if p < 0 or p > BPS:
+            raise MathError("invalid input")
+    for c in (max_impact_bps, band_bps):
+        if c < 0 or c > U32_MAX:
+            raise MathError("invalid input")
+    if max_impact_bps > 0 and abs(post_bps - pre_bps) > max_impact_bps:
+        return False
+    if band_bps > 0 and abs(post_bps - ref_bps) > band_bps:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Property tests. No pytest/hypothesis dependency: run directly.
 # ---------------------------------------------------------------------------
@@ -359,6 +382,7 @@ def _vector_parsers():
         "buy_within_limit": lambda a: {"value": buy_within_limit(int(a[0]), int(a[1]), int(a[2]))},
         "sell_within_limit": lambda a: {"value": sell_within_limit(int(a[0]), int(a[1]), int(a[2]))},
         "isqrt": lambda a: {"value": _model_isqrt(int(a[0]))},
+        "breaker_allows": lambda a: {"value": breaker_allows(*(int(x) for x in a[:5]))},
     }
 
 
@@ -716,6 +740,20 @@ def _check_collateral_fixtures():
         assert str(got) == case["collateral_in"], f"fixture line {line_no}: {got} != {case['collateral_in']}"
 
 
+def _check_breaker_allows_boundaries():
+    """Strict `>` on both limits, band measured from the reference, and a
+    disabled breaker (0, 0) never rejects an in-range price."""
+    assert breaker_allows(5000, 5200, 5000, 200, 0)
+    assert not breaker_allows(5000, 5201, 5000, 200, 0)
+    assert not breaker_allows(5000, 4799, 5000, 200, 0)
+    assert breaker_allows(5400, 5500, 5000, 200, 500)
+    assert not breaker_allows(5400, 5501, 5000, 200, 500)
+    for pre in range(0, BPS + 1, 997):
+        for post in range(0, BPS + 1, 1009):
+            assert breaker_allows(pre, post, pre, 0, 0)
+    _check_vector("breaker_allows", [5000, 5201, 5000, 200, 0])
+
+
 def run_all():
     _check_known_values()
     _check_shared_vectors()
@@ -731,6 +769,7 @@ def run_all():
     _check_void_sum_of_floors()
     _check_price_after_maps_both_sides()
     _check_limits_boundary_and_symmetry()
+    _check_breaker_allows_boundaries()
     _check_collateral_for_shares_is_minimal()
     _check_collateral_fixtures()
     print("fpmm_model: all property checks passed")

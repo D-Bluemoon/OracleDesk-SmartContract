@@ -182,7 +182,7 @@ function claimOf(paymentId: string) {
   };
 }
 
-test("SQLite v1 -> v2 migration keeps rows and is idempotent", () => {
+test("SQLite v1 -> v3 migration keeps rows and is idempotent", () => {
   const dir = mkdtempSync(join(tmpdir(), "x402-ledger-v1-"));
   const path = join(dir, "ledger.sqlite");
   try {
@@ -215,11 +215,11 @@ test("SQLite v1 -> v2 migration keeps rows and is idempotent", () => {
           .all().length === 2,
       );
       raw.close();
-      // Reopening a v2 file does not migrate again.
+      // Reopening a migrated file does not migrate again.
       new SqlitePaymentLedger(path).close();
       // Unknown versions are still refused.
       const future = new Database(path);
-      future.exec("UPDATE schema_version SET version = 3");
+      future.exec("UPDATE schema_version SET version = 99");
       future.close();
       assert.throws(() => new SqlitePaymentLedger(path), /Unsupported/);
     })().finally(() => rmSync(dir, { recursive: true, force: true }));

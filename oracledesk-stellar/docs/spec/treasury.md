@@ -232,6 +232,12 @@ View: returns the current daily usage for an agent.
 
 ---
 
+## `reclaim_agent_slot(env, agent)`
+
+Admin-only entrypoint that frees an inactive agent's `AgentAt` enumeration slot (via swap-remove) once it has no pending `PendingAgent` / `PendingDataBudget` proposals and zero live usage in `AgentWindow` and `DataBudgetWindow`. Keeps the inactive `Agent` record for auditability, updates `AgentSlot`, decrements `AgentCount`, and emits `AgentSlotReclaimed { agent, slot, moved }`. Reclaiming slot `0` updates `get_config().agent` to the swapped tail agent.
+
+---
+
 ## Invariants
 
 - `SYS-INV-7`: Treasury exposure monotone per market (only increases or resets).

@@ -19,6 +19,7 @@ import {
 } from "prom-client";
 import { X402_ERROR_KINDS, type Stage, type X402ErrorKind } from "./errors.js";
 import type { PaymentState } from "./payment-ledger.js";
+import type { TraceMetrics } from "./trace-cache.js";
 
 export const STAGES: readonly Stage[] = ["prepare", "verify", "settle", "deliver"];
 export type Outcome = "ok" | "error" | "timeout" | "replay";
@@ -51,6 +52,8 @@ export interface X402Metrics {
   ledgerState: Gauge<"state">;
   upstreamSeconds: Histogram<"upstream" | "outcome">;
   errors: Counter<"kind">;
+  /** Trace cache and gateway observations (#350). */
+  trace: TraceMetrics;
   /** Maps an arbitrary network string onto the closed label set. */
   networkLabel(network: string | undefined): string;
   /** Records one stage outcome (and its duration when given). */
@@ -127,6 +130,26 @@ export function createMetrics(options: MetricsOptions = {}): X402Metrics {
     labelNames: ["kind"] as const,
     registers: [registry],
   });
+  const traceCache = new Counter({
+    name: "x402_trace_cache_total",
+    help: "Trace cache reads by result",
+    labelNames: ["tier", "result"] as const,
+    registers: [registry],
+  });
+  const gatewaySeconds = new Histogram({
+    name: "x402_gateway_duration_seconds",
+    help: "IPFS gateway attempts by configured position and outcome",
+    labelNames: ["gateway", "outcome"] as const,
+    buckets: SECONDS_BUCKETS,
+    registers: [registry],
+  });
+  const trace: TraceMetrics = {
+    cacheHit: (tier) => traceCache.inc({ tier, result: "hit" }),
+    cacheMiss: () => traceCache.inc({ tier: "all", result: "miss" }),
+    poisoned: (tier) => traceCache.inc({ tier, result: "poisoned" }),
+    gateway: (gateway, outcome, ms) =>
+      gatewaySeconds.observe({ gateway: String(gateway), outcome }, ms / 1000),
+  };
   // Pre-initialise the closed label sets so dashboards see zeros.
   for (const kind of X402_ERROR_KINDS) errors.inc({ kind }, 0);
 
@@ -141,6 +164,7 @@ export function createMetrics(options: MetricsOptions = {}): X402Metrics {
     ledgerState,
     upstreamSeconds,
     errors,
+    trace,
     networkLabel,
     observeStage(s, outcome, network, seconds) {
       const n = networkLabel(network);

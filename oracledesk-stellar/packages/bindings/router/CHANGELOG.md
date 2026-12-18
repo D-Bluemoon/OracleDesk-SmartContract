@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+- Regenerated from source: the committed bindings had drifted from the contract.
+- New functions since the last release: `agent_create_and_reveal`,
+  `create_and_reveal`.
+
+Breaking interface changes (from `interface-manifest check`):
+
+- type ChainArgs: removed
+- type SigArgs: removed
+- type TraceArgs: definition changed
+
 ## 0.2.0
 
 - **Breaking:** `buy_and_publish_trace` no longer takes `action: string`; it is now a deprecated wrapper returning `TradeTraceResult` and using `TraceAction::Buy` with unbounded price and the current ledger timestamp as deadline.

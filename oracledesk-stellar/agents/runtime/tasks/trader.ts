@@ -21,7 +21,10 @@ import {
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { openingsAllowed } from "./mode.js";
-import { publishPendingTraces, recordPendingTrace } from "./traces.js";
+import { recordPendingTrace } from "./traces.js";
+import { publishChain, type TraceChainConfig } from "./trace-chain.js";
+import type { ExitParams, ExitSizingParams } from "../../core/exit.js";
+import { exitPass, inExitCooldown, recordBuyFill } from "./trader-exit.js";
 
 export interface TraderRiskInput {
   marketId: bigint;
@@ -54,12 +57,27 @@ export interface TraderCandidate {
   caps?: CapsView;
   setsMinted?: bigint;
   inventory?: Inventory;
+  /** Market-core TWAP of the YES price (bps), used for an approximate cost basis (#342). */
+  twapYesBps?: number;
+}
+
+/** #342 exit policy wiring; absent (the default) means hold to resolution. */
+export interface TraderExitDeps {
+  /** Every market the treasury holds a position in, near-close ones included. */
+  heldCandidates: () => Promise<TraderCandidate[]>;
+  params: ExitParams;
+  sizing: ExitSizingParams;
+  /** Backoff after a treasury policy rejection, seconds. */
+  backoffSecs?: number;
 }
 
 export interface TraderDeps {
   adapter: Pick<StellarAdapter, "mode" | "agent" | "quoteBuy" | "agentBuyV2" | "publishTrace" | "publishDecisionTrace" | "agentBuyTraced">
-    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode" | "rebalanceYield" | "treasuryCapital">>;
+    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>
+    & Partial<Pick<StellarAdapter, "agentSellV2" | "quoteSell" | "pricePolicy" | "openMarkets">>;
   traceStore: TraceStore;
+  /** #349: chained + signed publishing; absent means legacy. */
+  traceChain?: TraceChainConfig;
   candidates: () => Promise<TraderCandidate[]>;
   /** This deployment's treasury contract id (creator of our own markets). */
   treasury?: string;
@@ -81,14 +99,7 @@ export interface TraderDeps {
    */
   dueDiligence?: (marketId: bigint) => Promise<DueDiligenceVerdict>;
   riskCheck?: TraderRiskCheck;
-  /**
-   * #366: when set (TRADER_REBALANCE_INTERVAL_MS), the trader also drives
-   * the treasury's permissionless `rebalance_yield` keeper on that cadence,
-   * but only when the chain reports a reason to: queued withdrawal tickets
-   * awaiting Blend recall, or idle capital below roughly a fifth of the vault
-   * while some principal sits in Blend.
-   */
-  rebalanceIntervalMs?: number;
+  exit?: TraderExitDeps;
 }
 
 export const TRADES = "trader.trades";
@@ -135,8 +146,26 @@ async function maybeRebalanceYield(deps: TraderDeps, ctx: TaskContext): Promise<
 
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
-  if (live) await publishPendingTraces(deps.adapter, ctx);
-  if (live) await maybeRebalanceYield(deps, ctx);
+  if (live) await publishChain(ctx, deps.adapter, deps.traceChain);
+  // Exits first (#342), and before the openings gate: a drawdown-paused
+  // treasury still accepts sells, so de-risking must not wait for Normal.
+  const exited = deps.exit
+    ? await exitPass(
+        {
+          adapter: deps.adapter,
+          traceStore: deps.traceStore,
+          heldCandidates: deps.exit.heldCandidates,
+          params: deps.exit.params,
+          sizing: deps.exit.sizing,
+          kelly: deps.sizingParams,
+          uncertaintyBps: deps.uncertaintyBps,
+          backoffSecs: deps.exit.backoffSecs,
+          nowSecs: deps.nowSecs,
+          traceChain: deps.traceChain,
+        },
+        ctx,
+      )
+    : new Set<number>();
   // The trader only opens exposure: skip the whole tick unless the treasury is Normal.
   if (!(await openingsAllowed(deps.adapter, ctx, "TRADER"))) return;
   const candidates = await deps.candidates();
@@ -144,6 +173,12 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
   for (const c of candidates) {
     if (ctx.signal.aborted) return;
     const { market, fairValueBps } = c;
+    if (exited.has(market.marketId) ||
+        (deps.exit && inExitCooldown(ctx, market.marketId, deps.nowSecs(), deps.exit.params.cooldownSecs))) {
+      // Anti-churn: never buy back into a market we just reduced.
+      ctx.log.info("TRADER_SKIP_RECENT_EXIT", { market: market.marketId });
+      continue;
+    }
     const directional = c.inventory && ((c.inventory.delta > 0n && fairValueBps > market.yesBps) ||
       (c.inventory.delta < 0n && fairValueBps < market.yesBps));
     if (c.inventory && directional && deps.inventoryMaxDeltaBps !== undefined &&
@@ -242,12 +277,13 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       if (!approved) {
         if (live) {
           recordPendingTrace(ctx, {
+            agent: deps.adapter.agent,
             marketId: BigInt(market.marketId),
             action: "skip",
             traceHash: built.hash,
             cid,
           });
-          await publishPendingTraces(deps.adapter, ctx);
+          await publishChain(ctx, deps.adapter, deps.traceChain);
         }
         return;
       }
@@ -266,13 +302,14 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       let traceId: bigint | undefined;
       if (live) {
         recordPendingTrace(ctx, {
+            agent: deps.adapter.agent,
           marketId: BigInt(market.marketId),
           action: "buy",
           traceHash: built.hash,
           cid,
           decisionHash,
         });
-        await publishPendingTraces(deps.adapter, ctx);
+        await publishChain(ctx, deps.adapter, deps.traceChain);
         traceId = ctx.state.get<{ traceId?: bigint }>("traces", `${BigInt(market.marketId)}:buy:${built.hash}`)?.traceId;
         if (traceId === undefined) throw new Error("trace was not published before trade");
       }
@@ -320,12 +357,13 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
         ctx.log.warn("TRADER_DUE_DILIGENCE_REJECTED", { market: market.marketId, verdict: submission.verdict });
         if (live) {
           recordPendingTrace(ctx, {
+            agent: deps.adapter.agent,
             marketId: BigInt(market.marketId),
             action: "skip",
             traceHash: rejectedTrace.hash,
             cid: rejectedTraceStore.cid,
           });
-          await publishPendingTraces(deps.adapter, ctx);
+          await publishChain(ctx, deps.adapter, deps.traceChain);
         }
         return;
       }
@@ -333,6 +371,9 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       ctx.log.info("TRADER_BUY", { result });
       if (result.dryRun) return;
       ctx.state.set(TRADES, key, { status: "done", shares: result.value, traceId, at: ctx.now() });
+      if (deps.exit && typeof result.value === "bigint") {
+        recordBuyFill(ctx, market.marketId, decision.outcome!, result.value, collateralIn);
+      }
     });
   }
 }

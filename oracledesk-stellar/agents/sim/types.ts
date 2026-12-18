@@ -10,6 +10,8 @@ export interface MarketView {
   feeBps: bigint;
   closeTime: bigint;
   creator: string;
+  /** Complete sets backing the pool (needed by Kelly sell sizing). */
+  setsMinted?: bigint;
 }
 
 export interface Observation {

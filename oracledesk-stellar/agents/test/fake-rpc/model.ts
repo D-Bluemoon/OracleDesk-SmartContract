@@ -52,6 +52,8 @@ export interface ModelState {
   /** Agents registered with the reasoning registry. */
   registryAgents: string[];
   traces: ModelTrace[];
+  /** Per-agent chain heads (#52); absent means genesis. */
+  chainHeads: Record<string, { seq: bigint; headHash: string; headTraceId: bigint }>;
   /** Ledger sequence each modelled persistent entry lives until (#323). */
   entryTtls: Record<ArchiveKey, number>;
 }
@@ -73,7 +75,7 @@ export type CallOutcome =
   | { ok: false; error: string };
 
 /** Functions that never write state or need authorization. */
-const READS = new Set(["quote_buy", "quote_sell", "market_count", "get_market", "get_config", "trace_count", "get_trace", "state"]);
+const READS = new Set(["quote_buy", "quote_sell", "market_count", "get_market", "get_config", "trace_count", "get_trace", "state", "agent_chain_head"]);
 
 export function isWrite(fn: string): boolean {
   return !READS.has(fn);
@@ -88,6 +90,7 @@ export function initialState(opts: { agents: string[]; balance?: bigint; maxTrad
     positions: {},
     registryAgents: [...opts.agents],
     traces: [],
+    chainHeads: {},
     entryTtls: { position: Number.MAX_SAFE_INTEGER, market: Number.MAX_SAFE_INTEGER, "agent-window": Number.MAX_SAFE_INTEGER },
   };
 }
@@ -195,9 +198,29 @@ export function invoke(state: ModelState, contract: ContractName, fn: string, a:
         return { ok: true, value: m.id, events: [{ contract: "treasury", topic: "market_created", data: { market_id: m.id } }] };
       }
 
+      case "reasoning_registry.agent_chain_head": {
+        const head = state.chainHeads[a.agent as string];
+        return {
+          ok: true,
+          value: { seq: head?.seq ?? 0n, head_hash: Buffer.from(head?.headHash ?? "00".repeat(32), "hex"), head_trace_id: head?.headTraceId },
+          events: [],
+        };
+      }
+
+      case "reasoning_registry.publish_chained_trace_signed":
       case "reasoning_registry.publish_trace": {
         const agent = a.agent as string;
         if (!state.registryAgents.includes(agent)) return fail("AgentNotRegistered");
+        const head = state.chainHeads[agent];
+        const chained = fn === "publish_chained_trace_signed";
+        if (!chained && head) return fail("ChainedAgentMustChain");
+        if (
+          chained &&
+          (BigInt(a.expected_seq as bigint) !== (head?.seq ?? 0n) + 1n ||
+            Buffer.from(a.prev_trace_hash as Buffer).toString("hex") !== (head?.headHash ?? "00".repeat(32)))
+        ) {
+          return fail("ChainHeadMismatch");
+        }
         if (!(a.action as string)) return fail("EmptyAction");
         if (!(a.ipfs_cid as string)) return fail("EmptyCid");
         const t: ModelTrace = {
@@ -209,6 +232,7 @@ export function invoke(state: ModelState, contract: ContractName, fn: string, a:
           cid: String(a.ipfs_cid),
         };
         state.traces.push(t);
+        if (chained) state.chainHeads[agent] = { seq: BigInt(a.expected_seq as bigint), headHash: t.traceHash, headTraceId: t.id };
         return { ok: true, value: t.id, events: [{ contract: "reasoning_registry", topic: "trace", data: { id: t.id, market_id: t.marketId } }] };
       }
 

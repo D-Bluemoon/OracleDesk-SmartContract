@@ -553,12 +553,12 @@ mod test {
         let alice = Address::generate(&env);
         let bob = Address::generate(&env);
         client.mint(&alice, &100);
-        client.transfer(&alice, &bob.clone().into(), &30);
+        client.transfer(&alice, &MuxedAddress::from(bob.clone()), &30);
         assert_eq!(client.balance(&alice), 70);
         assert_eq!(client.balance(&bob), 30);
         assert_eq!(client.total_supply(), 100);
         assert_eq!(
-            client.try_transfer(&alice, &bob.clone().into(), &71),
+            client.try_transfer(&alice, &MuxedAddress::from(bob.clone()), &71),
             Err(Ok(Error::InsufficientBalance))
         );
     }

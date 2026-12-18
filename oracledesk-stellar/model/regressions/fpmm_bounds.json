@@ -1,0 +1,359 @@
+{
+  "drain": {
+    "0/0/p0=100/to=9000": {
+      "collateral": 294353876,
+      "ledgers": 1,
+      "lp_loss_if_yes": 966498740,
+      "trades": 1
+    },
+    "0/0/p0=100/to=9900": {
+      "collateral": 999897970,
+      "ledgers": 1,
+      "lp_loss_if_yes": 989898990,
+      "trades": 1
+    },
+    "0/0/p0=1000/to=9000": {
+      "collateral": 897867565,
+      "ledgers": 1,
+      "lp_loss_if_yes": 888888889,
+      "trades": 1
+    },
+    "0/0/p0=1000/to=9900": {
+      "collateral": 3237892654,
+      "ledgers": 1,
+      "lp_loss_if_yes": 966498740,
+      "trades": 1
+    },
+    "0/0/p0=5000/to=9000": {
+      "collateral": 2020202025,
+      "ledgers": 1,
+      "lp_loss_if_yes": 666666667,
+      "trades": 1
+    },
+    "0/0/p0=5000/to=9900": {
+      "collateral": 9040277190,
+      "ledgers": 1,
+      "lp_loss_if_yes": 899496218,
+      "trades": 1
+    },
+    "1000/2000/p0=100/to=9000": {
+      "collateral": 294353886,
+      "ledgers": 5,
+      "lp_loss_if_yes": 966498739,
+      "trades": 10
+    },
+    "1000/2000/p0=100/to=9900": {
+      "collateral": 999898045,
+      "ledgers": 5,
+      "lp_loss_if_yes": 989898990,
+      "trades": 11
+    },
+    "1000/2000/p0=1000/to=9000": {
+      "collateral": 897867590,
+      "ledgers": 5,
+      "lp_loss_if_yes": 888888887,
+      "trades": 12
+    },
+    "1000/2000/p0=1000/to=9900": {
+      "collateral": 3237892675,
+      "ledgers": 5,
+      "lp_loss_if_yes": 966498739,
+      "trades": 12
+    },
+    "1000/2000/p0=5000/to=9000": {
+      "collateral": 2020202028,
+      "ledgers": 2,
+      "lp_loss_if_yes": 666666666,
+      "trades": 4
+    },
+    "1000/2000/p0=5000/to=9900": {
+      "collateral": 9040277193,
+      "ledgers": 3,
+      "lp_loss_if_yes": 899496218,
+      "trades": 5
+    },
+    "200/500/p0=100/to=9000": {
+      "collateral": 294353966,
+      "ledgers": 18,
+      "lp_loss_if_yes": 966498733,
+      "trades": 61
+    },
+    "200/500/p0=100/to=9900": {
+      "collateral": 999898297,
+      "ledgers": 20,
+      "lp_loss_if_yes": 989898987,
+      "trades": 67
+    },
+    "200/500/p0=1000/to=9000": {
+      "collateral": 897867671,
+      "ledgers": 17,
+      "lp_loss_if_yes": 888888881,
+      "trades": 57
+    },
+    "200/500/p0=1000/to=9900": {
+      "collateral": 3237892991,
+      "ledgers": 18,
+      "lp_loss_if_yes": 966498736,
+      "trades": 62
+    },
+    "200/500/p0=5000/to=9000": {
+      "collateral": 2020202095,
+      "ledgers": 8,
+      "lp_loss_if_yes": 666666661,
+      "trades": 31
+    },
+    "200/500/p0=5000/to=9900": {
+      "collateral": 9040277513,
+      "ledgers": 10,
+      "lp_loss_if_yes": 899496215,
+      "trades": 38
+    },
+    "500/1000/p0=100/to=9000": {
+      "collateral": 294353907,
+      "ledgers": 9,
+      "lp_loss_if_yes": 966498737,
+      "trades": 21
+    },
+    "500/1000/p0=100/to=9900": {
+      "collateral": 999898127,
+      "ledgers": 10,
+      "lp_loss_if_yes": 989898989,
+      "trades": 24
+    },
+    "500/1000/p0=1000/to=9000": {
+      "collateral": 897867601,
+      "ledgers": 9,
+      "lp_loss_if_yes": 888888886,
+      "trades": 19
+    },
+    "500/1000/p0=1000/to=9900": {
+      "collateral": 3237892765,
+      "ledgers": 9,
+      "lp_loss_if_yes": 966498738,
+      "trades": 20
+    },
+    "500/1000/p0=5000/to=9000": {
+      "collateral": 2020202039,
+      "ledgers": 4,
+      "lp_loss_if_yes": 666666665,
+      "trades": 8
+    },
+    "500/1000/p0=5000/to=9900": {
+      "collateral": 9040277249,
+      "ledgers": 5,
+      "lp_loss_if_yes": 899496218,
+      "trades": 10
+    }
+  },
+  "lp_fee_income": {
+    "100-9900/f0/s0": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 989898990
+    },
+    "100-9900/f0/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 989898990
+    },
+    "100-9900/f0/s5000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 989898990
+    },
+    "100-9900/f100/s0": {
+      "lp_fee": 9998980,
+      "lp_fee_per_bps_move": 1020.304081632653,
+      "volume": 999897970
+    },
+    "100-9900/f100/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 999897970
+    },
+    "100-9900/f100/s5000": {
+      "lp_fee": 4999490,
+      "lp_fee_per_bps_move": 510.1520408163265,
+      "volume": 999897970
+    },
+    "100-9900/f1000/s0": {
+      "lp_fee": 109988777,
+      "lp_fee_per_bps_move": 11223.344591836734,
+      "volume": 1099887767
+    },
+    "100-9900/f1000/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 1099887767
+    },
+    "100-9900/f1000/s5000": {
+      "lp_fee": 54994388,
+      "lp_fee_per_bps_move": 5611.672244897959,
+      "volume": 1099887767
+    },
+    "1000-5000/f0/s0": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 222222223
+    },
+    "1000-5000/f0/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 222222223
+    },
+    "1000-5000/f0/s5000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 222222223
+    },
+    "1000-5000/f100/s0": {
+      "lp_fee": 2244669,
+      "lp_fee_per_bps_move": 561.16725,
+      "volume": 224466892
+    },
+    "1000-5000/f100/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 224466892
+    },
+    "1000-5000/f100/s5000": {
+      "lp_fee": 1122334,
+      "lp_fee_per_bps_move": 280.5835,
+      "volume": 224466892
+    },
+    "1000-5000/f1000/s0": {
+      "lp_fee": 24691359,
+      "lp_fee_per_bps_move": 6172.83975,
+      "volume": 246913582
+    },
+    "1000-5000/f1000/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 246913582
+    },
+    "1000-5000/f1000/s5000": {
+      "lp_fee": 12345679,
+      "lp_fee_per_bps_move": 3086.41975,
+      "volume": 246913582
+    },
+    "5000-6000/f0/s0": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 224744872
+    },
+    "5000-6000/f0/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 224744872
+    },
+    "5000-6000/f0/s5000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 224744872
+    },
+    "5000-6000/f100/s0": {
+      "lp_fee": 2270151,
+      "lp_fee_per_bps_move": 2270.151,
+      "volume": 227015023
+    },
+    "5000-6000/f100/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 227015023
+    },
+    "5000-6000/f100/s5000": {
+      "lp_fee": 1135075,
+      "lp_fee_per_bps_move": 1135.075,
+      "volume": 227015023
+    },
+    "5000-6000/f1000/s0": {
+      "lp_fee": 24971653,
+      "lp_fee_per_bps_move": 24971.653,
+      "volume": 249716525
+    },
+    "5000-6000/f1000/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 249716525
+    },
+    "5000-6000/f1000/s5000": {
+      "lp_fee": 12485826,
+      "lp_fee_per_bps_move": 12485.826,
+      "volume": 249716525
+    },
+    "5000-9000/f0/s0": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 2000000004
+    },
+    "5000-9000/f0/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 2000000004
+    },
+    "5000-9000/f0/s5000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 2000000004
+    },
+    "5000-9000/f100/s0": {
+      "lp_fee": 20202021,
+      "lp_fee_per_bps_move": 5050.50525,
+      "volume": 2020202025
+    },
+    "5000-9000/f100/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 2020202025
+    },
+    "5000-9000/f100/s5000": {
+      "lp_fee": 10101010,
+      "lp_fee_per_bps_move": 2525.2525,
+      "volume": 2020202025
+    },
+    "5000-9000/f1000/s0": {
+      "lp_fee": 222222223,
+      "lp_fee_per_bps_move": 55555.55575,
+      "volume": 2222222227
+    },
+    "5000-9000/f1000/s10000": {
+      "lp_fee": 0,
+      "lp_fee_per_bps_move": 0.0,
+      "volume": 2222222227
+    },
+    "5000-9000/f1000/s5000": {
+      "lp_fee": 111111111,
+      "lp_fee_per_bps_move": 27777.77775,
+      "volume": 2222222227
+    }
+  },
+  "s_min": {
+    "0": {
+      "max_flat_net_at_s0": -1,
+      "s_min": 0,
+      "s_strict": 0
+    },
+    "1": {
+      "max_flat_net_at_s0": -1,
+      "s_min": 0,
+      "s_strict": 0
+    },
+    "100": {
+      "max_flat_net_at_s0": -1,
+      "s_min": 0,
+      "s_strict": 0
+    },
+    "1000": {
+      "max_flat_net_at_s0": -1,
+      "s_min": 0,
+      "s_strict": 0
+    }
+  },
+  "schema_version": 1,
+  "void_worst_dust_per_h": {
+    "1": 1,
+    "2": 2,
+    "3": 2,
+    "4": 3
+  }
+}

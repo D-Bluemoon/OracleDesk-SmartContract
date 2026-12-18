@@ -8,10 +8,10 @@
  * the last step every remaining market is closed, then per-market and
  * global collateral conservation are asserted.
  */
-import { calcSell } from "../core/fpmm.js";
+import { calcSell, priceYesBps } from "../core/fpmm.js";
 import { InformedTrader } from "./agents/informed.js";
 import { NoiseTrader } from "./agents/noise.js";
-import { OracleDeskInventoryManager, OracleDeskMaker, OracleDeskTrader } from "./agents/oracledesk.js";
+import { OracleDeskInventoryManager, OracleDeskMaker, OracleDeskTrader, type OracleDeskExitOptions } from "./agents/oracledesk.js";
 import { Sandwicher } from "./agents/sandwicher.js";
 import { InvariantError, Ledger, SimContractError, SimMarketCore, sortedHolders, type MarketData, type Outcome } from "./market.js";
 import { LatentProcess, type OutcomeConfig, type Resolution } from "./outcomes.js";
@@ -41,6 +41,8 @@ export type AgentConfig =
       edgeScaleBps?: number;
       slippageBps?: number | null;
       maxImpactBps?: number;
+      /** Exit policy (#342); omit (or `enabled: false`) for buy-and-hold. */
+      exit?: ExitPolicyConfig;
     }
   | {
       type: "oracledesk-maker";
@@ -150,6 +152,54 @@ export interface RunOptions {
   checkInvariants?: boolean;
 }
 
+/** Mirrors `EXIT_*` in `core/config.ts`; bps and seconds as plain numbers. */
+export interface ExitPolicyConfig {
+  enabled?: boolean;
+  takeProfitBps?: number;
+  stopLossBps?: number;
+  reversalBps?: number;
+  preCloseSecs?: number;
+  preCloseKeepBps?: number;
+  hysteresisBps?: number;
+  cooldownSecs?: number;
+  impactMarginBps?: number;
+  minExit?: Amount;
+  limitToleranceBps?: number;
+  uncertaintyBps?: number;
+  /** Treasury sell policy the sizer honours. */
+  maxImpactBps?: number;
+  maxSlippageBps?: number;
+  minSellPriceBps?: number;
+}
+
+function exitOptions(c: ExitPolicyConfig | undefined): OracleDeskExitOptions | undefined {
+  if (!c || c.enabled === false) return undefined;
+  const n = (v: number | undefined, d: number) => BigInt(v ?? d);
+  return {
+    params: {
+      takeProfitBps: n(c.takeProfitBps, 2_500),
+      stopLossBps: n(c.stopLossBps, 2_000),
+      reversalBps: n(c.reversalBps, 300),
+      preCloseSecs: n(c.preCloseSecs, 1_800),
+      preCloseKeepFraction: n(c.preCloseKeepBps, 5_000),
+      hysteresisBps: n(c.hysteresisBps, 200),
+      cooldownSecs: n(c.cooldownSecs, 600),
+    },
+    sizing: {
+      impactMarginBps: n(c.impactMarginBps, 50),
+      minExitStroops: BigInt(c.minExit ?? "1000000"),
+      limitToleranceBps: n(c.limitToleranceBps, 200),
+      deadlineSecs: 300n,
+    },
+    policy: {
+      maxImpactBps: n(c.maxImpactBps, 500),
+      maxSlippageBps: n(c.maxSlippageBps, 100),
+      minSellPriceBps: n(c.minSellPriceBps, 0),
+    },
+    uncertaintyBps: n(c.uncertaintyBps, 300),
+  };
+}
+
 export function runSimulation(config: SimConfig, seed: bigint, opts: RunOptions = {}): RunResult {
   return new World(config, seed, opts).run();
 }
@@ -171,6 +221,8 @@ class World {
   private readonly overshoot: number[] = [];
   private fills = 0;
   private txCosts = 0n;
+  private peakEquity = -1n;
+  private drawdown = 0n;
   private t = 0n;
   private readonly stepSeconds: bigint;
 
@@ -267,6 +319,7 @@ class World {
               edgeScaleBps: a.edgeScaleBps,
               slippageBps: a.slippageBps === undefined ? 50 : a.slippageBps,
               maxImpactBps: a.maxImpactBps,
+              exit: exitOptions(a.exit),
             });
             this.treasuryOf.set(id, tr);
             break;
@@ -325,6 +378,7 @@ class World {
         feeBps: m.feeBps,
         closeTime: m.closeTime,
         creator: m.creator,
+        setsMinted: m.setsMinted,
       }));
   }
 
@@ -446,6 +500,27 @@ class World {
     }
   }
 
+  /**
+   * Mark-to-market equity of every OracleDesk treasury (cash plus open
+   * positions at the pool's mid price), for `maxDrawdown`.
+   */
+  private trackEquity() {
+    if (this.treasuries.size === 0) return;
+    let equity = 0n;
+    for (const account of this.treasuries.keys()) {
+      equity += this.ledger.balance(account);
+      for (const m of this.core.markets) {
+        if (m.status !== "Open") continue;
+        const p = m.positions[account];
+        if (!p) continue;
+        const yes = priceYesBps(m.reserveYes, m.reserveNo);
+        equity += (p.yes * yes + p.no * (10_000n - yes)) / 10_000n;
+      }
+    }
+    if (equity > this.peakEquity) this.peakEquity = equity;
+    else if (this.peakEquity - equity > this.drawdown) this.drawdown = this.peakEquity - equity;
+  }
+
   /** Resolves or voids every open market past close, then settles it fully. */
   private closeDue() {
     for (const m of this.core.markets) {
@@ -473,6 +548,7 @@ class World {
       this.core.checkLedger();
       this.recordPrices();
       this.closeDue();
+      this.trackEquity();
     }
     // Fast-forward past every remaining close and settle.
     for (const m of this.core.markets) if (m.closeTime > this.t) this.t = m.closeTime;
@@ -538,7 +614,7 @@ class World {
       sinks: { protocol: this.ledger.balance(PROTOCOL), network: this.ledger.balance(NETWORK) },
       lpLoss: markets.reduce((a, m) => a + (m.lpPnl < 0n ? -m.lpPnl : 0n), 0n),
       hedgeCost: 0n,
-      maxDrawdown: 0n,
+      maxDrawdown: this.drawdown,
     };
   }
 }

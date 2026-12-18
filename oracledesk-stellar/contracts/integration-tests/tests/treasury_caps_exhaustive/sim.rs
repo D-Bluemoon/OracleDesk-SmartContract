@@ -20,6 +20,9 @@
 //! * I8 net exposure stays within its cap.
 //! * I9 completeness: an op that is within every observable cap succeeds
 //!   (this is what makes an off-by-one that is too *strict* visible).
+//! * I10 finalize (#351): when anyone closes a market in market-core, NAV moves
+//!   only by the windfall (what arrived beyond the treasury's own claim),
+//!   before and after the treasury settles it.
 //! * A1 atomicity: a failed op leaves every observed quantity unchanged.
 //!
 //! Auth is mocked (`mock_all_auths`): authorization is out of scope here and
@@ -190,6 +193,9 @@ pub enum Op {
     Advance { dt: u64 },
     Pause,
     Unpause,
+    /// Market `m` resolves YES, nobody redeems, its redemption window ends,
+    /// an outsider finalizes it and then sweeps the treasury's closed markets.
+    Finalize { m: usize },
 }
 
 impl Op {
@@ -203,6 +209,7 @@ impl Op {
             Op::Advance { dt } => format!("f.advance({dt});"),
             Op::Pause => "f.pause(true);".into(),
             Op::Unpause => "f.pause(false);".into(),
+            Op::Finalize { m } => format!("f.finalize({m});"),
         }
     }
 }
@@ -592,6 +599,7 @@ impl Sim {
                 self.paused = false;
                 Res::Ok(0)
             }
+            Op::Finalize { m } => Res::Ok(self.finalize_and_sweep(m, check)?),
         };
 
         // Bookkeeping from observed flows.
@@ -613,6 +621,7 @@ impl Sim {
                     self.nonce += 1;
                 }
                 Op::Sell { out, .. } => self.returns += out,
+                Op::Finalize { .. } => self.returns += v,
                 _ => {}
             }
         }
@@ -626,6 +635,55 @@ impl Sim {
         };
         self.last = Some(after);
         outcome.map(|()| res)
+    }
+
+    /// `Op::Finalize`; returns what market-core paid the treasury.
+    fn finalize_and_sweep(&self, m: usize, check: bool) -> Result<i128, Violation> {
+        let id = m as u64;
+        let (core, tre) = (self.core(), self.tre());
+        let close = core.get_market(&id).close_time;
+        self.env.ledger().set_timestamp(self.now().max(close));
+        core.resolve(&id, &mc::Outcome::Yes);
+        let indexed = (0..tre.open_market_count())
+            .any(|i| tre.open_market_at(&i).is_some_and(|e| e.market_id == id));
+        if indexed {
+            tre.refresh_mark(&soroban_sdk::vec![&self.env, id]);
+        }
+        // What redeeming and claiming would have paid, read from market-core.
+        let mk = core.get_market(&id);
+        let lp = if mk.creator == self.treasury {
+            mk.reserve_yes
+        } else {
+            0
+        };
+        let own = core.get_position(&id, &self.treasury).yes + lp;
+        self.env
+            .ledger()
+            .set_timestamp(core.redeem_deadline(&id).unwrap());
+
+        let (nav, bal) = (tre.nav(), self.bal(&self.treasury));
+        let booked = tre.protocol_windfall();
+        core.finalize_market(&id);
+        let arrived = self.bal(&self.treasury) - bal;
+        let nav_closed = tre.nav();
+        let swept = tre.sweep_closed_markets();
+        let windfall = arrived - own;
+        let ok = nav_closed == nav + windfall
+            && tre.nav() == nav_closed
+            && swept == indexed as u32
+            && (!indexed || tre.protocol_windfall() - booked == windfall);
+        if check && !ok {
+            return Err(Violation {
+                invariant: "I10 finalize",
+                detail: format!(
+                    "m{m}: own {own}, arrived {arrived}, nav {nav} -> {nav_closed} -> {} after sweeping {swept}, \
+                     windfall booked {booked} -> {}",
+                    tre.nav(),
+                    tre.protocol_windfall()
+                ),
+            });
+        }
+        Ok(arrived)
     }
 
     /// `redeem` / `claim_pool_remainder` for market `m`: not part of the
@@ -692,6 +750,11 @@ impl Sim {
 
     pub fn advance(&mut self, dt: u64) {
         self.step(Op::Advance { dt });
+    }
+
+    #[allow(dead_code)] // part of the printed-counterexample API
+    pub fn finalize(&mut self, m: usize) {
+        self.step(Op::Finalize { m });
     }
 
     pub fn pause(&mut self, on: bool) {
@@ -854,7 +917,7 @@ impl Sim {
                     );
                 }
             }
-            Op::Advance { .. } | Op::Pause | Op::Unpause => {}
+            Op::Advance { .. } | Op::Pause | Op::Unpause | Op::Finalize { .. } => {}
         }
 
         // I9: completeness. Within every observable cap => must succeed.
@@ -1020,6 +1083,14 @@ impl Sim {
             }
             if !lean {
                 ops.push(Op::Close { m });
+            }
+            // Only where the treasury has something at stake. Lean finalizes
+            // one market: each one branches the search and sweeps.
+            if (!lean || m == 0)
+                && obs.exposures[m].0 > 0
+                && self.core().get_market(&(m as u64)).status == mc::MarketStatus::Open
+            {
+                ops.push(Op::Finalize { m });
             }
         }
         if self.created < if lean { 1 } else { MAX_CREATED } {

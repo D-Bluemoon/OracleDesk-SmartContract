@@ -5,7 +5,7 @@ use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
     vec,
     xdr::ToXdr,
-    Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
+    Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Val, Vec,
 };
 
 // See the comment on the equivalent `mod market_core` in
@@ -39,6 +39,8 @@ const SPEC_DOMAIN: &[u8] = b"oracledesk:resolution-spec";
 const SPEC_V2_VERSION: u32 = 2;
 
 pub mod correlation;
+pub mod mode;
+pub use mode::ModeState;
 
 const DAY_SECONDS: u64 = 86_400;
 const BUMP_THRESHOLD: u32 = 30 * 17_280;
@@ -197,6 +199,9 @@ pub const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 86_400;
 /// not add cross-contract reads to `deposit` or `request_withdraw`.
 pub const MAX_OPEN_MARKETS: u32 = 128;
 pub const MAX_REFRESH_BATCH: u32 = 10;
+/// Closed markets one `sweep_closed_markets` call settles (#351). With a full
+/// index, 10 exceed the transaction's memory and footprint limits.
+pub const MAX_SWEEP_BATCH: u32 = 5;
 pub const MAX_MIGRATE_BATCH: u32 = 16;
 pub const DEFAULT_MAX_MARK_AGE_LEDGERS: u32 = 17_280;
 /// Smallest `deposit` (10 USDC): keeps share prices away from dust rounding.
@@ -723,6 +728,7 @@ pub enum DataKey {
     AgentWindow(Address),
     AgentCount,
     AgentAt(u32),
+    AgentSlot(Address),
     PendingAgent(Address),
     ConfigDelay,
     PendingConfig,
@@ -833,6 +839,14 @@ pub enum DataKey {
     /// Part of `NetTotal` the backfill could not attribute to an indexed
     /// market. Stays counted in the caps.
     UnattributedNet,
+    // ── #351 finalized markets ─────────────────────────────────────────────
+    /// Instance total of sweep proceeds that were not this treasury's own
+    /// share (`i128`).
+    ProtocolWindfall,
+    /// Instance timestamp before which no indexed market can have been
+    /// finalized, so cached marks need no closure check. Only
+    /// `sweep_closed_markets` raises it.
+    NextClosable,
 }
 
 #[contracttype]
@@ -1013,8 +1027,8 @@ pub enum Error {
     NoPendingAdmin = 61,
     /// A proposed admin handover was not accepted within its `expires_at`.
     PendingAdminExpired = 62,
-    /// `agent_create_market_and_reveal` was given a malformed resolution
-    /// envelope or a rule outside the two primary modes (#64).
+    // `agent_create_market_and_reveal` was given a malformed resolution
+    // envelope or a rule outside the two primary modes (#64).
     InvalidResolution = 63,
     /// The vault epoch a deposit/redeem settles against is missing.
     TraceRequired = 64,
@@ -1031,30 +1045,30 @@ pub enum Error {
     StaleMarks = 75,
     MarkBatchTooLarge = 76,
     // A delayed admin op was executed before `executable_at`.
-    OpNotReady = 77,
+    OpNotReady = 93,
     // A delayed admin op was executed after `expires_at`.
-    OpExpired = 78,
+    OpExpired = 94,
     // `execute_op` / `cancel_op` found nothing pending for the kind.
-    NoPendingOp = 79,
+    NoPendingOp = 95,
     // A sell in `Unwinding` executed below the market's exit floor (#150).
-    BelowExitFloor = 80,
+    BelowExitFloor = 96,
     // Exit floor outside `1..=10_000` bps.
-    InvalidExitFloor = 81,
+    InvalidExitFloor = 97,
     // `deposit_token` named a token market-core does not allow (#151).
-    CollateralNotAllowed = 82,
+    CollateralNotAllowed = 98,
     /// The treasury is in `Mode::Emergency`: only settlement, claiming existing
     /// withdrawal tickets and `emergency_withdraw` are open (#272).
-    EmergencyMode = 83,
+    EmergencyMode = 99,
     /// `resume_agents`: the realized window PnL has not recovered above
     /// `-max_drawdown` (reset the window or wait for old losses to expire) (#272).
-    NotRecovered = 84,
+    NotRecovered = 100,
     /// The market's resolution spec was never revealed to its resolver, or a
     /// resolver accepted `register_spec_v2` and stored nothing (#273).
-    SpecNotRevealed = 86,
+    SpecNotRevealed = 101,
     /// The market's spec kind is not in `allowed_specs` (#273).
-    SpecKindNotAllowed = 87,
+    SpecKindNotAllowed = 102,
     /// The market is `Disputed`: finalization is frozen (#273).
-    MarketDisputed = 88,
+    MarketDisputed = 103,
     /// A signer proposal is pending and the policy blocks buys then (#273).
     ProposalOpen = 89,
     /// Past `close_time + RESOLUTION_GRACE_SECS`: the market can already be voided (#273).
@@ -1063,18 +1077,10 @@ pub enum Error {
     TooCloseToClose = 91,
     /// A call to the resolver failed (#273).
     ResolverCallFailed = 92,
-    // ── vault epochs (#256) ────────────────────────────────────────────────
-    /// A vault epoch is still inside its holding period.
-    HoldingPeriod = 93,
-    /// `close_epoch` before the epoch's lifetime has elapsed.
-    EpochNotReady = 94,
-    /// A settle reads an epoch that has not been closed.
-    EpochNotClosed = 95,
-    // ── migration (#321) ────────────────────────────────────────────────────
-    MigrationInProgress = 96,
-    MigrationNotReady = 97,
-    IncompatibleSuccessor = 98,
-    AlreadyMigrated = 99,
+    MigrationInProgress = 83,
+    MigrationNotReady = 84,
+    IncompatibleSuccessor = 85,
+    AlreadyMigrated = 86,
     /// The ticket predates #277 (no `TicketMeta`) and cannot be cancelled;
     /// it still drains and can be transferred.
     TicketNotCancellable = 100,
@@ -1092,17 +1098,16 @@ pub enum Error {
     /// `KnownCores` is full; retire a drained legacy core first.
     TooManyCores = 106,
     /// `sweep_retired` on a core that is not retired.
-    CoreNotRetired = 107,
-    // ── #366 Blend liquidity policy ──────────────────────────────────────
-    /// `set_liquidity_policy` given bands outside `low < target < high <= BPS`
-    /// or a non-positive failure window.
-    InvalidLiquidityPolicy = 108,
-    /// `rebalance_yield` within one ledger of the previous rebalance
-    /// (cool-down against same-ledger supply/recall ping-pong).
-    RebalanceCooldown = 109,
-    /// The yield venue is impaired: repeated short recalls stopped new
-    /// allocations until a full recall or admin `clear_impairment`.
-    VenueImpaired = 110,
+    CoreNotRetired = 88,
+    // Holding-period / epoch gates (renumbered past the published range).
+    HoldingPeriod = 104,
+    EpochNotReady = 105,
+    EpochNotClosed = 106,
+    /// `redeem` / `claim_pool_remainder` on a market that `finalize_market`
+    /// closed (#351); `settle_market` or `sweep_closed_markets` books it.
+    MarketClosedOut = 107,
+    AgentStillActive = 108,
+    AgentUsageLive = 109,
 }
 
 #[contractevent]
@@ -1121,6 +1126,15 @@ pub struct AdminTransferred {
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminTransferCancelled {}
+
+/// `accept_market_core_role` completed the authenticated wiring handshake
+/// with the active market-core (#357).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WiringAccepted {
+    #[topic]
+    pub core: Address,
+}
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1231,6 +1245,10 @@ pub struct AgentRemoved {
     #[topic]
     pub agent: Address,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSlotReclaimed { #[topic] pub agent: Address, pub slot: u32, pub moved: Option<Address> }
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1409,6 +1427,24 @@ pub struct MarketSettled {
     pub redeemed: i128,
     pub lp_claimed: i128,
     pub settled_by: Address,
+}
+
+/// #351: what a `finalize_market` sweep paid this treasury. `own_share` is
+/// booked into the market's PnL; `windfall` (others' forfeits, dust, fees)
+/// is not.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalizeWindfallBooked {
+    #[topic]
+    pub market_id: u64,
+    pub own_share: i128,
+    pub windfall: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosedMarketsSwept {
+    pub count: u32,
 }
 
 #[contractevent]
@@ -1667,8 +1703,10 @@ impl Treasury {
     ) {
         #[cfg(feature = "local-short-windows")]
         {
-            let standalone =
-                env.crypto().sha256(&Bytes::from_slice(&env, b"Standalone Network ; February 2017"));
+            let standalone = env.crypto().sha256(&Bytes::from_slice(
+                &env,
+                b"Standalone Network ; February 2017",
+            ));
             if env.ledger().network_id() != standalone.to_bytes() {
                 panic_with_error!(&env, Error::InvalidConfig);
             }
@@ -1706,6 +1744,7 @@ impl Treasury {
         storage.set(&DataKey::StaleLpCount, &0u32);
         storage.set(&DataKey::OldestLpRefresh, &env.ledger().sequence());
         storage.set(&DataKey::MarksMigrated, &true);
+        storage.set(&DataKey::NextClosable, &u64::MAX);
         storage.set(&DataKey::PricePolicy, &DEFAULT_PRICE_POLICY);
         storage.set(
             &DataKey::UsageWindow,
@@ -1924,6 +1963,116 @@ impl Treasury {
         Ok(())
     }
 
+    // ----- admin handover (ADR 0007) -------------------------------------------
+
+    /// Starts a two-step handover of the admin role. Overwrites any pending
+    /// proposal. The new admin must call `accept_admin` itself, so a typo
+    /// cannot hand control to an address nobody holds.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let current: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if new_admin == current {
+            return Err(Error::InvalidConfig);
+        }
+        let expires_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(ADMIN_PROPOSAL_TTL_SECS)
+            .ok_or(Error::InvalidConfig)?;
+        let storage = env.storage().instance();
+        storage.set(
+            &DataKey::PendingAdmin,
+            &PendingAdmin {
+                address: new_admin.clone(),
+                expires_at,
+            },
+        );
+        storage.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        AdminTransferProposed { new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Completes a handover. Only the proposed address signs; the outgoing
+    /// admin is not asked. Fails with `PendingAdminExpired` once
+    /// `expires_at <= now` (ADR 0007).
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let pending = Self::load_pending(&env).ok_or(Error::NoPendingAdmin)?;
+        if pending.expires_at <= env.ledger().timestamp() {
+            return Err(Error::PendingAdminExpired);
+        }
+        pending.address.require_auth();
+        let storage = env.storage().instance();
+        let old: Address = storage.get(&DataKey::Admin).ok_or(Error::NotInitialized)?;
+        storage.set(&DataKey::Admin, &pending.address);
+        storage.remove(&DataKey::PendingAdmin);
+        storage.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        AdminTransferred {
+            old,
+            new: pending.address,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Clears a pending handover, expired or not.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::load_pending(&env).is_none() {
+            return Err(Error::NoPendingAdmin);
+        }
+        let storage = env.storage().instance();
+        storage.remove(&DataKey::PendingAdmin);
+        storage.extend_ttl(BUMP_THRESHOLD, BUMP_TO);
+        AdminTransferCancelled {}.publish(&env);
+        Ok(())
+    }
+
+    pub fn admin(env: Env) -> Result<Address, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)
+    }
+
+    /// The pending handover, if any. An expired proposal stays readable until
+    /// it is accepted (which fails) or cancelled.
+    pub fn pending_admin(env: Env) -> Option<PendingAdmin> {
+        Self::load_pending(&env)
+    }
+
+    // ----- market-core wiring (#61, #357) -----------------------------------------
+
+    /// The active market-core. A pure read: market-core calls it from
+    /// `accept_treasury` to check that this treasury points back at it.
+    pub fn market_core(env: Env) -> Result<Address, Error> {
+        Ok(Self::load_global(&env)?.market_core)
+    }
+
+    /// Accepts the active market-core's pending `propose_treasury`, completing
+    /// the authenticated wiring handshake. Admin-only, so nobody else can
+    /// complete a handshake the operator has not finished configuring.
+    ///
+    /// The core switch order is: `propose_config(new core)`, wait
+    /// `config_delay`, `execute_config` (marks the old core legacy),
+    /// `new_core.propose_treasury(treasury)`, then this call.
+    ///
+    /// A legacy or retired core is refused: its namespaced exposure keys
+    /// would otherwise alias the accounting of the core that replaced it.
+    pub fn accept_market_core_role(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let core = Self::load_global(&env)?.market_core;
+        if Self::is_legacy_core(&env, &core) || Self::core_state(&env, &core).retired {
+            return Err(Error::LegacyCoreUnknown);
+        }
+        core_call(MarketCoreWiringClient::new(&env, &core).try_accept_treasury())?;
+        WiringAccepted { core }.publish(&env);
+        Ok(())
+    }
+
     // ----- agent registry ------------------------------------------------------
     // Every agent entrypoint names its acting agent, which must sign, be
     // active and hold the entrypoint's role. Changes that only narrow an
@@ -1952,9 +2101,7 @@ impl Treasury {
                 if env.storage().persistent().has(&key) {
                     return Err(Error::ProposalPending);
                 }
-                if current.is_none() && Self::agent_count(env.clone()) >= MAX_AGENTS {
-                    return Err(Error::InvalidConfig);
-                }
+                if Self::slot_of(&env, &agent).is_none() && Self::agent_count(env.clone()) >= MAX_AGENTS { return Err(Error::InvalidConfig); }
                 let executable_at = Self::unlock_time(&env)?;
                 let pending = PendingAgent {
                     policy,
@@ -2017,6 +2164,35 @@ impl Treasury {
         Self::put_persistent(&env, &DataKey::Agent(agent.clone()), &policy);
         Self::ensure_settler(&env)?;
         AgentRemoved { agent }.publish(&env);
+        Ok(())
+    }
+
+    /// Frees the enumeration slot of an inactive agent with no live usage.
+    pub fn reclaim_agent_slot(env: Env, agent: Address) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::get_agent(env.clone(), agent.clone()).ok_or(Error::InvalidConfig)?.active { return Err(Error::AgentStillActive); }
+        let p = env.storage().persistent();
+        if p.has(&DataKey::PendingAgent(agent.clone())) || p.has(&DataKey::PendingDataBudget(agent.clone())) { return Err(Error::ProposalPending); }
+        let now_hour = env.ledger().timestamp() / BUCKET_SECONDS;
+        let mut w = Self::load_agent_window(&env, &agent);
+        Self::advance(&mut w, now_hour);
+        let data_sum = p.get::<_, UsageWindow>(&DataKey::DataBudgetWindow(agent.clone()))
+            .map(|mut dw| { Self::advance(&mut dw, now_hour); Self::window_sum(&dw) }).transpose()?.unwrap_or(0);
+        if Self::window_sum(&w)? != 0 || data_sum != 0 { return Err(Error::AgentUsageLive); }
+        let slot = Self::slot_of(&env, &agent).ok_or(Error::InvalidConfig)?;
+        let last = Self::agent_count(env.clone()) - 1;
+        let moved = if slot != last {
+            let tail: Address = p.get(&DataKey::AgentAt(last)).ok_or(Error::NotInitialized)?;
+            Self::put_persistent(&env, &DataKey::AgentAt(slot), &tail);
+            Self::put_persistent(&env, &DataKey::AgentSlot(tail.clone()), &slot);
+            Some(tail)
+        } else { None };
+        p.remove(&DataKey::AgentAt(last));
+        p.remove(&DataKey::AgentSlot(agent.clone()));
+        p.remove(&DataKey::AgentWindow(agent.clone()));
+        env.storage().instance().set(&DataKey::AgentCount, &last);
+        Self::ensure_settler(&env)?;
+        AgentSlotReclaimed { agent, slot, moved }.publish(&env);
         Ok(())
     }
 
@@ -2180,7 +2356,7 @@ impl Treasury {
             .get(&DataKey::PendingAgent(agent))
     }
 
-    /// Agents ever registered (removed ones included).
+    /// Agents currently enumerated (removed agents keep their slot until `reclaim_agent_slot`).
     pub fn agent_count(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -2253,7 +2429,8 @@ impl Treasury {
     /// stay where they are (recover them with `legacy_redeem` /
     /// `legacy_claim_pool_remainder`), and exposure for the new core is kept
     /// under keys namespaced by core so market ids cannot collide. The new
-    /// core must be pointed at this treasury with its own `set_treasury`.
+    /// core is then wired with `new_core.propose_treasury(treasury)` followed
+    /// by this treasury's `accept_market_core_role`.
     pub fn execute_config(env: Env) -> Result<(), Error> {
         let pending: PendingConfig = env
             .storage()
@@ -2670,7 +2847,11 @@ impl Treasury {
         if Self::shares_of(env.clone(), owner.clone()) < shares {
             return Err(Error::InsufficientShares);
         }
-        let current_epoch: u64 = env.storage().instance().get(&DataKey::CurrentEpoch).unwrap_or(0);
+        let current_epoch: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentEpoch)
+            .unwrap_or(0);
         let last_mint: u64 = env
             .storage()
             .persistent()
@@ -2742,7 +2923,11 @@ impl Treasury {
     /// next epoch. The NAV is snapshotted once and reused for every request
     /// in the epoch.
     pub fn close_epoch(env: Env) -> Result<u64, Error> {
-        let current: u64 = env.storage().instance().get(&DataKey::CurrentEpoch).unwrap_or(0);
+        let current: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentEpoch)
+            .unwrap_or(0);
         let mut epoch: Epoch = env
             .storage()
             .instance()
@@ -2761,7 +2946,9 @@ impl Treasury {
         epoch.nav = nav;
         epoch.supply = supply;
         epoch.closed = true;
-        env.storage().instance().set(&DataKey::Epoch(current), &epoch);
+        env.storage()
+            .instance()
+            .set(&DataKey::Epoch(current), &epoch);
 
         let next = current + 1;
         env.storage().instance().set(&DataKey::CurrentEpoch, &next);
@@ -2792,9 +2979,15 @@ impl Treasury {
         if !epoch.closed {
             return Err(Error::EpochNotClosed);
         }
-        env.storage().persistent().remove(&DataKey::PendingDeposit(owner.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingDeposit(owner.clone()));
         let shares = Self::mint_shares(&env, &owner, pending.amount, epoch.nav)?;
-        let total: i128 = env.storage().instance().get(&DataKey::PendingDepositTotal).unwrap_or(0);
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDepositTotal)
+            .unwrap_or(0);
         env.storage().instance().set(
             &DataKey::PendingDepositTotal,
             &total.saturating_sub(pending.amount).max(0),
@@ -2816,7 +3009,9 @@ impl Treasury {
         if !epoch.closed {
             return Err(Error::EpochNotClosed);
         }
-        env.storage().persistent().remove(&DataKey::PendingRedeem(owner.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingRedeem(owner.clone()));
         let assets = assets_for_shares(pending.shares, epoch.nav, epoch.supply)
             .ok_or(Error::InvalidAmount)?;
         Self::burn_shares(&env, &owner, pending.shares)?;
@@ -2828,11 +3023,15 @@ impl Treasury {
     }
 
     pub fn pending_deposit(env: Env, owner: Address) -> Option<PendingDeposit> {
-        env.storage().persistent().get(&DataKey::PendingDeposit(owner))
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingDeposit(owner))
     }
 
     pub fn pending_redeem(env: Env, owner: Address) -> Option<PendingRedeem> {
-        env.storage().persistent().get(&DataKey::PendingRedeem(owner))
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingRedeem(owner))
     }
 
     /// Pays the ticket at the head of the queue as far as idle collateral
@@ -2912,8 +3111,9 @@ impl Treasury {
         let nav = Self::compute_nav(&env, &global)?;
         let supply = Self::supply(&env);
         let at_nav = shares_for_deposit(remaining, nav, supply).ok_or(Error::InvalidAmount)?;
-        let capped = price_math::mul_div_floor(meta.shares_burned, remaining, meta.assets_at_request)
-            .ok_or(Error::InvalidAmount)?;
+        let capped =
+            price_math::mul_div_floor(meta.shares_burned, remaining, meta.assets_at_request)
+                .ok_or(Error::InvalidAmount)?;
         let shares = Self::credit_shares(&env, &owner, at_nav.min(capped))?;
         // 3. Repair the head if this was it.
         if ticket_id == Self::queue_head(&env) {
@@ -2930,7 +3130,12 @@ impl Treasury {
     }
 
     /// Moves `ticket_id` (and its cancellation right) from `from` to `to`.
-    pub fn transfer_ticket(env: Env, from: Address, to: Address, ticket_id: u64) -> Result<(), Error> {
+    pub fn transfer_ticket(
+        env: Env,
+        from: Address,
+        to: Address,
+        ticket_id: u64,
+    ) -> Result<(), Error> {
         from.require_auth();
         let key = DataKey::Ticket(ticket_id);
         let mut ticket: WithdrawTicket = env
@@ -2943,7 +3148,11 @@ impl Treasury {
         }
         ticket.owner = to.clone();
         Self::put_persistent(&env, &key, &ticket);
-        if env.storage().persistent().has(&DataKey::TicketMeta(ticket_id)) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::TicketMeta(ticket_id))
+        {
             Self::bump_persistent(&env, &DataKey::TicketMeta(ticket_id));
         }
         TicketTransferred {
@@ -3535,7 +3744,7 @@ impl Treasury {
     pub fn redeem(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
-        Self::settle_redeem(&env, &global.market_core, market_id)
+        Self::redeem_and_drain(&env, &global.market_core, market_id)
     }
 
     /// Claims the LP pool remainder for a market the treasury created
@@ -3556,7 +3765,7 @@ impl Treasury {
     ) -> Result<i128, Error> {
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::require_legacy(&env, &core)?;
-        Self::settle_redeem(&env, &core, market_id)
+        Self::redeem_and_drain(&env, &core, market_id)
     }
 
     /// `claim_pool_remainder` against a legacy market-core.
@@ -3578,6 +3787,11 @@ impl Treasury {
     /// single aggregated token transfer at the end amortizes fixed per-call
     /// costs, keeping the treasury inside the per-transaction resource limits
     /// even when it holds positions in many markets. (`ROLE_SETTLE`.)
+    /// Maximum number of markets accepted per treasury batch settlement call (#356).
+    pub fn max_batch(_env: Env) -> u32 {
+        32
+    }
+
     pub fn redeem_many(
         env: Env,
         agent: Address,
@@ -3585,15 +3799,18 @@ impl Treasury {
     ) -> Result<BatchResult, Error> {
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
+        if market_ids.len() > Self::max_batch(env.clone()) {
+            return Err(Error::InvalidAmount);
+        }
         let treasury_addr = env.current_contract_address();
         let result = MarketCoreClient::new(&env, &global.market_core)
             .redeem_many(&treasury_addr, &market_ids);
-        Self::apply_batch_result(&env, &global.market_core, &result)?;
+        Self::apply_batch_result(&env, &global.market_core, &result, true)?;
         Self::drain_after_proceeds(&env);
         Ok(result)
     }
 
-    /// Claims the LP pool remainders of up to `MAX_BATCH` treasury-created
+    /// Claims the LP pool remainders of up to `max_batch()` treasury-created
     /// markets in one call, delegating to market-core's `claim_pool_remainders`
     /// (skips, never aborts on, markets the treasury did not create, markets
     /// not settled, or markets already claimed — see `redeem_many` for the
@@ -3605,10 +3822,13 @@ impl Treasury {
     ) -> Result<BatchResult, Error> {
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
+        if market_ids.len() > Self::max_batch(env.clone()) {
+            return Err(Error::InvalidAmount);
+        }
         let treasury_addr = env.current_contract_address();
         let result = MarketCoreClient::new(&env, &global.market_core)
             .claim_pool_remainders(&treasury_addr, &market_ids);
-        Self::apply_batch_result(&env, &global.market_core, &result)?;
+        Self::apply_batch_result(&env, &global.market_core, &result, false)?;
         Self::drain_after_proceeds(&env);
         Ok(result)
     }
@@ -3622,7 +3842,10 @@ impl Treasury {
         let amount = core_call(
             MarketCoreClient::new(&env, &global.market_core).try_claim_lp_fees(&market_id),
         )?;
-        Self::record_return(&env, &global.market_core, market_id, amount)?;
+        if amount > 0 {
+            Self::record_return(&env, &global.market_core, market_id, amount)?;
+            Self::record_proceeds(&env, &global.market_core, market_id, amount)?;
+        }
         Ok(amount)
     }
 
@@ -3660,8 +3883,8 @@ impl Treasury {
     /// current one or a legacy core this treasury was switched away from.
     /// Restricted to known cores because it calls into `core`. A market that
     /// market-core already finalized (`RedemptionClosed`) has nothing left
-    /// to collect, so its exposure is closed and its index entry removed;
-    /// otherwise a finalized legacy market would block retirement forever.
+    /// to collect: the share the sweep already paid this treasury is booked,
+    /// its exposure is closed and its index entry removed (#351).
     pub fn settle_market_on(
         env: Env,
         caller: Address,
@@ -3692,14 +3915,15 @@ impl Treasury {
         }
         let client = MarketCoreClient::new(env, core);
         let treasury_addr = env.current_contract_address();
-        let mut finalized = false;
 
         let redeemed = match client.try_redeem(&treasury_addr, &market_id) {
             Ok(Ok(p)) => p,
             Err(Ok(MarketCoreError::NothingToRedeem)) => 0,
             Err(Ok(MarketCoreError::RedemptionClosed)) => {
-                finalized = true;
-                0
+                let (redeemed, lp_claimed) = Self::settle_closed(env, core, market_id)?;
+                return Ok(Self::finish_settlement(
+                    env, caller, market_id, redeemed, lp_claimed,
+                ));
             }
             Err(Ok(MarketCoreError::NotFinal)) => {
                 return Err(Error::MarketNotFinal);
@@ -3711,18 +3935,14 @@ impl Treasury {
             Self::record_proceeds(env, core, market_id, redeemed)?;
         }
 
-        let m = client.get_market(&market_id);
+        let m = core_call(client.try_get_market(&market_id))?;
         if matches!(m.status, MarketStatus::Open) {
             return Err(Error::MarketNotFinal);
         }
-        let lp_claimed = if !finalized && m.creator == treasury_addr && !m.lp_claimed {
+        let lp_claimed = if m.creator == treasury_addr && !m.lp_claimed {
             let p = match client.try_claim_pool_remainder(&market_id) {
                 Ok(Ok(val)) => val,
                 Err(Ok(MarketCoreError::AlreadyClaimed)) => 0,
-                Err(Ok(MarketCoreError::RedemptionClosed)) => {
-                    finalized = true;
-                    0
-                }
                 Err(Ok(MarketCoreError::NotFinal)) => {
                     return Err(Error::MarketNotFinal);
                 }
@@ -3746,44 +3966,76 @@ impl Treasury {
             .checked_add(lp_claimed)
             .ok_or(Error::InvalidAmount)?;
 
-        if finalized {
-            // `finalize_market` swept the residual collateral away but left
-            // `Position` entries behind: nothing more can ever be collected.
+        let pos = client.get_position(&market_id, &treasury_addr);
+        let m_after = client.get_market(&market_id);
+        let lp_settled = m_after.creator != treasury_addr || m_after.lp_claimed;
+        if pos.yes == 0 && pos.no == 0 && lp_settled {
             r.settled = true;
             Self::close_market_exposure(env, core, market_id);
-            Self::save_realized(env, core, market_id, &r);
-            Self::index_remove(env, core, market_id)?;
-            Self::realize_finalized(env, core, market_id)?;
-        } else {
-            let pos = client.get_position(&market_id, &treasury_addr);
-            let m_after = client.get_market(&market_id);
-            let lp_settled = m_after.creator != treasury_addr || m_after.lp_claimed;
-            if pos.yes == 0 && pos.no == 0 && lp_settled {
-                r.settled = true;
-                Self::close_market_exposure(env, core, market_id);
-            }
-            Self::save_realized(env, core, market_id, &r);
-            Self::prune_if_settled(env, core, market_id)?;
-            if r.settled {
-                Self::try_realize(env, core, market_id)?;
-            }
         }
+        Self::save_realized(env, core, market_id, &r);
+        Self::prune_if_settled(env, core, market_id)?;
+        if r.settled {
+            Self::realize_pnl(env, core, market_id)?;
+        }
+        Ok(Self::finish_settlement(
+            env, caller, market_id, redeemed, lp_claimed,
+        ))
+    }
+
+    fn finish_settlement(
+        env: &Env,
+        settled_by: Address,
+        market_id: u64,
+        redeemed: i128,
+        lp_claimed: i128,
+    ) -> SettlementReport {
         // Proceeds are in idle now: pay the withdrawal queue (#277).
         Self::drain_after_proceeds(env);
-
         MarketSettled {
             market_id,
             redeemed,
             lp_claimed,
-            settled_by: caller,
+            settled_by,
         }
         .publish(env);
-
-        Ok(SettlementReport {
+        SettlementReport {
             redeemed,
             lp_claimed,
             already_settled: false,
-        })
+        }
+    }
+
+    /// Settles up to `MAX_SWEEP_BATCH` indexed markets that `finalize_market`
+    /// closed, freeing their slots (#351). Permissionless; call again while
+    /// it returns `MAX_SWEEP_BATCH`.
+    pub fn sweep_closed_markets(env: Env) -> Result<u32, Error> {
+        let mut count = 0u32;
+        let mut next = u64::MAX;
+        for (entry, deadline) in Self::close_deadlines(&env)?.iter() {
+            if deadline > 0 {
+                next = next.min(deadline);
+            } else if count < MAX_SWEEP_BATCH {
+                Self::settle_closed_batched(&env, &entry.core, entry.market_id)?;
+                count += 1;
+            } else {
+                next = 0; // closed markets remain: NAV must keep checking
+            }
+        }
+        env.storage().instance().set(&DataKey::NextClosable, &next);
+        if count > 0 {
+            Self::drain_after_proceeds(&env);
+            ClosedMarketsSwept { count }.publish(&env);
+        }
+        Ok(count)
+    }
+
+    /// Total finalize-sweep proceeds that were not this treasury's own share.
+    pub fn protocol_windfall(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ProtocolWindfall)
+            .unwrap_or(0)
     }
 
     // ----- core retirement (#320) -------------------------------------------
@@ -4056,16 +4308,23 @@ impl Treasury {
     ) -> Result<(), Error> {
         Self::require_admin(&env)?;
         Self::validate_drawdown_config(max_drawdown, window_days)?;
+        let prev_window = env
+            .storage()
+            .instance()
+            .get::<_, DrawdownConfig>(&DataKey::DrawdownCfg)
+            .map(|c| c.window_days);
         let cfg = DrawdownConfig {
             max_drawdown,
             window_days,
         };
         env.storage().instance().set(&DataKey::DrawdownCfg, &cfg);
-        let head_day = env.ledger().timestamp() / DAY_SECONDS;
-        env.storage().instance().set(
-            &DataKey::PnlDays,
-            &Self::empty_pnl_days(&env, head_day, window_days),
-        );
+        if prev_window != Some(window_days) || !env.storage().instance().has(&DataKey::PnlDays) {
+            let head_day = env.ledger().timestamp() / DAY_SECONDS;
+            env.storage().instance().set(
+                &DataKey::PnlDays,
+                &Self::empty_pnl_days(&env, head_day, window_days),
+            );
+        }
         Ok(())
     }
 
@@ -4547,7 +4806,6 @@ impl Treasury {
         Ok(())
     }
 
-
     pub fn migrate_idle(env: Env) -> Result<(), Error> {
         Self::require_admin(&env)?;
         let mut state: MigrationState = env
@@ -4857,6 +5115,18 @@ impl Treasury {
             .ok_or(Error::InvalidConfig)
     }
 
+    fn load_pending(env: &Env) -> Option<PendingAdmin> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// True once `execute_config` has switched away from `core`.
+    fn is_legacy_core(env: &Env, core: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::LegacyCore(core.clone()))
+            .unwrap_or(false)
+    }
+
     fn require_legacy(env: &Env, core: &Address) -> Result<(), Error> {
         let known: bool = env
             .storage()
@@ -4922,16 +5192,26 @@ impl Treasury {
         }
     }
 
+    /// Slot of `agent` in `AgentAt`, if enumerated (backfills legacy entries).
+    fn slot_of(env: &Env, agent: &Address) -> Option<u32> {
+        if let Some(i) = env.storage().persistent().get::<_, u32>(&DataKey::AgentSlot(agent.clone())) { return Some(i); }
+        for i in 0..Self::agent_count(env.clone()) {
+            if Self::agent_at(env.clone(), i).as_ref() == Some(agent) { Self::put_persistent(env, &DataKey::AgentSlot(agent.clone()), &i); return Some(i); }
+        }
+        None
+    }
+
     /// Stores `policy`, enumerating `agent` on first registration (bounded
     /// by `MAX_AGENTS`; re-adding an agent never counts twice).
     fn write_agent(env: &Env, agent: &Address, policy: &AgentPolicy) -> Result<(), Error> {
         let key = DataKey::Agent(agent.clone());
-        if !env.storage().persistent().has(&key) {
+        if Self::slot_of(env, agent).is_none() {
             let count = Self::agent_count(env.clone());
             if count >= MAX_AGENTS {
                 return Err(Error::InvalidConfig);
             }
             Self::put_persistent(env, &DataKey::AgentAt(count), agent);
+            Self::put_persistent(env, &DataKey::AgentSlot(agent.clone()), &count);
             env.storage()
                 .instance()
                 .set(&DataKey::AgentCount, &(count + 1));
@@ -5277,6 +5557,7 @@ impl Treasury {
             Err(Ok(MarketCoreError::NotFinal)) => {
                 return Err(Error::MarketNotFinal);
             }
+            Err(Ok(MarketCoreError::RedemptionClosed)) => return Err(Error::MarketClosedOut),
             Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
         };
         if payout > 0 {
@@ -5298,7 +5579,7 @@ impl Treasury {
         Self::save_realized(env, core, market_id, &r);
         Self::prune_if_settled(env, core, market_id)?;
         if r.settled {
-            Self::try_realize(env, core, market_id)?;
+            Self::realize_pnl(env, core, market_id)?;
         }
         Ok(payout)
     }
@@ -5311,6 +5592,7 @@ impl Treasury {
             Err(Ok(MarketCoreError::NotFinal)) => {
                 return Err(Error::MarketNotFinal);
             }
+            Err(Ok(MarketCoreError::RedemptionClosed)) => return Err(Error::MarketClosedOut),
             Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
         };
         if payout > 0 {
@@ -5333,21 +5615,21 @@ impl Treasury {
         Self::save_realized(env, core, market_id, &r);
         Self::prune_if_settled(env, core, market_id)?;
         if r.settled {
-            Self::try_realize(env, core, market_id)?;
+            Self::realize_pnl(env, core, market_id)?;
         }
         Ok(payout)
     }
 
     /// `redeem` / `legacy_redeem`: the payout lands in idle, so queued
     /// withdrawals are paid in the same transaction (#277).
-    fn settle_redeem(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
+    fn redeem_and_drain(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
         let payout = Self::do_redeem(env, core, market_id)?;
         Self::drain_after_proceeds(env);
         Ok(payout)
     }
 
     /// `claim_pool_remainder` / `legacy_claim_pool_remainder`; drains like
-    /// `settle_redeem`.
+    /// `redeem_and_drain`.
     fn settle_claim(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
         let payout = Self::do_claim(env, core, market_id)?;
         Self::drain_after_proceeds(env);
@@ -5641,6 +5923,190 @@ impl Treasury {
         Ok(())
     }
 
+    // ----- finalized markets (#351) --------------------------------------------------
+
+    /// Earliest time `finalize_market` could close the market, 0 once it has.
+    /// Markets without a `SettleState` (or on a core that predates it) can
+    /// never be closed.
+    fn close_deadline(env: &Env, core: &Address, market_id: u64) -> u64 {
+        match MarketCoreClient::new(env, core).try_settle_state(&market_id) {
+            Ok(Ok(s)) if s.closed => 0,
+            Ok(Ok(s)) if s.finalized_at > 0 => s.finalized_at.saturating_add(s.horizon_secs),
+            Ok(Ok(s)) => env.ledger().timestamp().saturating_add(s.horizon_secs),
+            _ => u64::MAX,
+        }
+    }
+
+    /// `close_deadline` of every indexed market with one call per core: a
+    /// call costs over 1 MB of the transaction's memory, so a call per market
+    /// would not fit a full index.
+    fn close_deadlines(env: &Env) -> Result<Vec<(OpenMarket, u64)>, Error> {
+        let mut by_core: Map<Address, Vec<u64>> = Map::new(env);
+        for i in 0..Self::open_count(env) {
+            let entry: OpenMarket = env
+                .storage()
+                .persistent()
+                .get(&DataKey::OpenMarketAt(i))
+                .ok_or(Error::NotInitialized)?;
+            let mut ids = by_core
+                .get(entry.core.clone())
+                .unwrap_or_else(|| Vec::new(env));
+            ids.push_back(entry.market_id);
+            by_core.set(entry.core, ids);
+        }
+        let mut out = Vec::new(env);
+        for (core, ids) in by_core.iter() {
+            let batch = MarketCoreClient::new(env, &core).try_close_deadlines(&ids);
+            for (i, market_id) in ids.iter().enumerate() {
+                let deadline = match &batch {
+                    Ok(Ok(d)) => d.get(i as u32).ok_or(Error::MarketCoreError)?,
+                    // A core that predates the batch view.
+                    _ => Self::close_deadline(env, &core, market_id),
+                };
+                out.push_back((
+                    OpenMarket {
+                        core: core.clone(),
+                        market_id,
+                    },
+                    deadline,
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn next_closable(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::NextClosable)
+            .unwrap_or(0)
+    }
+
+    /// Whether market-core closed the market. Free for a marked market until
+    /// `NextClosable`, which is a lower bound for all of them.
+    fn is_closed(env: &Env, core: &Address, market_id: u64) -> bool {
+        let marked = env
+            .storage()
+            .persistent()
+            .has(&Self::mark_key(core, market_id));
+        if marked && env.ledger().timestamp() < Self::next_closable(env) {
+            return false;
+        }
+        Self::close_deadline(env, core, market_id) == 0
+    }
+
+    /// Terminal settlement of a market `finalize_market` closed. The sweep
+    /// already paid this treasury whatever it was owed, so nothing moves
+    /// here: the own share goes to the market's PnL, the rest of what
+    /// arrived to the windfall counter, and the index slot is freed.
+    ///
+    /// The holdings come from the mark: it is rewritten on every position
+    /// change, whereas market-core reads closed positions as zero and lets
+    /// anyone purge them. Only legs whose recipient is this treasury count.
+    /// Without a receipt (closed before market-core stored them) nothing can
+    /// be attributed, so nothing is booked. Idempotent through
+    /// `Realized::settled`. Returns `(position, lp)` shares.
+    fn settle_closed(env: &Env, core: &Address, market_id: u64) -> Result<(i128, i128), Error> {
+        let shares = Self::settle_closed_batched(env, core, market_id)?;
+        Self::recompute_mark_age(env);
+        Ok(shares)
+    }
+
+    /// `settle_closed` for a loop; see `index_unlink`.
+    fn settle_closed_batched(
+        env: &Env,
+        core: &Address,
+        market_id: u64,
+    ) -> Result<(i128, i128), Error> {
+        let mut r = Self::load_realized(env, core, market_id);
+        let (mut own_position, mut own_lp) = (0i128, 0i128);
+        let mark = Self::audit_mark(env.clone(), core.clone(), market_id);
+        // Before any bookkeeping, so that does not refresh the mark.
+        Self::index_unlink(env, core, market_id)?;
+        if !r.settled {
+            let me = env.current_contract_address();
+            let receipt = MarketCoreClient::new(env, core).try_finalize_receipt(&market_id);
+            if let Ok(Ok(Some(receipt))) = receipt {
+                let (yes, no, lp) = mark
+                    .map(|m| (m.pos_yes, m.pos_no, m.lp))
+                    .unwrap_or((0, 0, false));
+                let mut arrived = 0i128;
+                let mut add = |amount: i128| -> Result<(), Error> {
+                    arrived = arrived.checked_add(amount).ok_or(Error::InvalidAmount)?;
+                    Ok(())
+                };
+                if receipt.protocol_recipient == me {
+                    add(receipt.protocol_fees)?;
+                }
+                if receipt.residual_recipient == me {
+                    add(receipt.unclaimed_user)?;
+                    add(receipt.dust)?;
+                    own_position =
+                        Self::settle_value(&receipt.status, yes, no).min(receipt.unclaimed_user);
+                }
+                if receipt.lp_recipient == me {
+                    add(receipt.lp_claim)?;
+                    add(receipt.lp_fees)?;
+                    if lp {
+                        own_lp = receipt.lp_claim;
+                    }
+                }
+                let own = own_position
+                    .checked_add(own_lp)
+                    .ok_or(Error::InvalidAmount)?;
+                let windfall = arrived.checked_sub(own).ok_or(Error::InvalidAmount)?;
+                Self::record_return(env, core, market_id, own)?;
+                Self::record_proceeds(env, core, market_id, own)?;
+                let total = Self::protocol_windfall(env.clone())
+                    .checked_add(windfall)
+                    .ok_or(Error::InvalidAmount)?;
+                env.storage()
+                    .instance()
+                    .set(&DataKey::ProtocolWindfall, &total);
+                FinalizeWindfallBooked {
+                    market_id,
+                    own_share: own,
+                    windfall,
+                }
+                .publish(env);
+            }
+            r.position_proceeds = r
+                .position_proceeds
+                .checked_add(own_position)
+                .ok_or(Error::InvalidAmount)?;
+            r.lp_proceeds = r
+                .lp_proceeds
+                .checked_add(own_lp)
+                .ok_or(Error::InvalidAmount)?;
+            r.settled = true;
+            Self::save_realized(env, core, market_id, &r);
+        }
+        Self::close_market_exposure(env, core, market_id);
+        Self::realize_pnl(env, core, market_id)?;
+        Ok((own_position, own_lp))
+    }
+
+    /// Cached mark value still counted for markets that have been finalized
+    /// since: their collateral is in idle already. One instance read until
+    /// the first indexed market can possibly have been closed.
+    fn closed_marks(env: &Env) -> Result<i128, Error> {
+        if env.ledger().timestamp() < Self::next_closable(env) {
+            return Ok(0);
+        }
+        let mut total = 0i128;
+        for (entry, deadline) in Self::close_deadlines(env)?.iter() {
+            if deadline > 0 {
+                continue;
+            }
+            if let Some(mark) = Self::audit_mark(env.clone(), entry.core, entry.market_id) {
+                total = total
+                    .checked_add(mark.contribution)
+                    .ok_or(Error::InvalidAmount)?;
+            }
+        }
+        Ok(total)
+    }
+
     // ----- valuation ---------------------------------------------------------------
 
     /// `(floor, spot, mark)` value of the treasury's holdings in one market.
@@ -5652,7 +6118,13 @@ impl Treasury {
         let treasury_addr = env.current_contract_address();
         let client = MarketCoreClient::new(env, core);
         let market = core_call(client.try_get_market(&market_id))?;
-        let position = core_call(client.try_get_position(&market_id, &treasury_addr))?;
+        let mut position = core_call(client.try_get_position(&market_id, &treasury_addr))?;
+        if market.status != MarketStatus::Open && Self::is_closed(env, core, market_id) {
+            // #351: `finalize_market` paid everything out. Older cores keep
+            // reporting the stale position, so do not rely on it being zero.
+            position.yes = 0;
+            position.no = 0;
+        }
         let lp = market.creator == treasury_addr && !market.lp_claimed;
         let (lp_yes, lp_no) = if lp {
             (market.reserve_yes, market.reserve_no)
@@ -5703,7 +6175,7 @@ impl Treasury {
 
     fn compute_nav(env: &Env, global: &GlobalConfig) -> Result<i128, Error> {
         let holdings = if Self::marks_migrated(env) {
-            Self::nav_holdings(env)
+            Self::nav_holdings(env).saturating_sub(Self::closed_marks(env)?)
         } else {
             let mut total: i128 = 0;
             for i in 0..Self::open_count(env) {
@@ -5732,9 +6204,11 @@ impl Treasury {
         } else {
             0
         };
+        let yield_val = Self::yield_value(env).max(0);
         Ok(Self::idle(env, global)
             .checked_add(holdings)
             .and_then(|v| v.checked_add(carried))
+            .and_then(|v| v.checked_add(yield_val))
             .ok_or(Error::InvalidAmount)?
             .saturating_sub(Self::reserved(env))
             .max(0))
@@ -5848,18 +6322,61 @@ impl Treasury {
     }
 
     fn refresh_mark_for(env: &Env, core: &Address, market_id: u64) -> Result<MarkRecord, Error> {
-        let (_, _, mark) = Self::holdings_value(env, core, market_id)?;
+        let (_, _, mut mark) = Self::holdings_value(env, core, market_id)?;
+        match Self::audit_mark(env.clone(), core.clone(), market_id) {
+            // #351: worth nothing any more, but `settle_closed` still needs
+            // the holdings the sweep was paid for, so keep the last ones.
+            Some(last) => {
+                if mark.status_final && Self::is_closed(env, core, market_id) {
+                    mark.pos_yes = last.pos_yes;
+                    mark.pos_no = last.pos_no;
+                    mark.lp = last.lp;
+                }
+            }
+            // First mark: bring the market under the `NextClosable` bound. It
+            // only ever closes later than computed here, so once is enough.
+            None => {
+                let deadline = Self::close_deadline(env, core, market_id);
+                if deadline < Self::next_closable(env) {
+                    env.storage()
+                        .instance()
+                        .set(&DataKey::NextClosable, &deadline);
+                }
+            }
+        }
         Self::write_mark(env, mark.clone())?;
         Ok(mark)
     }
 
-    fn apply_batch_result(env: &Env, core: &Address, result: &BatchResult) -> Result<(), Error> {
+    fn apply_batch_result(
+        env: &Env,
+        core: &Address,
+        result: &BatchResult,
+        is_redeem: bool,
+    ) -> Result<(), Error> {
         for item in result.items.iter() {
             if item.payout > 0 {
                 Self::record_return(env, core, item.market_id, item.payout)?;
                 Self::record_proceeds(env, core, item.market_id, item.payout)?;
+                let mut r = Self::load_realized(env, core, item.market_id);
+                if is_redeem {
+                    r.position_proceeds = r
+                        .position_proceeds
+                        .checked_add(item.payout)
+                        .ok_or(Error::InvalidAmount)?;
+                } else {
+                    r.lp_proceeds = r
+                        .lp_proceeds
+                        .checked_add(item.payout)
+                        .ok_or(Error::InvalidAmount)?;
+                }
+                Self::save_realized(env, core, item.market_id, &r);
             }
             if !Self::is_indexed(env, core, item.market_id) {
+                continue;
+            }
+            if Self::is_closed(env, core, item.market_id) {
+                Self::settle_closed(env, core, item.market_id)?;
                 continue;
             }
             let mark = Self::refresh_mark_for(env, core, item.market_id)?;
@@ -5874,7 +6391,7 @@ impl Treasury {
                     Self::save_realized(env, core, item.market_id, &r);
                 }
                 Self::close_market_exposure(env, core, item.market_id);
-                Self::try_realize(env, core, item.market_id)?;
+                Self::realize_if_empty(env, core, item.market_id)?;
             }
         }
         Ok(())
@@ -5946,6 +6463,16 @@ impl Treasury {
     }
 
     fn index_remove(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
+        Self::index_unlink(env, core, market_id)?;
+        Self::recompute_mark_age(env);
+        Ok(())
+    }
+
+    /// `index_remove` without `recompute_mark_age`, whose full scan does not
+    /// fit in a batch removal's footprint. The LP count stays exact;
+    /// `OldestLpRefresh` may stay too old until the next mark write, which at
+    /// worst asks for one more `refresh_mark`.
+    fn index_unlink(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
         let slot_key = DataKey::OpenMarketSlot(core.clone(), market_id);
         let persistent = env.storage().persistent();
         let Some(slot) = persistent.get::<DataKey, u32>(&slot_key) else {
@@ -5957,6 +6484,11 @@ impl Treasury {
                 .checked_sub(mark.contribution)
                 .ok_or(Error::InvalidAmount)?;
             env.storage().instance().set(&DataKey::NavHoldings, &total);
+            if mark.lp && !mark.status_final {
+                let instance = env.storage().instance();
+                let count: u32 = instance.get(&DataKey::StaleLpCount).unwrap_or(0);
+                instance.set(&DataKey::StaleLpCount, &count.saturating_sub(1));
+            }
         }
         persistent.remove(&mark_key);
         let last = Self::open_count(env) - 1;
@@ -5976,7 +6508,6 @@ impl Treasury {
         env.storage()
             .instance()
             .set(&DataKey::OpenMarketCount, &last);
-        Self::recompute_mark_age(env);
         Self::update_core(env, core, |st| {
             st.open_index = st.open_index.saturating_sub(1);
             Ok(())
@@ -6088,9 +6619,7 @@ impl Treasury {
             // The window: QUEUE_WINDOW ids, cut short by the queue tail and
             // by the step budget.
             let budget = (max_steps - steps) as u64;
-            let end = head
-                .saturating_add(QUEUE_WINDOW.min(budget))
-                .min(tail);
+            let end = head.saturating_add(QUEUE_WINDOW.min(budget)).min(tail);
             let mut ids: Vec<u64> = Vec::new(env);
             let mut tickets: Vec<WithdrawTicket> = Vec::new(env);
             let mut window_owed: i128 = 0;
@@ -6259,8 +6788,14 @@ impl Treasury {
         env.storage()
             .instance()
             .set(&DataKey::TotalShares, &new_supply);
-        let epoch: u64 = env.storage().instance().get(&DataKey::CurrentEpoch).unwrap_or(0);
-        env.storage().persistent().set(&DataKey::LastMintEpoch(owner.clone()), &epoch);
+        let epoch: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentEpoch)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&DataKey::LastMintEpoch(owner.clone()), &epoch);
         Ok(credited)
     }
 
@@ -6393,7 +6928,7 @@ impl Treasury {
                 bucket_start: cur_start,
                 count: 1,
             });
-            while active_buckets.len() > CREATION_BUCKETS {
+            while active_buckets.len() > CREATION_BUCKETS + 1 {
                 active_buckets.remove(0);
             }
         }
@@ -6580,24 +7115,27 @@ impl Treasury {
     }
 
     fn try_realize(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
+        // #351: a closed market reads as empty; book its sweep proceeds
+        // first or the whole cost would be realized as a loss.
+        if Self::is_closed(env, core, market_id) {
+            return Self::settle_closed(env, core, market_id).map(|_| ());
+        }
+        Self::realize_if_empty(env, core, market_id)
+    }
+
+    fn realize_if_empty(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
         let client = MarketCoreClient::new(env, core);
-        let m = client.get_market(&market_id);
+        let m = core_call(client.try_get_market(&market_id))?;
         if matches!(m.status, MarketStatus::Open) {
             return Ok(());
         }
         let treasury_addr = env.current_contract_address();
-        let pos = client.get_position(&market_id, &treasury_addr);
+        let pos = core_call(client.try_get_position(&market_id, &treasury_addr))?;
         let lp_settled = m.creator != treasury_addr || m.lp_claimed;
         if pos.yes == 0 && pos.no == 0 && lp_settled {
             Self::realize_pnl(env, core, market_id)?;
         }
         Ok(())
-    }
-
-    /// #320: realizes a market market-core finalized. Its `Position` entries
-    /// may linger, so the position check of `try_realize` cannot apply.
-    fn realize_finalized(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
-        Self::realize_pnl(env, core, market_id)
     }
 
     fn realize_pnl(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
@@ -6624,6 +7162,38 @@ impl Treasury {
         Ok(())
     }
 
+    /// Converts Blend bToken supply shares to underlying collateral via `b_rate`,
+    /// rounding down (floor) so NAV never overstates vault value (#361).
+    pub(crate) fn blend_supply_to_underlying(
+        b_tokens: i128,
+        b_rate: i128,
+        scalar: i128,
+    ) -> Result<i128, Error> {
+        if b_tokens < 0 || b_rate < 0 || scalar <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if b_tokens == 0 || b_rate == 0 {
+            return Ok(0);
+        }
+        b_tokens
+            .checked_mul(b_rate)
+            .map(|p| p / scalar)
+            .ok_or(Error::InvalidAmount)
+    }
+
+    /// Applies an admin-configured haircut in basis points to underlying yield
+    /// value, flooring the result so NAV remains conservative (#361).
+    pub(crate) fn apply_yield_haircut(underlying: i128, haircut_bps: u32) -> Result<i128, Error> {
+        if underlying < 0 || haircut_bps > 10_000 {
+            return Err(Error::InvalidAmount);
+        }
+        let keep_bps = (10_000u32 - haircut_bps) as i128;
+        underlying
+            .checked_mul(keep_bps)
+            .map(|p| p / 10_000)
+            .ok_or(Error::InvalidAmount)
+    }
+
     fn yield_value(env: &Env) -> i128 {
         let storage = env.storage().instance();
         let venue: YieldVenue = match storage.get(&DataKey::YieldVenue) {
@@ -6632,8 +7202,10 @@ impl Treasury {
         };
         let client = BlendPoolClient::new(env, &venue.pool);
         let treasury = env.current_contract_address();
-        let pos = client.get_positions(&treasury);
-        pos.supply_shares
+        match client.try_get_positions(&treasury) {
+            Ok(Ok(pos)) => pos.supply_shares,
+            _ => 0,
+        }
     }
 
     // ----- Blend liquidity policy (#366) --------------------------------------
@@ -7028,15 +7600,15 @@ impl Treasury {
             return Ok(());
         };
         let args = vec![env, agent.clone().into_val(env)];
-        let record: Option<AgentRecord> =
-            match env.try_invoke_contract::<Option<AgentRecord>, soroban_sdk::Error>(
+        let record: Option<AgentRecord> = match env
+            .try_invoke_contract::<Option<AgentRecord>, soroban_sdk::Error>(
                 &registry,
                 &Symbol::new(env, "get_agent"),
                 args,
             ) {
-                Ok(Ok(v)) => v,
-                _ => return Err(Error::TraceRegistryCallFailed),
-            };
+            Ok(Ok(v)) => v,
+            _ => return Err(Error::TraceRegistryCallFailed),
+        };
         match record {
             Some(r) if matches!(r.status, AgentStatus::Active) => Ok(()),
             _ => Err(Error::Unauthorized),
@@ -9056,6 +9628,89 @@ mod test {
     }
 
     #[test]
+    fn reclaim_agent_slot_frees_capacity_and_validates_state() {
+        let f = fixture();
+        let a = Address::generate(&f.env);
+        let p = policy(ROLE_TRADE, 20 * USDC, 60 * USDC);
+        register_agent(&f, &a, p.clone());
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::AgentStillActive)));
+        for _ in 2..MAX_AGENTS {
+            register_agent(&f, &Address::generate(&f.env), policy(ROLE_TRADE, USDC, USDC));
+        }
+        let tail = f.treasury.agent_at(&(MAX_AGENTS - 1)).unwrap();
+        f.treasury.remove_agent(&a);
+        f.treasury.set_agent(&a, &policy(ROLE_TRADE, 30 * USDC, 60 * USDC));
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::ProposalPending)));
+        f.treasury.cancel_agent(&a);
+        let mut t = f.env.ledger().timestamp() + (BUCKETS as u64 + 1) * BUCKET_SECONDS;
+        f.env.ledger().set_timestamp(t);
+        f.treasury.reclaim_agent_slot(&a);
+        assert!(has_event(&f, &AgentSlotReclaimed { agent: a.clone(), slot: 1, moved: Some(tail.clone()) }));
+        assert_eq!(f.treasury.agent_count(), MAX_AGENTS - 1);
+        assert_eq!(f.treasury.agent_at(&1), Some(tail));
+        assert_eq!(f.treasury.get_agent(&a).map(|x| x.active), Some(false));
+        let extra = Address::generate(&f.env);
+        register_agent(&f, &extra, policy(ROLE_TRADE, USDC, USDC));
+        assert_eq!(f.treasury.agent_count(), MAX_AGENTS);
+        // Legacy layout without AgentSlot: tightening must not re-enumerate.
+        f.env.as_contract(&f.treasury.address, || {
+            f.env.storage().persistent().remove(&DataKey::AgentSlot(extra.clone()));
+        });
+        f.treasury.set_agent(&extra, &policy(ROLE_TRADE, USDC / 2, USDC));
+        assert_eq!(f.treasury.agent_count(), MAX_AGENTS);
+        t += 1;
+        f.env.ledger().set_timestamp(t);
+    }
+
+    #[test]
+    fn reclaim_agent_slot_checks_windows_tail_and_reregistration() {
+        let f = fixture();
+        let a = Address::generate(&f.env);
+        let b = Address::generate(&f.env);
+        let p = policy(ROLE_SETTLE | ROLE_TRADE, 20 * USDC, 60 * USDC);
+        register_agent(&f, &a, p.clone());
+        register_agent(&f, &b, p.clone());
+        // Live AgentWindow usage blocks reclaim until 25h window expires.
+        let now_hour = f.env.ledger().timestamp() / BUCKET_SECONDS;
+        f.env.as_contract(&f.treasury.address, || {
+            let mut w = Treasury::empty_window(&f.env, now_hour);
+            w.amounts.set(0, 100);
+            Treasury::put_persistent(&f.env, &DataKey::AgentWindow(a.clone()), &w);
+        });
+        f.treasury.remove_agent(&a);
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::AgentUsageLive)));
+        // Live DataBudgetWindow usage also blocks reclaim.
+        let t = f.env.ledger().timestamp() + (BUCKETS as u64 + 1) * BUCKET_SECONDS;
+        f.env.ledger().set_timestamp(t);
+        f.env.as_contract(&f.treasury.address, || {
+            let mut dw = Treasury::empty_window(&f.env, t / BUCKET_SECONDS);
+            dw.amounts.set(0, 50);
+            Treasury::put_persistent(&f.env, &DataKey::DataBudgetWindow(a.clone()), &dw);
+        });
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::AgentUsageLive)));
+        // Advance past DataBudgetWindow; reclaim last slot (moved: None) for b first.
+        let t2 = t + (BUCKETS as u64 + 1) * BUCKET_SECONDS;
+        f.env.ledger().set_timestamp(t2);
+        f.treasury.remove_agent(&b);
+        f.treasury.reclaim_agent_slot(&b);
+        assert!(has_event(&f, &AgentSlotReclaimed { agent: b.clone(), slot: 2, moved: None }));
+        // Reclaim slot 0 (f.agent) while `a` is inactive and `b` is reclaimed; add settler `c` first.
+        let c = Address::generate(&f.env);
+        register_agent(&f, &c, policy(ROLE_SETTLE, USDC, USDC));
+        f.treasury.remove_agent(&f.agent);
+        f.treasury.reclaim_agent_slot(&f.agent);
+        assert!(has_event(&f, &AgentSlotReclaimed { agent: f.agent.clone(), slot: 0, moved: Some(c.clone()) }));
+        assert_eq!(f.treasury.get_config().agent, c);
+        // Re-registering reclaimed agent `b` goes through NeedsDelay and increments agent_count.
+        let count_before = f.treasury.agent_count();
+        f.treasury.set_agent(&b, &p);
+        assert!(f.treasury.pending_agent(&b).is_some());
+        f.env.ledger().set_timestamp(t2 + DELAY);
+        f.treasury.execute_agent(&b);
+        assert_eq!(f.treasury.agent_count(), count_before + 1);
+    }
+
+    #[test]
     fn last_settle_capable_agent_cannot_be_removed() {
         let f = fixture();
         assert_eq!(
@@ -9824,9 +10479,17 @@ mod test {
         }
         // Nothing live may sit before the head.
         for id in head.saturating_sub(QUEUE_WINDOW)..head {
-            assert_eq!(f.treasury.withdraw_ticket(&id), None, "ticket {id} behind head");
+            assert_eq!(
+                f.treasury.withdraw_ticket(&id),
+                None,
+                "ticket {id} behind head"
+            );
         }
-        assert_eq!(sum, f.treasury.queue_reserved(), "Σ remaining != QueueReserved");
+        assert_eq!(
+            sum,
+            f.treasury.queue_reserved(),
+            "Σ remaining != QueueReserved"
+        );
     }
 
     /// Sends collateral to the treasury without calling it, so no drain runs.
@@ -9890,7 +10553,10 @@ mod test {
     }
 
     fn remaining(f: &Fixture, id: u64) -> i128 {
-        f.treasury.withdraw_ticket(&id).map(|t| t.remaining).unwrap_or(0)
+        f.treasury
+            .withdraw_ticket(&id)
+            .map(|t| t.remaining)
+            .unwrap_or(0)
     }
 
     #[test]
@@ -9941,7 +10607,8 @@ mod test {
         let (f, alice, bob) = deployed_vault();
         f.treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
-        f.treasury.request_withdraw(&bob, &f.treasury.shares_of(&bob));
+        f.treasury
+            .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let (a, b) = (remaining(&f, 1), remaining(&f, 2));
         let window_owed = a + b;
         // An odd partial payment that does not divide evenly.
@@ -9972,8 +10639,9 @@ mod test {
         let n = QUEUE_WINDOW as u32 + 2;
         let (f, _) = queued_vault(n);
         let window_owed: i128 = (1..=QUEUE_WINDOW).map(|id| remaining(&f, id)).sum();
-        let outside: std::vec::Vec<i128> =
-            (QUEUE_WINDOW + 1..=n as u64).map(|id| remaining(&f, id)).collect();
+        let outside: std::vec::Vec<i128> = (QUEUE_WINDOW + 1..=n as u64)
+            .map(|id| remaining(&f, id))
+            .collect();
 
         // Less than the window owes: only the window is paid, pro rata.
         let giver = sponsor(&f, 10_000 * USDC);
@@ -9981,7 +10649,11 @@ mod test {
         let last = n as u64;
         f.treasury.claim_withdraw(&last);
         for (i, id) in (QUEUE_WINDOW + 1..=n as u64).enumerate() {
-            assert_eq!(remaining(&f, id), outside[i], "ticket {id} paid before the window");
+            assert_eq!(
+                remaining(&f, id),
+                outside[i],
+                "ticket {id} paid before the window"
+            );
         }
         assert!((1..=QUEUE_WINDOW).any(|id| remaining(&f, id) > 0));
         assert_queue_consistent(&f);
@@ -10092,7 +10764,8 @@ mod test {
         f.treasury
             .agent_buy(&f.agent, &f.market_id, &Outcome::No, &(90 * USDC), &0);
         // Bob queues first and takes the idle 10 USDC.
-        f.treasury.request_withdraw(&bob, &f.treasury.shares_of(&bob));
+        f.treasury
+            .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let rb = f.treasury.queue_reserved();
         // Collateral comes back but less than Bob is owed, so Alice's
         // request is fully queued.
@@ -10113,7 +10786,10 @@ mod test {
 
         let nav_released = f.treasury.nav() + ra;
         let at_nav = shares_for_deposit(ra, nav_released, f.treasury.total_shares()).unwrap();
-        assert!(at_nav > burned, "the loss must make NAV pricing favour Alice");
+        assert!(
+            at_nav > burned,
+            "the loss must make NAV pricing favour Alice"
+        );
         let minted = f.treasury.cancel_withdraw(&alice, &t);
         assert!(has_event(
             &f,
@@ -10124,7 +10800,10 @@ mod test {
                 shares: minted,
             }
         ));
-        assert_eq!(minted, burned, "capped at the shares burned for these assets");
+        assert_eq!(
+            minted, burned,
+            "capped at the shares burned for these assets"
+        );
         assert_eq!(f.treasury.shares_of(&alice), burned);
         assert_eq!(f.treasury.withdraw_ticket(&t), None);
         assert_queue_consistent(&f);
@@ -10133,7 +10812,8 @@ mod test {
     #[test]
     fn cancel_after_gain_mints_at_current_nav() {
         let (f, alice, bob) = deployed_vault();
-        f.treasury.request_withdraw(&bob, &f.treasury.shares_of(&bob));
+        f.treasury
+            .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let burned = f.treasury.shares_of(&alice);
         let (_, t) = f.treasury.request_withdraw(&alice, &burned);
         // A gain after the request (fees, a donation...) raises NAV, but
@@ -10151,7 +10831,8 @@ mod test {
     #[test]
     fn cancel_reads_nav_after_releasing_reservation() {
         let (f, alice, bob) = deployed_vault();
-        f.treasury.request_withdraw(&bob, &f.treasury.shares_of(&bob));
+        f.treasury
+            .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let (_, t) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -10180,9 +10861,7 @@ mod test {
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
         let created = f.treasury.withdraw_ticket(&t).unwrap().created_at;
-        f.env
-            .ledger()
-            .set_timestamp(created + MIN_CANCEL_DELAY - 1);
+        f.env.ledger().set_timestamp(created + MIN_CANCEL_DELAY - 1);
         assert_eq!(
             f.treasury.try_cancel_withdraw(&alice, &t),
             Err(Ok(Error::CancelTooEarly))
@@ -10322,7 +11001,10 @@ mod test {
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
         let early_floor = f.treasury.market_valuation(&early).floor_value;
-        assert!(remaining(&f, ta) <= early_floor, "alice fits the early market");
+        assert!(
+            remaining(&f, ta) <= early_floor,
+            "alice fits the early market"
+        );
         assert_eq!(f.treasury.estimated_unlock(&ta), Some(early_close));
 
         let (_, tb) = f
@@ -10428,8 +11110,7 @@ mod test {
                     let shares = f.treasury.shares_of(who);
                     let part = 1 + (next() as i128 % shares);
                     let nav = f.treasury.nav();
-                    let assets =
-                        assets_for_shares(part, nav, f.treasury.total_shares()).unwrap();
+                    let assets = assets_for_shares(part, nav, f.treasury.total_shares()).unwrap();
                     let (_, id) = f.treasury.request_withdraw(who, &part);
                     if id != 0 {
                         live.push((id, i, part, assets));
@@ -10988,6 +11669,78 @@ mod test {
     }
 
     #[test]
+    fn settlement_paths_produce_identical_pnl_and_net_position() {
+        #[derive(Clone, Copy)]
+        enum SettlePath {
+            RedeemThenClaimLp,
+            ClaimLpThenRedeem,
+            PermissionlessSettle,
+            RedeemThenSettle,
+        }
+
+        let paths = [
+            SettlePath::RedeemThenClaimLp,
+            SettlePath::ClaimLpThenRedeem,
+            SettlePath::PermissionlessSettle,
+            SettlePath::RedeemThenSettle,
+        ];
+
+        let mut baseline: Option<(MarketPnl, NetPosition)> = None;
+        for (idx, path) in paths.iter().enumerate() {
+            let f = fixture_with_caps(200 * USDC, 500 * USDC, 600 * USDC);
+            let close = f.env.ledger().timestamp() + 1000;
+            let mut q = [0u8; 32];
+            q[0] = 30 + idx as u8;
+            let mut s = [0u8; 32];
+            s[0] = 40 + idx as u8;
+            let market_id = f.treasury.agent_create_market(
+                &f.agent,
+                &BytesN::from_array(&f.env, &q),
+                &BytesN::from_array(&f.env, &s),
+                &String::from_str(&f.env, "ipfs://equiv"),
+                &Category::Crypto,
+                &close,
+                &(100 * USDC),
+                &5000u32,
+            );
+            f.treasury
+                .agent_buy(&f.agent, &market_id, &Outcome::Yes, &(20 * USDC), &0);
+            f.env.ledger().set_timestamp(close + 1);
+            f.market_core.resolve(&market_id, &Outcome::Yes);
+
+            let caller = Address::generate(&f.env);
+            match path {
+                SettlePath::RedeemThenClaimLp => {
+                    f.treasury.redeem(&f.agent, &market_id);
+                    f.treasury.claim_pool_remainder(&f.agent, &market_id);
+                }
+                SettlePath::ClaimLpThenRedeem => {
+                    f.treasury.claim_pool_remainder(&f.agent, &market_id);
+                    f.treasury.redeem(&f.agent, &market_id);
+                }
+                SettlePath::PermissionlessSettle => {
+                    f.treasury.settle_market(&caller, &market_id);
+                }
+                SettlePath::RedeemThenSettle => {
+                    f.treasury.redeem(&f.agent, &market_id);
+                    f.treasury.settle_market(&caller, &market_id);
+                }
+            }
+
+            let pnl = f.treasury.market_pnl(&market_id);
+            let net = f.treasury.net_position(&market_id);
+            assert!(pnl.realized);
+            match &baseline {
+                None => baseline = Some((pnl, net)),
+                Some((exp_pnl, exp_net)) => {
+                    assert_eq!(pnl, *exp_pnl);
+                    assert_eq!(net, *exp_net);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn settle_market_is_idempotent_and_never_errors_on_retry() {
         let f = fixture();
         f.treasury
@@ -11428,6 +12181,22 @@ mod test {
     }
 
     #[test]
+    fn set_drawdown_config_preserves_ring_when_window_unchanged() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
+        });
+        let before = f.treasury.window_pnl();
+        assert_eq!(before, -(25 * USDC));
+
+        f.treasury.set_drawdown_config(&(80 * USDC), &7u32);
+        assert_eq!(f.treasury.window_pnl(), before);
+
+        f.treasury.set_drawdown_config(&(80 * USDC), &8u32);
+        assert_eq!(f.treasury.window_pnl(), 0);
+    }
+
+    #[test]
     fn realize_is_idempotent() {
         let f = fixture();
         let cost = 20 * USDC;
@@ -11628,6 +12397,58 @@ mod test {
                 &5000u32,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn creation_window_never_undercounts() {
+        let policy = CreationPolicy {
+            max_seed: 10 * USDC,
+            max_markets_per_window: 25,
+            creation_window_secs: 2401,
+            min_close_horizon: 60,
+            max_close_horizon: 365 * DAY_SECONDS,
+            allowed_categories: 0x3F,
+        };
+        let f = fixture_with_policy(10 * USDC, 1_000 * USDC, 1_000 * USDC, policy);
+        let bucket_width = 2401u64 / (CREATION_BUCKETS as u64);
+        let base_ts = 100u64;
+
+        for i in 0..25u8 {
+            let ts = base_ts + (i as u64) * bucket_width;
+            f.env.ledger().set_timestamp(ts);
+            let close = ts + 500;
+            let mut q = [0u8; 32];
+            q[0] = i + 1;
+            let mut s = [0u8; 32];
+            s[0] = i + 101;
+            assert!(f
+                .treasury
+                .try_agent_create_market(
+                    &f.agent,
+                    &BytesN::from_array(&f.env, &q),
+                    &BytesN::from_array(&f.env, &s),
+                    &String::from_str(&f.env, "ipfs://u"),
+                    &Category::Crypto,
+                    &close,
+                    &(10 * USDC),
+                    &5000u32,
+                )
+                .is_ok());
+        }
+
+        assert_eq!(f.treasury.creation_usage(), 25);
+        let close = f.env.ledger().timestamp() + 500;
+        let err = f.treasury.try_agent_create_market(
+            &f.agent,
+            &BytesN::from_array(&f.env, &[250u8; 32]),
+            &BytesN::from_array(&f.env, &[251u8; 32]),
+            &String::from_str(&f.env, "ipfs://u26"),
+            &Category::Crypto,
+            &close,
+            &(10 * USDC),
+            &5000u32,
+        );
+        assert_eq!(err, Err(Ok(Error::CreationRateExceeded)));
     }
 
     #[test]
@@ -12368,10 +13189,7 @@ mod test {
                 &f.env,
                 &f.token,
                 &[&f.treasury_id],
-                (
-                    f.treasury.daily_usage(),
-                    f.treasury.net_exposure(),
-                ),
+                (f.treasury.daily_usage(), f.treasury.net_exposure()),
             );
             assert!(f
                 .treasury
@@ -12387,10 +13205,7 @@ mod test {
                 &f.env,
                 &f.token,
                 &[&f.treasury_id],
-                (
-                    f.treasury.daily_usage(),
-                    f.treasury.net_exposure(),
-                ),
+                (f.treasury.daily_usage(), f.treasury.net_exposure()),
             );
             assert_eq!(before, after);
         }
@@ -12443,10 +13258,7 @@ mod test {
                 &f.env,
                 &f.token,
                 &[&f.treasury_id],
-                (
-                    f.treasury.daily_usage(),
-                    f.treasury.net_exposure(),
-                ),
+                (f.treasury.daily_usage(), f.treasury.net_exposure()),
             );
             assert!(f
                 .treasury
@@ -12462,10 +13274,7 @@ mod test {
                 &f.env,
                 &f.token,
                 &[&f.treasury_id],
-                (
-                    f.treasury.daily_usage(),
-                    f.treasury.net_exposure(),
-                ),
+                (f.treasury.daily_usage(), f.treasury.net_exposure()),
             );
             assert_eq!(before, after);
         }
@@ -12813,7 +13622,12 @@ mod test {
             let report =
                 f.treasury
                     .settle_market_on(&Address::generate(&f.env), &old_core, &f.market_id);
-            assert_eq!(report.redeemed, 0);
+            // #351: the share the sweep paid counts as redeemed.
+            assert_eq!(
+                report.redeemed,
+                f.treasury.market_pnl_on(&old_core, &f.market_id).proceeds
+            );
+            assert!(report.redeemed > 0);
             let st = f.treasury.core_status(&old_core);
             assert_eq!((st.open_index, st.open_exposures), (0, 0));
             assert!(f.treasury.realized_on(&old_core, &f.market_id).settled);
@@ -12821,4 +13635,294 @@ mod test {
             assert!(f.treasury.core_status(&old_core).retired);
         });
     }
+
+    // ----- finalized markets (#351) --------------------------------------------------
+
+    /// Resolves `ids` YES with the treasury's marks refreshed, then closes
+    /// them once the redemption window is over.
+    fn finalize_all(f: &Fixture, ids: &[u64]) {
+        f.env.ledger().set_timestamp(MARKET_CLOSE);
+        for id in ids {
+            f.market_core.resolve(id, &Outcome::Yes);
+            f.treasury.refresh_mark(&vec![&f.env, *id]);
+        }
+        f.env
+            .ledger()
+            .set_timestamp(MARKET_CLOSE + 366 * DAY_SECONDS);
+        for id in ids {
+            f.market_core.finalize_market(id);
+        }
+    }
+
+    fn idle_of(f: &Fixture) -> i128 {
+        token::TokenClient::new(&f.env, &f.token).balance(&f.treasury_id)
+    }
+
+    /// The treasury and an outsider both hold winning YES shares that nobody
+    /// redeems. Returns the treasury's shares.
+    fn held_market(f: &Fixture) -> i128 {
+        let shares = f
+            .treasury
+            .agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        push_price(f, f.market_id, Outcome::Yes, 30 * USDC);
+        shares
+    }
+
+    fn nav_unchanged_except_windfall_across_external_finalize() {
+        let f = fixture();
+        let shares = held_market(&f);
+        f.env.ledger().set_timestamp(MARKET_CLOSE);
+        f.market_core.resolve(&f.market_id, &Outcome::Yes);
+        f.treasury.refresh_mark(&vec![&f.env, f.market_id]);
+        f.env
+            .ledger()
+            .set_timestamp(MARKET_CLOSE + 366 * DAY_SECONDS);
+        let (nav, idle) = (f.treasury.nav(), idle_of(&f));
+        f.market_core.finalize_market(&f.market_id);
+        let windfall = idle_of(&f) - idle - shares;
+        assert!(windfall > 0, "the outsider's forfeit and the fees");
+        // Correct at once, with the stale mark still cached ...
+        assert_eq!(f.treasury.nav(), nav + windfall);
+        // ... and after anyone refreshes it or settles the market.
+        f.treasury.refresh_mark(&vec![&f.env, f.market_id]);
+        assert_eq!(f.treasury.nav(), nav + windfall);
+        f.treasury
+            .settle_market(&Address::generate(&f.env), &f.market_id);
+        assert_eq!(f.treasury.nav(), nav + windfall);
+        assert_eq!(f.treasury.protocol_windfall(), windfall);
+    }
+
+    fn settle_market_after_finalize_books_own_share_and_closes() {
+        let f = fixture();
+        let shares = held_market(&f);
+        finalize_all(&f, &[f.market_id]);
+        // Neither a refresh nor a purge of the dead position loses the share.
+        f.treasury.refresh_mark(&vec![&f.env, f.market_id]);
+        f.market_core
+            .purge_closed_positions(&f.market_id, &vec![&f.env, f.treasury_id.clone()]);
+        assert_eq!(
+            f.treasury.try_redeem(&f.agent, &f.market_id),
+            Err(Ok(Error::MarketClosedOut))
+        );
+        let caller = Address::generate(&f.env);
+        let report = f.treasury.settle_market(&caller, &f.market_id);
+        assert_eq!((report.redeemed, report.lp_claimed), (shares, 0));
+        assert!(
+            f.treasury
+                .settle_market(&caller, &f.market_id)
+                .already_settled
+        );
+        let r = f.treasury.realized(&f.market_id);
+        assert_eq!((r.position_proceeds, r.settled), (shares, true));
+        let pnl = f.treasury.market_pnl(&f.market_id);
+        assert_eq!(
+            (pnl.cost, pnl.proceeds, pnl.realized),
+            (20 * USDC, shares, true)
+        );
+        assert_eq!(f.treasury.open_market_count(), 0);
+        assert_eq!(f.treasury.net_exposure(), 0);
+        let core = f.market_core.address.clone();
+        assert_eq!(f.treasury.core_status(&core).open_exposures, 0);
+    }
+
+    fn settle_closed_books_lp_share() {
+        let f = fixture_with_caps(150 * USDC, 300 * USDC, 300 * USDC);
+        let id = agent_market(&f, 23);
+        push_price(&f, id, Outcome::Yes, 30 * USDC);
+        f.env.ledger().set_timestamp(MARKET_CLOSE);
+        f.market_core.resolve(&id, &Outcome::Yes);
+        let pool = f.market_core.get_market(&id).reserve_yes;
+        assert!(pool > 0);
+        f.env
+            .ledger()
+            .set_timestamp(MARKET_CLOSE + 366 * DAY_SECONDS);
+        f.market_core.finalize_market(&id);
+        assert_eq!(
+            f.treasury.try_claim_pool_remainder(&f.agent, &id),
+            Err(Ok(Error::MarketClosedOut))
+        );
+        let report = f.treasury.settle_market(&Address::generate(&f.env), &id);
+        assert_eq!(report.lp_claimed, pool);
+        assert_eq!(f.treasury.realized(&id).lp_proceeds, pool);
+    }
+
+    #[test]
+    fn settle_market_after_finalize_frees_index_slot() {
+        let f = fixture();
+        fill_open_markets(&f, 3);
+        let id = f.treasury.open_market_at(&0).unwrap().market_id;
+        finalize_all(&f, &[id]);
+        f.treasury.settle_market(&Address::generate(&f.env), &id);
+        assert_eq!(f.treasury.open_market_count(), 2);
+        for i in 0..2 {
+            assert_ne!(f.treasury.open_market_at(&i).unwrap().market_id, id);
+        }
+    }
+
+    #[test]
+    fn sweep_closed_markets_frees_all_closed_slots() {
+        let f = fixture();
+        fill_open_markets(&f, 12);
+        let ids: std::vec::Vec<u64> = (0..12)
+            .map(|i| f.treasury.open_market_at(&i).unwrap().market_id)
+            .collect();
+        // One survivor in the middle of the index, resolved but not closed.
+        let (open, closed) = (ids[5], [&ids[..5], &ids[6..]].concat());
+        finalize_all(&f, &closed);
+        let nav = f.treasury.nav();
+        f.env.set_auths(&[]); // permissionless
+        assert_eq!(f.treasury.sweep_closed_markets(), MAX_SWEEP_BATCH);
+        assert_eq!(
+            f.treasury.nav(),
+            nav,
+            "some closed markets are still indexed"
+        );
+        assert_eq!(f.treasury.sweep_closed_markets(), MAX_SWEEP_BATCH);
+        assert_eq!(f.treasury.sweep_closed_markets(), 1);
+        assert_eq!(f.treasury.sweep_closed_markets(), 0);
+        assert_eq!(f.treasury.open_market_count(), 1);
+        assert_eq!(f.treasury.open_market_at(&0).unwrap().market_id, open);
+        assert_eq!(f.treasury.nav(), nav);
+        for id in closed {
+            assert!(f.treasury.market_pnl(&id).proceeds > 0);
+            assert!(f.treasury.market_pnl(&id).realized);
+        }
+    }
+
+    /// The test host enforces the network's per-transaction limits on every
+    /// invocation, so NAV, a deposit and each sweep must fit with a full index
+    /// of closed markets. Only the host's own running budget is lifted.
+    #[test]
+    fn full_index_of_finalized_markets_no_longer_blocks_trading() {
+        let f = fixture();
+        fill_open_markets(&f, MAX_OPEN_MARKETS);
+        let ids: std::vec::Vec<u64> = (0..MAX_OPEN_MARKETS)
+            .map(|i| f.treasury.open_market_at(&i).unwrap().market_id)
+            .collect();
+        finalize_all(&f, &ids);
+        let report = |step: &str| {
+            let used = f.env.cost_estimate().resources();
+            std::println!(
+                "{step}: {} instructions, {} memory bytes, {} reads, {} writes",
+                used.instructions,
+                used.mem_bytes,
+                used.disk_read_entries + used.memory_read_entries,
+                used.write_entries
+            );
+        };
+        let alice = depositor(&f, 100 * USDC);
+        f.env.cost_estimate().budget().reset_unlimited();
+        f.treasury.deposit(&alice, &(100 * USDC));
+        report("deposit over a full index of closed markets");
+        f.env.cost_estimate().budget().reset_unlimited();
+        assert_eq!(f.treasury.sweep_closed_markets(), MAX_SWEEP_BATCH);
+        report("first sweep");
+        loop {
+            f.env.cost_estimate().budget().reset_unlimited();
+            if f.treasury.sweep_closed_markets() == 0 {
+                break;
+            }
+        }
+        assert_eq!(f.treasury.open_market_count(), 0);
+    }
+
+    /// `realize` is permissionless: called before settlement it must not lock
+    /// in the whole cost as a loss.
+    #[test]
+    fn try_realize_books_pnl_for_closed_market() {
+        let f = fixture();
+        let shares = held_market(&f);
+        finalize_all(&f, &[f.market_id]);
+        f.treasury.realize(&f.market_id);
+        let pnl = f.treasury.market_pnl(&f.market_id);
+        assert_eq!((pnl.proceeds, pnl.realized), (shares, true));
+        assert_eq!(f.treasury.window_pnl(), shares - 20 * USDC);
+        assert_eq!(f.treasury.open_market_count(), 0);
+        // The batch path reaches the same state without double booking.
+        f.treasury.redeem_many(&f.agent, &vec![&f.env, f.market_id]);
+        f.treasury.realize(&f.market_id);
+        assert_eq!(f.treasury.window_pnl(), shares - 20 * USDC);
+    }
+
+    #[test]
+    fn redeem_many_settles_closed_market() {
+        let f = fixture();
+        let shares = held_market(&f);
+        finalize_all(&f, &[f.market_id]);
+        f.treasury.redeem_many(&f.agent, &vec![&f.env, f.market_id]);
+        assert_eq!(f.treasury.market_pnl(&f.market_id).proceeds, shares);
+        assert_eq!(f.treasury.open_market_count(), 0);
+    }
+
+    #[test]
+    fn windfall_booked_separately_and_not_in_drawdown() {
+        let f = fixture();
+        // The treasury holds only losing shares; the outsider forfeits YES.
+        f.treasury
+            .agent_buy(&f.agent, &f.market_id, &Outcome::No, &(20 * USDC), &0);
+        push_price(&f, f.market_id, Outcome::Yes, 30 * USDC);
+        let idle = idle_of(&f);
+        finalize_all(&f, &[f.market_id]);
+        assert_eq!(f.treasury.sweep_closed_markets(), 1);
+        let pnl = f.treasury.market_pnl(&f.market_id);
+        assert_eq!((pnl.proceeds, pnl.realized), (0, true));
+        assert_eq!(f.treasury.window_pnl(), -20 * USDC);
+        assert!(f.treasury.protocol_windfall() > 30 * USDC);
+        assert_eq!(f.treasury.protocol_windfall(), idle_of(&f) - idle);
+    }
+
+    #[test]
+    fn migrated_treasury_does_not_book_foreign_sweep() {
+        let f = fixture();
+        // Sweep terms are fixed at creation: this market pays someone else.
+        let other = Address::generate(&f.env);
+        f.env.as_contract(&f.market_core.address, || {
+            f.env
+                .storage()
+                .instance()
+                .set(&::market_core_native::DataKey::Treasury, &other);
+        });
+        let id = extra_market(&f, 24);
+        f.treasury
+            .agent_buy(&f.agent, &id, &Outcome::Yes, &(20 * USDC), &0);
+        finalize_all(&f, &[id]);
+        f.treasury.settle_market(&Address::generate(&f.env), &id);
+        let pnl = f.treasury.market_pnl(&id);
+        assert_eq!((pnl.proceeds, pnl.realized), (0, true));
+        assert_eq!(f.treasury.protocol_windfall(), 0);
+        assert_eq!(f.treasury.open_market_count(), 0);
+    }
+
+    #[test]
+    fn legacy_market_without_settle_state_unchanged() {
+        let f = fixture();
+        let shares = held_market(&f);
+        f.env.as_contract(&f.market_core.address, || {
+            f.env
+                .storage()
+                .persistent()
+                .remove(&::market_core_native::DataKey::Settle(f.market_id));
+        });
+        f.env.ledger().set_timestamp(MARKET_CLOSE);
+        f.market_core.resolve(&f.market_id, &Outcome::Yes);
+        f.treasury.refresh_mark(&vec![&f.env, f.market_id]);
+        f.env
+            .ledger()
+            .set_timestamp(MARKET_CLOSE + 366 * DAY_SECONDS);
+        assert!(f.market_core.try_finalize_market(&f.market_id).is_err());
+        let nav = f.treasury.nav();
+        assert_eq!(f.treasury.sweep_closed_markets(), 0);
+        let report = f
+            .treasury
+            .settle_market(&Address::generate(&f.env), &f.market_id);
+        assert_eq!(report.redeemed, shares);
+        assert_eq!(f.treasury.nav(), nav);
+        assert_eq!(f.treasury.protocol_windfall(), 0);
+    }
+
+    both_modes!(
+        nav_unchanged_except_windfall_across_external_finalize,
+        settle_market_after_finalize_books_own_share_and_closes,
+        settle_closed_books_lp_share,
+    );
 }

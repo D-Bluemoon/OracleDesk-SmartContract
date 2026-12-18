@@ -1,5 +1,11 @@
 name: CI
 
+# Stages (#352): build -> {test-rust, reproducible-wasm, cross-language,
+# fuzz-smoke, node}. Nothing that consumes contract wasm runs before `build`
+# has compiled it from this commit and proven the vendored copies match.
+# Every stage is a Makefile target, so `make ci-build ci-test ci-cross`
+# reproduces CI locally (see CONTRIBUTING.md).
+
 on:
   push:
     branches: [develop, main]
@@ -27,18 +33,16 @@ jobs:
       - name: Verify all Cargo.lock files are committed and up to date
         run: ./scripts/check-lockfiles.sh
 
-  rust:
-    name: Rust (fmt, clippy, test, wasm build)
+  build:
+    name: Build (fmt, clippy, wasm, vendored-wasm drift)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: Read pinned toolchain versions
         id: pinned
         run: |
-          echo "rust=$(grep '^channel' oracledesk-stellar/rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
-          echo "stellar=$(cat oracledesk-stellar/stellar-cli.version)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "stellar=$(tr -d '[:space:]' < stellar-cli.version)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.pinned.outputs.rust }}
@@ -47,70 +51,150 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "oracledesk-stellar -> target"
-
-      # Installed the same way this repo's contributors install it locally
-      # (`cargo install stellar-cli` — verified against the actual crate
-      # name behind the `stellar` binary, not a guessed GitHub Action).
-      - name: Install stellar CLI
-        run: cargo install --locked stellar-cli --version ${{ steps.pinned.outputs.stellar }}
-
-      - name: cargo fmt --check
-        run: |
-          cargo fmt --check
-          cargo fmt --manifest-path scripts/interface-manifest/Cargo.toml --check
-
-      - name: cargo clippy
-        run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          CARGO_TARGET_DIR=target cargo clippy --locked --manifest-path scripts/interface-manifest/Cargo.toml --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked --workspace
-
-      - name: Build all contracts to wasm
-        run: |
-          stellar contract build
-          cp target/wasm32v1-none/release/market_core.wasm contracts/resolver/market_core.wasm
-          cp target/wasm32v1-none/release/market_core.wasm contracts/treasury/market_core.wasm
-          cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/resolver/reasoning_registry.wasm
-          cp target/wasm32v1-none/release/market_core.wasm contracts/router/market_core.wasm
-          cp target/wasm32v1-none/release/resolver.wasm contracts/router/resolver.wasm
-          cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/router/reasoning_registry.wasm
-          cp target/wasm32v1-none/release/resolver.wasm contracts/treasury/resolver.wasm
-          stellar contract build
-
-      - name: Fail if vendored wasm drifted from the build
-        run: |
-          git diff --exit-code -- \
-            contracts/resolver/market_core.wasm \
-            contracts/treasury/market_core.wasm \
-            contracts/treasury/resolver.wasm \
-            contracts/resolver/reasoning_registry.wasm \
-            contracts/router/market_core.wasm \
-            contracts/router/resolver.wasm \
-            contracts/router/reasoning_registry.wasm
-
+          shared-key: root
+      - name: Install Stellar CLI
+        run: ./scripts/ci/install-stellar-cli.sh "${{ steps.pinned.outputs.stellar }}"
+      - name: fmt, clippy, build + sync wasm, drift check, stale-wasm negative test
+        run: make ci-build
       - uses: actions/upload-artifact@v4
         with:
           name: contract-wasm
           path: oracledesk-stellar/target/wasm32v1-none/release/*.wasm
+          if-no-files-found: error
 
-  python-model:
-    name: Python FPMM model
+  test-rust:
+    name: Rust tests (workspace, auth guard, budgets, spec-hash)
     runs-on: ubuntu-latest
+    needs: build
     steps:
       - uses: actions/checkout@v4
+      - name: Read pinned toolchain version
+        id: pinned
+        run: echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
-          fetch-depth: 0
+          toolchain: ${{ steps.pinned.outputs.rust }}
+          targets: wasm32v1-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            oracledesk-stellar -> target
+            oracledesk-stellar/contracts/budget-tests -> target
+          shared-key: root
+      # budget-tests contractimport!s ../../target/wasm32v1-none/release/*.wasm,
+      # so the artifact must land at exactly that path.
+      - uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: oracledesk-stellar/target/wasm32v1-none/release
+      - name: Tests (BUDGET_UPDATE must never be set here)
+        env:
+          BUDGET_UPDATE: ""
+        run: make ci-test
+
+  reproducible-wasm:
+    name: Reproducible wasm (two clean builds)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read pinned toolchain versions
+        id: pinned
+        run: |
+          echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "stellar=$(tr -d '[:space:]' < stellar-cli.version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pinned.outputs.rust }}
+          targets: wasm32v1-none
+      - name: Install Stellar CLI
+        run: ./scripts/ci/install-stellar-cli.sh "${{ steps.pinned.outputs.stellar }}"
+      # Builds twice into fresh target dirs and compares every wasm byte for
+      # byte, then checks the vendored copies against the clean build (#58).
+      - name: Prove the build is deterministic
+        run: ./scripts/check-wasm-determinism.sh
+
+  cross-language:
+    name: Cross-language (fpmm-diff, Python models)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read pinned toolchain version
+        id: pinned
+        run: echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pinned.outputs.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "oracledesk-stellar/scripts/fpmm-diff/oracle -> target"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 model/fpmm_model.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install agents dependencies (fpmm-diff runs ts-oracle.ts via tsx)
+        run: ./scripts/ci/install-bindings.sh && cd agents && npm ci
+      - name: fpmm-diff, fpmm_model, fpmm_bounds --quick, system_model --selftest
+        run: make ci-cross
+
+  fuzz-smoke:
+    name: Fuzz smoke (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_calc_buy
+          - fuzz_calc_sell
+          - fuzz_seed_reserves
+          - fuzz_mul_div
+          - fuzz_sell_inverse
+          - fuzz_market_core_sequence
+          - fuzz_resolver_signatures
+          - fuzz_registry_sequence
+          - fuzz_resolver_committee
+          - fuzz_resolver_spec_decode
+          - fuzz_timelock_sequence
+    env:
+      # Tracked findings only; see the Findings table in fuzz/README.md.
+      ORACLEDESK_FUZZ_ALLOW: dup-signers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      # fuzz/ has its own Cargo.lock and target dir; it never touches the
+      # root workspace lockfile.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "oracledesk-stellar/fuzz -> target"
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz ${{ matrix.target }} (20k runs or 60 s)
+        run: make ci-fuzz-smoke FUZZ_TARGETS=${{ matrix.target }}
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashes-${{ matrix.target }}
+          path: oracledesk-stellar/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
 
   node:
-    name: Node (x402, agents)
+    name: Node (bindings, x402, agents)
     runs-on: ubuntu-latest
-    needs: rust
+    needs: build
+    services:
+      # #343: Redis-backed payment ledger and lease tests.
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,30 +206,23 @@ jobs:
         with:
           name: contract-wasm
           path: oracledesk-stellar/target/wasm32v1-none/release
-
       - name: Read pinned toolchain versions
-        id: pinned-node
+        id: pinned
         run: |
-          echo "rust=$(grep '^channel' oracledesk-stellar/rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
-          echo "stellar=$(cat oracledesk-stellar/stellar-cli.version)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "stellar=$(tr -d '[:space:]' < stellar-cli.version)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ steps.pinned-node.outputs.rust }}
+          toolchain: ${{ steps.pinned.outputs.rust }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "oracledesk-stellar -> target"
+          shared-key: root
       - name: Install Stellar CLI
-        run: |
-          STELLAR_VER="${{ steps.pinned-node.outputs.stellar }}"
-          curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_VER}/stellar-cli-${STELLAR_VER}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/stellar.tar.gz
-          mkdir -p "$RUNNER_TEMP/stellar-bin"
-          tar -xzf /tmp/stellar.tar.gz -C "$RUNNER_TEMP/stellar-bin" stellar
-          echo "$RUNNER_TEMP/stellar-bin" >> "$GITHUB_PATH"
+        run: ./scripts/ci/install-stellar-cli.sh "${{ steps.pinned.outputs.stellar }}"
 
       - name: Generate bindings from the built wasm
-        run: |
-          chmod +x scripts/gen-bindings.sh
-          ./scripts/gen-bindings.sh
+        run: ./scripts/gen-bindings.sh
 
       - name: Check interface compatibility and versions
         env:
@@ -156,15 +233,11 @@ jobs:
         run: git diff --exit-code -- packages/bindings
 
       - name: Install and build bindings packages
-        run: |
-          for pkg in market-core resolver treasury reasoning-registry timelock router test-oracle; do
-            (cd "packages/bindings/$pkg" && npm install && npm run build)
-          done
-
-      - name: Interface tool tests
-        run: CARGO_TARGET_DIR=target cargo test --locked --manifest-path scripts/interface-manifest/Cargo.toml
+        run: ./scripts/ci/install-bindings.sh
 
       - name: x402 — install, typecheck, test
+        env:
+          REDIS_URL: redis://localhost:6379/15
         run: |
           cd x402
           npm ci
@@ -174,13 +247,11 @@ jobs:
       - name: agents — install, typecheck, test
         run: |
           cd agents
-          npm install
+          npm ci
           npm run build
           npm test
 
-      # Fake-RPC fault injection against the real live adapter (#106). Uses
-      # the wasm downloaded above when it fits the adapter, else the vendored
-      # copies; deterministic (seeded faults, fake ledger clock), no network.
+      # Fake-RPC fault injection against the real live adapter (#106).
       - name: agents — chaos tests
         run: |
           cd agents
@@ -200,8 +271,8 @@ jobs:
           chmod +x /tmp/shfmt
           sudo mv /tmp/shfmt /usr/local/bin/shfmt
       - name: ShellCheck
-        run: shellcheck scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/test/stubs/*
+        run: shellcheck scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
       - name: shfmt
-        run: shfmt -i 2 -ci -d scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/test/stubs/*
+        run: shfmt -i 2 -ci -d scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
       - name: Run bats script tests
         run: make test-scripts

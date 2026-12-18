@@ -136,6 +136,15 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `LEASE_TTL_MS` / `LEASE_HEARTBEAT_MS` | 60000 / 10000 | staleness threshold / heartbeat period |
 | `MAKER_INTERVAL_MS` / `MAKER_JITTER_MS` | 300000 / 15000 | maker schedule |
 | `TRADER_INTERVAL_MS` / `TRADER_JITTER_MS` | 60000 / 5000 | trader schedule |
+| `EXIT_ENABLED` | `0` | enables the trader's exit pass (see [Trader exits](#trader-exits)); off by default, see the simulation result |
+| `EXIT_TAKE_PROFIT_BPS` / `EXIT_STOP_LOSS_BPS` | 2500 / 2000 | exit value vs cost basis that takes profit / stops out |
+| `EXIT_REVERSAL_BPS` | 300 | edge reversal: held side's fair value + uncertainty this far below the price |
+| `EXIT_PRECLOSE_SECS` / `EXIT_PRECLOSE_KEEP_BPS` | 1800 / 5000 | pre-close window and the fraction of the position kept through it |
+| `EXIT_HYSTERESIS_BPS` | 200 | a stop-loss also needs the belief this far below the entry price |
+| `EXIT_COOLDOWN_SECS` | 600 | no second exit, and no re-entry, in a market for this long |
+| `EXIT_IMPACT_MARGIN_BPS` | 50 | exits move the price by at most the treasury `max_impact_bps` minus this |
+| `EXIT_MIN_STROOPS` | 1000000 | an impact-clamped exit smaller than this waits for the next tick |
+| `EXIT_LIMIT_TOLERANCE_BPS` | 200 | `limit_price_bps` = min(fair − this, the sale's average price) |
 | `SHUTDOWN_GRACE_MS` | 30000 | how long shutdown waits for in-flight work |
 | `BACKOFF_BASE_MS` / `BACKOFF_MAX_MS` | 1000 / 300000 | per-task failure backoff |
 | `MAX_CONSECUTIVE_FAILURES` | 8 | consecutive failures of one task that open the circuit |
@@ -153,6 +162,10 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `WATCHER_VERDICTS_FILE` | `./watcher-verdicts.json` | operator verdicts for the manual source |
 | `WATCHER_IPFS_GATEWAY` | | gateway used to fetch metadata and evidence traces (`local://` URIs need none) |
 | `TRACE_STORE` | `local` dry-run / `ipfs` live | store selected by `createTraceStore`; live refuses `local` without the override below |
+| `TRACE_CHAIN_MODE` | `legacy` | `legacy` or `chained`; see [Chained and signed traces](#chained-and-signed-traces-349). Switching an agent to `chained` cannot be undone |
+| `TRACE_SIGNING_SECRET` | | dedicated `S...` key that signs trace attestations locally. Refused if it equals `AGENT_SECRET_KEY` |
+| `TRACE_SIGNER_URL` / `TRACE_SIGNER_PUBKEY` | | remote trace signer and its public key (`G...` or hex); use instead of `TRACE_SIGNING_SECRET`, not with it |
+| `TRACE_PUBLISH_BATCH` | 10 | most chained traces published per drain (1–100) |
 | `ALLOW_LOCAL_TRACE_STORE` | `0` | set to `1` to deliberately publish `local://` CIDs in live mode |
 | `IPFS_KUBO_API_URL` / `IPFS_KUBO_AUTH` | | raw-leaf `/api/v0/add` provider used for uploads and re-pins |
 | `IPFS_PINNING_ENDPOINT` / `IPFS_PINNING_TOKEN` / `IPFS_PINNING_ORIGINS` | | optional Pinning Service API provider; needs a serving origin |
@@ -173,6 +186,45 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `VOL_HISTORY_SLOTS` | 96 | feed records read for volatility |
 | `VOL_HYBRID_FEED_FAILURE_BPS` | 200 | hybrid markets: probability the price leg fails and signers decide |
 | `VOL_CALIBRATION_REPORT` / `VOL_CALIBRATION_REPORT_HASH` | | report from `bin/calibrate-volatility.ts` and its sha256 |
+
+## Trader exits
+
+Before #342 the trader bought and held every position to resolution. With
+`EXIT_ENABLED=1` each trader tick first runs an exit pass
+(`runtime/tasks/trader-exit.ts`) over every open market the treasury holds,
+including markets inside the buy-side close window, and only then the buy
+pass (which is skipped while `openingsAllowed` is false; exits are not).
+
+- **Rules** (`core/exit.ts`, `evaluateExit`, pure): cooldown, then pre-close
+  (reduce to `EXIT_PRECLOSE_KEEP_BPS` of the position), take-profit, stop-loss
+  (needs both the PnL threshold *and* the belief below the entry price by
+  `EXIT_HYSTERESIS_BPS`, so noise alone never stops out), and edge reversal
+  (sized by `sizeSell`'s Kelly rebalancing). PnL uses the *exit value*, the
+  collateral the curve actually returns for the shares, fee included, never
+  the mid price.
+- **Sizing** (`sizeExit`): the share count is binary-searched down until the
+  sale moves the price by at most `max_impact_bps − EXIT_IMPACT_MARGIN_BPS`
+  (read from the treasury's `get_price_policy`), never more than held;
+  `max_shares_in` is the quote plus the policy slippage, capped at the shares
+  held. An exit clamped below `EXIT_MIN_STROOPS` waits, which unwinds a large
+  position over several ticks.
+- **Cost basis** is kept per market in state (`positions`), updated on
+  confirmed buys and sells. A position with no record (for example after a
+  state reset) is reconciled from the TWAP or spot price and flagged
+  `approx`.
+- **Traces:** every exit publishes a `sell` trace (rule, PnL, exit value,
+  limit) before `agent_sell_v2` is submitted, and stays pending until pinned,
+  like buys.
+- **Soft rejections:** `PriceOutOfBand`, `PriceImpactExceeded`,
+  `SlippageExceeded`, `MarketCoreSlippageExceeded` and `Paused` log
+  `TRADER_EXIT_REJECTED`, back the market off and do not fail the task;
+  anything else propagates to the runtime's backoff.
+- At most one exit per market per tick, and no buy in a market that exited
+  this tick or is in its cooldown (`TRADER_SKIP_RECENT_EXIT`).
+
+The exit policy is **off by default**: in the simulator it lowers PnL
+variance but loses money on average against holding (see
+[simulation.md, experiment D](simulation.md#d-trader-exit-policy-hold-vs-exit)).
 
 ## Fair value for price markets
 
@@ -319,6 +371,64 @@ registered with the reasoning registry (`register_agent`), because the trace is
 published before the dispute. It never acts as an escalation member and does
 not change bond economics.
 
+## Chained and signed traces (#349)
+
+With `TRACE_CHAIN_MODE=chained`, the maker, trader, inventory, watcher and
+arbitrage tasks publish every trace with `publish_chained_trace_signed`. Each
+trace names the one before it and carries an Ed25519 attestation, so a reader
+can detect a dropped, reordered or forged decision without trusting the
+registry admin.
+
+**Queue.** `recordPendingTrace` is the only way to enqueue a trace. It ignores a
+trace hash that is already queued and stamps a monotonic `enqueuedAt`.
+`publishChain` drains the publishing agent's own traces, oldest first. Agents
+with different addresses have separate chains and separate state.
+
+**Recovery.** The chain head is stored under `traceChain` by agent address and
+flushed after every submission. If the process dies between a submission and
+that flush, the next publish fails with `ChainHeadMismatch`. The publisher then
+reads `agent_chain_head`. If the head hash is a pending trace's hash, that trace
+already landed and is marked published. Otherwise the publisher adopts the
+on-chain head and retries once.
+
+**Failures.** A trace that fails registry validation (for example `EmptyCid`,
+`CidTooLong` or `UnknownMarket`) is marked `rejected`. It used no sequence
+number, so later traces continue. Any other error leaves the trace pending with
+exponential backoff and stops the drain, which keeps the order. The trader does
+not buy while its trace is unpublished.
+
+**Signing key.** The trace key is separate from the transaction key. Both the
+local and the remote signer refuse any message that is not a well-formed
+`oracledesk-trace-v1` attestation. The remote signer receives
+`POST {"message": "<hex>"}` and answers `{"signature": "<hex>"}`; the signature
+is verified locally before use.
+
+**Switching an agent over.**
+
+1. Check that the deployed registry has `agent_chain_head`. An older deployment
+   has to be upgraded first; until then it only works in `legacy` mode.
+2. Bind the trace key to the agent with `add_signing_key`.
+3. Set `TRACE_CHAIN_MODE=chained` and one of the two signer options.
+4. Restart. `agentd` in live mode refuses to start if the key is not bound, and
+   logs `TRACE_CHAIN_ENABLED` when it is.
+
+After the first chained trace the registry refuses unchained ones from that
+agent, so going back to `legacy` also stops `agentd` at startup. Dry-run never
+signs or submits; it logs `TRACE_CHAIN_DRY_RUN` with the sequence number it
+would have used.
+
+**Decision traces.** The registry has no entrypoint that takes a decision hash,
+chained or not. In chained mode the trader's buy traces are chained and signed
+like any other, and the decision hash stays in local state.
+
+**Audit.** This walks an agent's chain from genesis and checks every link and
+signature locally. It exits 1 if a link is broken, a signature is invalid or a
+trace is unsigned:
+
+```bash
+npx tsx bin/audit.ts chain <agent-address>
+```
+
 ## Trace availability (#325)
 
 An audit trail is only useful while its bytes can be fetched. The `availability`
@@ -366,6 +476,38 @@ operator cannot accidentally give the availability task a trading key.
 reporter; admin flags are untouched. x402 does **not** run a monitor: the old
 `x402/trace-availability-monitor.ts` scanner was dead code with no integrity
 check and no bytes to re-pin, and has been removed in favour of this task.
+
+## RPC endpoints (#359)
+
+`STELLAR_RPC_URLS` lists RPC endpoints in priority order, comma-separated
+(http(s) only, duplicates dropped). It takes precedence over
+`STELLAR_RPC_URL`, which still works for a single endpoint; `rpcUrl` in the
+config is the first entry.
+
+At startup every endpoint's network passphrase is checked. An endpoint
+serving another network always stops a live start. An unreachable endpoint is
+logged as a warning while at least one other endpoint answers, and stops a
+live start only when none do. The contract-instance check runs on the first
+endpoint that answered.
+
+`stellar/rpc-pool.ts` provides the pool the adapter, state reader and event
+subscriber will route through:
+
+- **High-water mark.** The pool keeps the highest `latestLedger` it has
+  accepted and refuses (`StaleResponseError`) any response more than
+  `maxLagLedgers` (default 1) behind it. Persist it through a
+  `HighWaterStore` so a restart onto a lagging provider cannot move decisions
+  back in time.
+- **Scoring.** `pick()` prefers endpoints that are up, then not lagging, then
+  the lowest latency EWMA plus an error-rate penalty. A failed endpoint is
+  skipped with exponential backoff and retried afterwards.
+- **Sticky sessions.** `session()` pins one endpoint for a simulate-then-submit
+  pair. On failure before signing, `failover()` moves to an untried endpoint
+  and the caller re-simulates there; a simulation from another provider is
+  never reused.
+
+Wiring the pool into the adapter, submission polling, cross-checked reads and
+the event subscriber follows separately.
 
 ## State archival
 

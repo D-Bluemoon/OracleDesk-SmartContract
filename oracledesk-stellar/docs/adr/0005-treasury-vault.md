@@ -85,10 +85,8 @@ reported item, so they cannot silently drift NAV.
 
 Resolution can only raise the true floor above the stored open-market value
 (`settle_value(y, n) >= min(y, n)`, including void), so an unrefreshed
-contribution remains conservative. A fully finalized market whose balance has
-been swept must be detected with market-core's `settle_state(id).closed`, which
-sets the contribution to zero; that detection lands with the refreshed
-market-core wasm and bindings.
+contribution remains conservative. A market closed by `finalize_market` is
+different: see "Finalized markets" below.
 
 The index is capped at `MAX_OPEN_MARKETS = 128`. Position-only markets have no
 read cost in NAV once migrated; LP marks are bounded separately by what one
@@ -99,6 +97,50 @@ read cost in NAV once migrated; LP marks are bounded separately by what one
 | 32 | `nav()` alone | ~81 MB | O(1) storage reads |
 | 16 | `deposit` | ~40.4 MB | O(1) storage reads |
 | 128 | `deposit` / `request_withdraw` | over the 40 MiB limit | budget scenario to be regenerated with fresh bindings |
+
+### Finalized markets
+
+`market-core.finalize_market` is permissionless after the redemption deadline
+and pays a market's whole remaining balance out, partly or wholly to this
+treasury. From that moment the money is in idle, so a closed market is worth
+zero as a holding (#351):
+
+- `holdings_value` returns zero once `settle_state(id).closed`.
+- Cached marks do not know about an outside call, so `compute_nav` subtracts
+  the contributions of closed markets. That needs a walk, but only once a
+  market can have been closed: `NextClosable` holds the earliest
+  `finalized_at + horizon_secs` over the index (for an open market, now plus
+  its horizon). Before it, the check is one instance read; after it, one
+  `close_deadlines` call per market-core covers the whole index.
+  `sweep_closed_markets` moves it forward again. Treasuries upgraded in place
+  start without it and walk until the first complete sweep.
+
+NAV therefore moves at finalization only by the **windfall**: what arrived
+beyond the treasury's own share (other holders' forfeits, void dust, protocol
+and LP fees). That jump is public and predictable, so a deposit right before
+it can capture part of it; epoch pricing is the answer to that, not this rule.
+
+`settle_market`, `realize`, the batch calls and the permissionless
+`sweep_closed_markets` (up to `MAX_SWEEP_BATCH = 5` per call) all settle a
+closed market the same way:
+
+- The amounts come from market-core's `finalize_receipt`. Each leg counts only
+  if its recipient is this treasury, so a sweep paid to another treasury books
+  nothing.
+- The own share is `settle_value` of the holdings in the market's mark, plus
+  the LP remainder if the treasury was the LP. It is booked as proceeds, so
+  PnL and the drawdown window see the market's true result. The mark is used
+  because market-core reports closed positions as zero and lets anyone purge
+  them.
+- The rest goes to the `protocol_windfall` counter and
+  `FinalizeWindfallBooked`, outside PnL and drawdown. A market that was fully
+  settled *before* it was finalized is not revisited: its sweep raises NAV but
+  not this counter.
+- Markets closed before receipts existed cannot be split. They are closed with
+  no proceeds, i.e. at a loss of their remaining cost.
+
+`redeem` and `claim_pool_remainder` on a closed market fail with
+`MarketClosedOut`.
 
 ### Shares
 
@@ -392,8 +434,8 @@ A market-core moves through three states in a treasury: **current** (the
   the caps, never released by a retirement).
 - `settle_market_on(caller, core, market_id)` is `settle_market` for the
   current core or any legacy core. A market market-core already finalized
-  (`RedemptionClosed`: residual collateral swept, `Position` entries left
-  behind) counts as settled with nothing left to collect.
+  (`RedemptionClosed`) has nothing left to collect; the share its sweep paid
+  is booked as described under "Finalized markets".
 - `retire_core(core)` is permissionless and succeeds only for a legacy,
   non-current, not yet retired core with no index entries and no open
   exposures. It subtracts the core's `net` from `NetTotal` (so leftover cost

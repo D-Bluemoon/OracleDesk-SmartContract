@@ -21,6 +21,7 @@ import { Address, Keypair, StrKey, rpc, xdr } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { ConfigError, type AgentMode } from "../runtime/config.js";
 import type { AgentRole, Deployments } from "../stellar/adapter.js";
+import { parseRpcUrls } from "../stellar/rpc-pool.js";
 import { DEFAULT_FEE_POLICY, type ActionClass, type FeePercentile, type FeePolicy, type FeeRule } from "../stellar/fees.js";
 
 /** The watcher signs with its own key and is not a treasury agent. */
@@ -226,6 +227,18 @@ export const EnvSchema = z.object({
   STELLAR_NETWORK: z.enum(NETWORK_NAMES, { error: (i) => `must be one of ${NETWORK_NAMES.join(", ")}, got ${JSON.stringify(i.input)}` }).default("testnet"),
   STELLAR_NETWORK_PASSPHRASE: z.string().min(1, "must not be empty").optional(),
   STELLAR_RPC_URL: z.url({ protocol: /^https?$/, error: "must be an http(s) URL" }).optional(),
+  /** Ordered, comma-separated RPC endpoints (#359). Takes precedence over STELLAR_RPC_URL. */
+  STELLAR_RPC_URLS: z
+    .string()
+    .optional()
+    .superRefine((value, ctx) => {
+      if (value === undefined) return;
+      try {
+        parseRpcUrls(value);
+      } catch (err) {
+        ctx.addIssue({ code: "custom", message: err instanceof Error ? err.message : String(err) });
+      }
+    }),
   AGENT_SECRET_KEY: secretField,
   AGENT_LEASE: z.enum(["none", "file", "pg"]).default("file"),
   AGENT_LEASE_PG_URL: z.string().url().optional(),
@@ -261,6 +274,18 @@ export const EnvSchema = z.object({
   MAKER_HEDGE_DAILY_STROOPS: stroopsField(1_000_000_000n, 1n),
   MAKER_HEDGE_MIN_SECS_TO_CLOSE: intField(300, 0, 365 * 86_400),
   DEADLINE_SECS: intField(60, 1, 86_400),
+  // #342 trader exit policy. Off by default (see docs/simulation.md).
+  EXIT_ENABLED: z.string().optional(),
+  EXIT_TAKE_PROFIT_BPS: intField(2_500, 0, 1_000_000),
+  EXIT_STOP_LOSS_BPS: bpsField(2_000),
+  EXIT_REVERSAL_BPS: bpsField(300),
+  EXIT_PRECLOSE_SECS: intField(1_800, 0, 365 * 86_400),
+  EXIT_PRECLOSE_KEEP_BPS: bpsField(5_000),
+  EXIT_HYSTERESIS_BPS: bpsField(200),
+  EXIT_COOLDOWN_SECS: intField(600, 0, 30 * 86_400),
+  EXIT_IMPACT_MARGIN_BPS: bpsField(50),
+  EXIT_MIN_STROOPS: stroopsField(1_000_000n, 1n),
+  EXIT_LIMIT_TOLERANCE_BPS: bpsField(200),
   MARKET_CLOSE_IN_SECS: intField(3600, 1, 365 * 86_400),
   AGENT_STARTUP_PROBE_TIMEOUT_MS: intField(DEFAULT_PROBE_TIMEOUT_MS, 1, 600_000),
   AGENT_ALLOW_MAINNET: z.string().optional(),
@@ -310,6 +335,12 @@ export const EnvSchema = z.object({
   RESTORE_MAX_FEE_STROOPS: stroopsField(DEFAULT_RESTORE_MAX_FEE, 0n),
   RESTORE_DAILY_BUDGET_STROOPS: stroopsField(DEFAULT_RESTORE_DAILY_BUDGET, 0n),
   RESTORE_MAX_RETRIES: intField(DEFAULT_RESTORE_MAX_RETRIES, 0, 10),
+  // #349: chained + signed trace publishing. Legacy until a key is bound.
+  TRACE_CHAIN_MODE: z.enum(["legacy", "chained"], { error: (i) => `must be legacy or chained, got ${JSON.stringify(i.input)}` }).default("legacy"),
+  TRACE_SIGNING_SECRET: z.string().min(1).optional(),
+  TRACE_SIGNER_URL: z.string().url().optional(),
+  TRACE_SIGNER_PUBKEY: z.string().min(1).optional(),
+  TRACE_PUBLISH_BATCH: intField(10, 1, 100),
   ...FEE_ENV_FIELDS,
   USDC_CONTRACT_ID: contractIdField,
   MARKET_CORE_CONTRACT_ID: contractIdField,
@@ -504,6 +535,23 @@ export interface TradingConfig {
   fairUncertaintyBps: number;
   /** #331 volatility-model estimator settings. */
   volatility: VolatilityConfig;
+  /** #342 exit policy; `enabled` defaults to false. */
+  exit: ExitConfig;
+}
+
+export interface ExitConfig {
+  enabled: boolean;
+  takeProfitBps: number;
+  stopLossBps: number;
+  reversalBps: number;
+  preCloseSecs: number;
+  preCloseKeepBps: number;
+  hysteresisBps: number;
+  cooldownSecs: number;
+  impactMarginBps: number;
+  /** Stroops, as a decimal string so the config stays JSON-printable. */
+  minExitStroops: string;
+  limitToleranceBps: number;
 }
 
 export interface VolatilityConfig {
@@ -555,7 +603,16 @@ export interface RestoreConfig {
   maxRetries: number;
 }
 
-/** Cross-market arbitrage (#108, #368); off unless ARB_ENABLED. */
+/** Chained, signed trace publishing (#349). Secrets are never printed. */
+export interface TraceChainSettings {
+  mode: "legacy" | "chained";
+  signingSecret?: string;
+  signerUrl?: string;
+  signerPubkey?: string;
+  batch: number;
+}
+
+/** Cross-market arbitrage (#108); off unless ARB_ENABLED. */
 export interface ArbConfig {
   enabled: boolean;
   relationsFile?: string;
@@ -588,7 +645,10 @@ export interface MakerConfig {
 
 /** The settings a trader or maker run needs that do not depend on a deployment. */
 export interface Tunables {
+  /** The first of `rpcUrls`, kept for callers that use one endpoint. */
   rpcUrl: string;
+  /** Every configured endpoint, in priority order (#359). */
+  rpcUrls: string[];
   traceStoreDir: string;
   fee: FeePolicy;
   trading: TradingConfig;
@@ -598,8 +658,7 @@ export interface Tunables {
   watcher: WatcherConfig;
   arb: ArbConfig;
   restore: RestoreConfig;
-  /** #366: cadence for the trader's treasury `rebalance_yield` keeper call. */
-  rebalanceIntervalMs?: number;
+  traceChain: TraceChainSettings;
   /** Runtime knobs (lease, state file, backoff, trace store selection) still
    * read by runtime/wiring.ts. Never printed: it may hold secrets. */
   env: NodeJS.ProcessEnv;
@@ -644,8 +703,12 @@ export function parseTunables(env: NodeJS.ProcessEnv): Tunables {
 }
 
 function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
+  const rpcUrls = e.STELLAR_RPC_URLS
+    ? parseRpcUrls(e.STELLAR_RPC_URLS)
+    : [e.STELLAR_RPC_URL ?? NETWORKS[e.STELLAR_NETWORK].rpcUrl ?? ""];
   return {
-    rpcUrl: e.STELLAR_RPC_URL ?? NETWORKS[e.STELLAR_NETWORK].rpcUrl ?? "",
+    rpcUrl: rpcUrls[0]!,
+    rpcUrls,
     traceStoreDir: e.TRACE_STORE_DIR ?? "./.traces",
     fee: feePolicyFromEnv(e),
     trading: {
@@ -666,6 +729,19 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
         hybridFeedFailureBps: e.VOL_HYBRID_FEED_FAILURE_BPS!,
         calibrationReport: e.VOL_CALIBRATION_REPORT,
         calibrationReportHash: e.VOL_CALIBRATION_REPORT_HASH,
+      },
+      exit: {
+        enabled: truthy(e.EXIT_ENABLED),
+        takeProfitBps: e.EXIT_TAKE_PROFIT_BPS!,
+        stopLossBps: e.EXIT_STOP_LOSS_BPS!,
+        reversalBps: e.EXIT_REVERSAL_BPS!,
+        preCloseSecs: e.EXIT_PRECLOSE_SECS!,
+        preCloseKeepBps: e.EXIT_PRECLOSE_KEEP_BPS!,
+        hysteresisBps: e.EXIT_HYSTERESIS_BPS!,
+        cooldownSecs: e.EXIT_COOLDOWN_SECS!,
+        impactMarginBps: e.EXIT_IMPACT_MARGIN_BPS!,
+        minExitStroops: e.EXIT_MIN_STROOPS.toString(),
+        limitToleranceBps: e.EXIT_LIMIT_TOLERANCE_BPS!,
       },
     },
     maker: {
@@ -724,8 +800,34 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
       dailyBudgetStroops: e.RESTORE_DAILY_BUDGET_STROOPS,
       maxRetries: e.RESTORE_MAX_RETRIES!,
     },
+    traceChain: {
+      mode: e.TRACE_CHAIN_MODE,
+      signingSecret: e.TRACE_SIGNING_SECRET,
+      signerUrl: e.TRACE_SIGNER_URL,
+      signerPubkey: e.TRACE_SIGNER_PUBKEY,
+      batch: e.TRACE_PUBLISH_BATCH!,
+    },
     env,
   };
+}
+
+/** #349: chained mode needs exactly one trace signer, separate from the transaction key. */
+export function traceChainIssues(e: Pick<ParsedEnv, "TRACE_CHAIN_MODE" | "TRACE_SIGNING_SECRET" | "TRACE_SIGNER_URL" | "TRACE_SIGNER_PUBKEY" | "AGENT_SECRET_KEY">): string[] {
+  const issues: string[] = [];
+  const local = e.TRACE_SIGNING_SECRET !== undefined;
+  const remote = e.TRACE_SIGNER_URL !== undefined || e.TRACE_SIGNER_PUBKEY !== undefined;
+  if (local && remote) issues.push("set either TRACE_SIGNING_SECRET or TRACE_SIGNER_URL + TRACE_SIGNER_PUBKEY, not both");
+  if (remote && (e.TRACE_SIGNER_URL === undefined || e.TRACE_SIGNER_PUBKEY === undefined)) {
+    issues.push("TRACE_SIGNER_URL and TRACE_SIGNER_PUBKEY must be set together");
+  }
+  if (local) {
+    if (!StrKey.isValidEd25519SecretSeed(e.TRACE_SIGNING_SECRET!)) issues.push("TRACE_SIGNING_SECRET is not a valid S... secret");
+    else if (e.TRACE_SIGNING_SECRET === e.AGENT_SECRET_KEY) issues.push("TRACE_SIGNING_SECRET must be a dedicated key, not AGENT_SECRET_KEY");
+  }
+  if (e.TRACE_CHAIN_MODE === "chained" && !local && !remote) {
+    issues.push("TRACE_CHAIN_MODE=chained needs TRACE_SIGNING_SECRET or TRACE_SIGNER_URL + TRACE_SIGNER_PUBKEY");
+  }
+  return issues;
 }
 
 /** Every unmet mainnet condition, empty when mainnet is fully opted into. */
@@ -736,7 +838,9 @@ export function mainnetInterlock(e: ParsedEnv, deploymentsFile: string, deployme
   if (basename(deploymentsFile) === "testnet.json") unmet.push(`deployment file must not be testnet.json (got ${deploymentsFile})`);
   if (deployments?.network !== "mainnet") unmet.push(`deployment record must declare "network": "mainnet"`);
   if (e.AGENT_ALLOW_MAINNET !== MAINNET_OPT_IN) unmet.push(`AGENT_ALLOW_MAINNET must be exactly ${MAINNET_OPT_IN}`);
-  if (!e.STELLAR_RPC_URL) unmet.push("STELLAR_RPC_URL must be set explicitly (mainnet has no default)");
+  if (!e.STELLAR_RPC_URL && !e.STELLAR_RPC_URLS) {
+    unmet.push("STELLAR_RPC_URL or STELLAR_RPC_URLS must be set explicitly (mainnet has no default)");
+  }
   return unmet.map((m) => `mainnet refused: ${m}`);
 }
 
@@ -760,6 +864,7 @@ export async function loadAgentConfig(o: LoadAgentConfigOptions): Promise<AgentC
   }
   if (offline && mode === "live") issues.push("--offline is only allowed in dry-run: live mode must verify the network first");
   if ((e.ARB_ENABLED === "1" || e.ARB_ENABLED === "true") && !e.ARB_RELATIONS_FILE) issues.push("ARB_ENABLED needs ARB_RELATIONS_FILE");
+  issues.push(...traceChainIssues(e));
   // #331: live trading uses estimator output only; a static fair value would
   // trade every market at one made-up probability.
   if (mode === "live" && e.FAIR_VALUE_BPS !== undefined) {
@@ -879,18 +984,31 @@ export async function loadAgentConfig(o: LoadAgentConfigOptions): Promise<AgentC
 /** Live: any failure is fatal. Dry-run: failures are reported and startup continues. */
 async function verifyNetwork(cfg: AgentConfig, probe: NetworkProbe, log: (m: string) => void): Promise<void> {
   const problems: string[] = [];
-  try {
-    const actual = await probe.passphrase(cfg.rpcUrl);
-    if (actual !== cfg.networkPassphrase) {
-      problems.push(`RPC ${cfg.rpcUrl} serves "${actual}", but STELLAR_NETWORK=${cfg.network} expects "${cfg.networkPassphrase}"`);
+  // Every endpoint must serve the expected network: a wrong passphrase is
+  // always a problem. Unreachable endpoints are only a problem when none of
+  // them can be reached; otherwise the pool routes around them.
+  const urls = cfg.rpcUrls?.length ? cfg.rpcUrls : [cfg.rpcUrl];
+  const unreachable: string[] = [];
+  const reachable: string[] = [];
+  for (const url of urls) {
+    try {
+      const actual = await probe.passphrase(url);
+      if (actual !== cfg.networkPassphrase) {
+        problems.push(`RPC ${url} serves "${actual}", but STELLAR_NETWORK=${cfg.network} expects "${cfg.networkPassphrase}"`);
+      } else {
+        reachable.push(url);
+      }
+    } catch (err) {
+      unreachable.push(`could not read the network passphrase from ${url}: ${err instanceof Error ? err.message : String(err)}`);
     }
-  } catch (err) {
-    problems.push(`could not read the network passphrase from ${cfg.rpcUrl}: ${err instanceof Error ? err.message : String(err)}`);
   }
+  if (reachable.length === 0) problems.push(...unreachable);
+  else for (const u of unreachable) log(`[config] warning: ${u}`);
+  const rpcUrl = reachable[0] ?? cfg.rpcUrl;
   if (problems.length === 0) {
     const names = Object.fromEntries(Object.entries(cfg.deployments.contracts).map(([k, v]) => [v, k]));
     try {
-      const { missing, archived } = await probe.contractsExist(cfg.rpcUrl, Object.values(cfg.deployments.contracts));
+      const { missing, archived } = await probe.contractsExist(rpcUrl, Object.values(cfg.deployments.contracts));
       for (const id of missing) {
         problems.push(`contracts.${names[id]} ${id} does not exist on ${cfg.network}: the deployment record ${cfg.deploymentsFile} is stale (network reset or wrong file). Redeploy with scripts/deploy-testnet.sh or set DEPLOYMENTS_FILE`);
       }
@@ -898,7 +1016,7 @@ async function verifyNetwork(cfg: AgentConfig, probe: NetworkProbe, log: (m: str
         problems.push(`contracts.${names[id]} ${id} is archived on ${cfg.network}: restore it (stellar contract restore --id ${id}) before running the agent`);
       }
     } catch (err) {
-      problems.push(`could not check contract instances on ${cfg.rpcUrl}: ${err instanceof Error ? err.message : String(err)}`);
+      problems.push(`could not check contract instances on ${rpcUrl}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   if (problems.length === 0) return;
@@ -909,7 +1027,7 @@ async function verifyNetwork(cfg: AgentConfig, probe: NetworkProbe, log: (m: str
 /** A printable copy of the config. The secret becomes its public key; the raw
  * environment is dropped entirely. */
 export function describeConfig(cfg: AgentConfig): Record<string, unknown> {
-  const { env: _env, agentSecret, fee, trading, maker, inventory, events, watcher, arb, restore, ...rest } = cfg;
+  const { env: _env, agentSecret, fee, trading, maker, inventory, events, watcher, arb, restore, traceChain, ...rest } = cfg;
   const { feePayerSecret, ...feeRest } = fee;
   const strings = (o: object) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "bigint" ? v.toString() : v]));
   const printableFee = {
@@ -932,6 +1050,15 @@ export function describeConfig(cfg: AgentConfig): Record<string, unknown> {
       maxRetries: restore.maxRetries,
     },
     agentSecret: agentSecret ? { publicKey: Keypair.fromSecret(agentSecret).publicKey(), redacted: true } : null,
+    traceChain: {
+      mode: traceChain.mode,
+      batch: traceChain.batch,
+      signer: traceChain.signingSecret
+        ? { publicKey: Keypair.fromSecret(traceChain.signingSecret).publicKey(), redacted: true }
+        : traceChain.signerUrl
+          ? { url: traceChain.signerUrl, publicKey: traceChain.signerPubkey }
+          : null,
+    },
     trading: {
       ...trading,
       tradeSizeStroops: trading.tradeSizeStroops.toString(),

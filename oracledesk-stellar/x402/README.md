@@ -52,6 +52,8 @@ works). It is not reachable through the public API port. Without
 | `x402_stage_total` | counter | `stage` = `prepare\|verify\|settle\|deliver`, `outcome` = `ok\|error\|timeout\|replay`, `network` |
 | `x402_stage_duration_seconds` | histogram | `stage`, `network` |
 | `x402_upstream_duration_seconds` | histogram | `upstream` = `facilitator_verify\|facilitator_settle\|registry\|ipfs`, `outcome` = `ok\|error\|timeout` |
+| `x402_trace_cache_total` | counter | `tier` = `memory\|disk\|all`, `result` = `hit\|miss\|poisoned` |
+| `x402_gateway_duration_seconds` | histogram | `gateway` (position in `IPFS_GATEWAY_URLS`, from 0), `outcome` = `ok\|http\|timeout\|too_large\|mismatch` |
 | `x402_ledger_transitions_total` | counter | `from` (the allowed source states, comma-joined), `to` |
 | `x402_ledger_entries` | gauge | `state` (every `PaymentState`), sampled from the ledger on scrape |
 | `x402_errors_total` | counter | `kind` (the error codes below) |
@@ -98,13 +100,54 @@ verification/settlement rejections keep the x402 protocol body.
 | `registry_unavailable` | 503 | Registry RPC outage (`Retry-After: 30`); not a 404 |
 | `registry_restore_required` | 503 | Registry entry archived; restore needed (#329) |
 | `trace_not_found` | 404 | The registry has no such trace |
-| `gateway_unavailable` | 502 | IPFS gateway failed or trace loading timed out |
-| `trace_hash_mismatch` | 502 | Fetched bytes do not match the on-chain hash |
+| `gateway_unavailable` | 502 | No IPFS gateway served the trace, its locator is unsupported, or loading timed out |
+| `trace_too_large` | 502 | Every gateway's copy exceeds `X402_TRACE_MAX_BYTES` |
+| `trace_hash_mismatch` | 502 | Every gateway returned bytes that do not match the on-chain hash |
 | `trace_invalid_json` | 502 | Trace bytes are not JSON |
 | `ledger_unavailable` | 503 | The payment ledger could not be read or written |
 | `payment_conflict` | 409 | Payment in progress or bound to another purchase |
 | `verdict_refused` | 410 / policy | Registry verdict refuses sale (body keeps its `verdict`) |
 | `internal` | 502 | Anything unclassified |
+
+## Trace cache and gateway failover (#350)
+
+Trace bytes are loaded, checked against the registry `trace_hash` and cached
+before any verify or settle call, so a trace that cannot be served is never
+paid for.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `IPFS_GATEWAY_URLS` | `IPFS_GATEWAY_URL` | Comma-separated gateways, in order of preference |
+| `X402_TRACE_MAX_BYTES` | `262144` | Largest trace accepted; enforced while streaming |
+| `X402_GATEWAY_TIMEOUT_MS` | `4000` | Time one gateway gets to answer |
+| `X402_GATEWAY_HEDGE_MS` | `300` | Wait before also asking the next gateway |
+| `X402_TRACE_CACHE_BYTES` | `33554432` | Memory cache size |
+| `X402_TRACE_CACHE_DIR` | unset | Enables the disk cache in this directory |
+| `X402_TRACE_CACHE_DISK_BYTES` | `268435456` | Disk cache size |
+
+Invalid numbers stop startup. `X402_TRACE_LOAD_TIMEOUT_MS` still bounds the
+whole load.
+
+**Gateways.** The next gateway starts as soon as the previous one fails, or
+after the hedge delay. The first response with the right hash wins and the
+others are aborted. Three failures in a row open a gateway's breaker for 30
+seconds, and wrong bytes count as two. If every breaker is open, all gateways
+are tried anyway. Redirects must keep the scheme, at most three.
+
+Locators must be a CID, `/ipfs/<cid>` or `ipfs://<cid>`. Anything else,
+including `local://`, is refused without a request.
+
+**Cache.** Entries are keyed by `trace_hash` and hold only bytes with that
+SHA-256. Disk entries are checked again on every read; a bad one is deleted
+and counted as `poisoned`. One entry may use at most a quarter of a tier.
+Concurrent requests for a trace share one fetch, and a failed load is
+remembered for 5 seconds.
+
+**Several replicas.** Each replica has its own memory and disk cache, with no
+coordination: a content-addressed entry cannot be stale. Replicas may share
+one `X402_TRACE_CACHE_DIR` volume, because writes are atomic renames and reads
+are verified. Each replica then applies the size limit to the entries it has
+seen, so leave room on the volume. Trace bytes are not cached in Redis.
 
 ## Signed delivery receipts (#330)
 
@@ -134,3 +177,49 @@ Put the output in `X402_RECEIPT_KEYS` (or a file named by
 Buyers verify offline with `verifyReceipt(receipt, await fetchKeySet(origin))`
 from `verify-client.ts` (browser-safe). Golden vectors:
 `docs/vectors/x402-receipt-v1.json`, regenerated with `npx tsx receipt-vectors.ts`.
+
+## Multiple instances (#343)
+
+`X402_STORE` selects the payment ledger: `sqlite` (default, single instance),
+`memory` (tests), or `redis` for several replicas behind a load balancer.
+`X402_LEDGER` is a deprecated alias.
+
+With `X402_STORE=redis` (`REDIS_URL` required, `ioredis` is an optional
+dependency loaded only then):
+
+- **One source of truth.** `RedisPaymentLedger` (`redis-payment-ledger.ts`)
+  keeps each payment in the hash `x402:pay:{id}`. There is no second payment
+  keyspace; `PaymentLeases` (`payment-leases.ts`, which replaces
+  `payment-coordinator.ts` and fixes its empty-token renew/release) only
+  decides who may move a payment.
+- **Fencing.** A request acquires `lock:pay:{id}` before claiming (another
+  replica holding it gets `409 payment_in_progress` with `Retry-After`).
+  Every ledger transition carries the lease's fence, and a Lua script checks
+  the from-state and fence atomically. A lower fence is a stale owner and
+  fails with `LedgerConflict`; a higher fence may take over only a
+  `verifying` row, or move a row to `indeterminate`, never back into
+  `settling`. The lease is re-checked right before `verifying → settling`;
+  after that nothing aborts the settle. The memory and SQLite ledgers apply
+  the same rule (SQLite schema v3 adds `fence`, `owner`, `settle_started_at`).
+- **Reconcile.** The periodic `reconcileStuck` only moves `verifying`/`settling`
+  rows older than the settlement bound **and** whose lease no longer exists.
+- **`indeterminate`** means a settle may or may not have reached the chain
+  (crash or lease loss mid-settle). The payment is never settled again
+  automatically; the settlement reconciler or an operator decides from chain
+  state. A client retry gets the conflict answer, not a second settle.
+
+Redis requirements: a single primary with `appendonly yes` (`appendfsync
+everysec`). Startup fails if AOF is off unless `X402_ALLOW_VOLATILE_REDIS=1`.
+Even with AOF a failover can lose about a second of writes. Fence counters
+(`fence:pay:{id}`) never expire, so they stay monotonic for as long as the
+ledger row exists. Terminal rows expire after `X402_LEDGER_RETENTION_DAYS`
+(30). Each payment record (verified response body plus trace bytes) is
+capped by `X402_REDIS_MAX_BODY_BYTES` (4 MiB): size Redis memory as roughly
+that times the payments kept. Other settings: `X402_LOCK_TTL_MS` (30000,
+renewed every third), `X402_INSTANCE_ID` (default: hostname).
+
+Topology: `docker compose up --build` at the repo root runs `x402-1` and
+`x402-2` (`Dockerfile.x402`, build context `oracledesk-stellar/`) against an
+AOF-enabled Redis. Tests: `REDIS_URL=redis://localhost:6379/15 npm test` runs
+the Redis ledger, lease and two-replica tests in `fencing.test.ts` (skipped
+without `REDIS_URL`; CI runs them with a Redis service).
