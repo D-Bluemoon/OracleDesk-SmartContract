@@ -3834,7 +3834,7 @@ impl Treasury {
             Self::record_proceeds(env, core, market_id, redeemed)?;
         }
 
-        let m = client.get_market(&market_id);
+        let m = core_call(client.try_get_market(&market_id))?;
         if matches!(m.status, MarketStatus::Open) {
             return Err(Error::MarketNotFinal);
         }
@@ -4207,16 +4207,23 @@ impl Treasury {
     ) -> Result<(), Error> {
         Self::require_admin(&env)?;
         Self::validate_drawdown_config(max_drawdown, window_days)?;
+        let prev_window = env
+            .storage()
+            .instance()
+            .get::<_, DrawdownConfig>(&DataKey::DrawdownCfg)
+            .map(|c| c.window_days);
         let cfg = DrawdownConfig {
             max_drawdown,
             window_days,
         };
         env.storage().instance().set(&DataKey::DrawdownCfg, &cfg);
-        let head_day = env.ledger().timestamp() / DAY_SECONDS;
-        env.storage().instance().set(
-            &DataKey::PnlDays,
-            &Self::empty_pnl_days(&env, head_day, window_days),
-        );
+        if prev_window != Some(window_days) || !env.storage().instance().has(&DataKey::PnlDays) {
+            let head_day = env.ledger().timestamp() / DAY_SECONDS;
+            env.storage().instance().set(
+                &DataKey::PnlDays,
+                &Self::empty_pnl_days(&env, head_day, window_days),
+            );
+        }
         Ok(())
     }
 
@@ -6714,7 +6721,7 @@ impl Treasury {
                 bucket_start: cur_start,
                 count: 1,
             });
-            while active_buckets.len() > CREATION_BUCKETS {
+            while active_buckets.len() > CREATION_BUCKETS + 1 {
                 active_buckets.remove(0);
             }
         }
@@ -6911,12 +6918,12 @@ impl Treasury {
 
     fn realize_if_empty(env: &Env, core: &Address, market_id: u64) -> Result<(), Error> {
         let client = MarketCoreClient::new(env, core);
-        let m = client.get_market(&market_id);
+        let m = core_call(client.try_get_market(&market_id))?;
         if matches!(m.status, MarketStatus::Open) {
             return Ok(());
         }
         let treasury_addr = env.current_contract_address();
-        let pos = client.get_position(&market_id, &treasury_addr);
+        let pos = core_call(client.try_get_position(&market_id, &treasury_addr))?;
         let lp_settled = m.creator != treasury_addr || m.lp_claimed;
         if pos.yes == 0 && pos.no == 0 && lp_settled {
             Self::realize_pnl(env, core, market_id)?;
@@ -11267,6 +11274,78 @@ mod test {
     }
 
     #[test]
+    fn settlement_paths_produce_identical_pnl_and_net_position() {
+        #[derive(Clone, Copy)]
+        enum SettlePath {
+            RedeemThenClaimLp,
+            ClaimLpThenRedeem,
+            PermissionlessSettle,
+            RedeemThenSettle,
+        }
+
+        let paths = [
+            SettlePath::RedeemThenClaimLp,
+            SettlePath::ClaimLpThenRedeem,
+            SettlePath::PermissionlessSettle,
+            SettlePath::RedeemThenSettle,
+        ];
+
+        let mut baseline: Option<(MarketPnl, NetPosition)> = None;
+        for (idx, path) in paths.iter().enumerate() {
+            let f = fixture_with_caps(200 * USDC, 500 * USDC, 600 * USDC);
+            let close = f.env.ledger().timestamp() + 1000;
+            let mut q = [0u8; 32];
+            q[0] = 30 + idx as u8;
+            let mut s = [0u8; 32];
+            s[0] = 40 + idx as u8;
+            let market_id = f.treasury.agent_create_market(
+                &f.agent,
+                &BytesN::from_array(&f.env, &q),
+                &BytesN::from_array(&f.env, &s),
+                &String::from_str(&f.env, "ipfs://equiv"),
+                &Category::Crypto,
+                &close,
+                &(100 * USDC),
+                &5000u32,
+            );
+            f.treasury
+                .agent_buy(&f.agent, &market_id, &Outcome::Yes, &(20 * USDC), &0);
+            f.env.ledger().set_timestamp(close + 1);
+            f.market_core.resolve(&market_id, &Outcome::Yes);
+
+            let caller = Address::generate(&f.env);
+            match path {
+                SettlePath::RedeemThenClaimLp => {
+                    f.treasury.redeem(&f.agent, &market_id);
+                    f.treasury.claim_pool_remainder(&f.agent, &market_id);
+                }
+                SettlePath::ClaimLpThenRedeem => {
+                    f.treasury.claim_pool_remainder(&f.agent, &market_id);
+                    f.treasury.redeem(&f.agent, &market_id);
+                }
+                SettlePath::PermissionlessSettle => {
+                    f.treasury.settle_market(&caller, &market_id);
+                }
+                SettlePath::RedeemThenSettle => {
+                    f.treasury.redeem(&f.agent, &market_id);
+                    f.treasury.settle_market(&caller, &market_id);
+                }
+            }
+
+            let pnl = f.treasury.market_pnl(&market_id);
+            let net = f.treasury.net_position(&market_id);
+            assert!(pnl.realized);
+            match &baseline {
+                None => baseline = Some((pnl, net)),
+                Some((exp_pnl, exp_net)) => {
+                    assert_eq!(pnl, *exp_pnl);
+                    assert_eq!(net, *exp_net);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn settle_market_is_idempotent_and_never_errors_on_retry() {
         let f = fixture();
         f.treasury
@@ -11707,6 +11786,22 @@ mod test {
     }
 
     #[test]
+    fn set_drawdown_config_preserves_ring_when_window_unchanged() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
+        });
+        let before = f.treasury.window_pnl();
+        assert_eq!(before, -(25 * USDC));
+
+        f.treasury.set_drawdown_config(&(80 * USDC), &7u32);
+        assert_eq!(f.treasury.window_pnl(), before);
+
+        f.treasury.set_drawdown_config(&(80 * USDC), &8u32);
+        assert_eq!(f.treasury.window_pnl(), 0);
+    }
+
+    #[test]
     fn realize_is_idempotent() {
         let f = fixture();
         let cost = 20 * USDC;
@@ -11907,6 +12002,58 @@ mod test {
                 &5000u32,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn creation_window_never_undercounts() {
+        let policy = CreationPolicy {
+            max_seed: 10 * USDC,
+            max_markets_per_window: 25,
+            creation_window_secs: 2401,
+            min_close_horizon: 60,
+            max_close_horizon: 365 * DAY_SECONDS,
+            allowed_categories: 0x3F,
+        };
+        let f = fixture_with_policy(10 * USDC, 1_000 * USDC, 1_000 * USDC, policy);
+        let bucket_width = 2401u64 / (CREATION_BUCKETS as u64);
+        let base_ts = 100u64;
+
+        for i in 0..25u8 {
+            let ts = base_ts + (i as u64) * bucket_width;
+            f.env.ledger().set_timestamp(ts);
+            let close = ts + 500;
+            let mut q = [0u8; 32];
+            q[0] = i + 1;
+            let mut s = [0u8; 32];
+            s[0] = i + 101;
+            assert!(f
+                .treasury
+                .try_agent_create_market(
+                    &f.agent,
+                    &BytesN::from_array(&f.env, &q),
+                    &BytesN::from_array(&f.env, &s),
+                    &String::from_str(&f.env, "ipfs://u"),
+                    &Category::Crypto,
+                    &close,
+                    &(10 * USDC),
+                    &5000u32,
+                )
+                .is_ok());
+        }
+
+        assert_eq!(f.treasury.creation_usage(), 25);
+        let close = f.env.ledger().timestamp() + 500;
+        let err = f.treasury.try_agent_create_market(
+            &f.agent,
+            &BytesN::from_array(&f.env, &[250u8; 32]),
+            &BytesN::from_array(&f.env, &[251u8; 32]),
+            &String::from_str(&f.env, "ipfs://u26"),
+            &Category::Crypto,
+            &close,
+            &(10 * USDC),
+            &5000u32,
+        );
+        assert_eq!(err, Err(Ok(Error::CreationRateExceeded)));
     }
 
     #[test]
