@@ -680,6 +680,7 @@ pub enum DataKey {
     AgentWindow(Address),
     AgentCount,
     AgentAt(u32),
+    AgentSlot(Address),
     PendingAgent(Address),
     ConfigDelay,
     PendingConfig,
@@ -1050,6 +1051,8 @@ pub enum Error {
     /// `redeem` / `claim_pool_remainder` on a market that `finalize_market`
     /// closed (#351); `settle_market` or `sweep_closed_markets` books it.
     MarketClosedOut = 107,
+    AgentStillActive = 108,
+    AgentUsageLive = 109,
 }
 
 #[contractevent]
@@ -1187,6 +1190,10 @@ pub struct AgentRemoved {
     #[topic]
     pub agent: Address,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSlotReclaimed { #[topic] pub agent: Address, pub slot: u32, pub moved: Option<Address> }
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1995,9 +2002,7 @@ impl Treasury {
                 if env.storage().persistent().has(&key) {
                     return Err(Error::ProposalPending);
                 }
-                if current.is_none() && Self::agent_count(env.clone()) >= MAX_AGENTS {
-                    return Err(Error::InvalidConfig);
-                }
+                if Self::slot_of(&env, &agent).is_none() && Self::agent_count(env.clone()) >= MAX_AGENTS { return Err(Error::InvalidConfig); }
                 let executable_at = Self::unlock_time(&env)?;
                 let pending = PendingAgent {
                     policy,
@@ -2060,6 +2065,35 @@ impl Treasury {
         Self::put_persistent(&env, &DataKey::Agent(agent.clone()), &policy);
         Self::ensure_settler(&env)?;
         AgentRemoved { agent }.publish(&env);
+        Ok(())
+    }
+
+    /// Frees the enumeration slot of an inactive agent with no live usage.
+    pub fn reclaim_agent_slot(env: Env, agent: Address) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::get_agent(env.clone(), agent.clone()).ok_or(Error::InvalidConfig)?.active { return Err(Error::AgentStillActive); }
+        let p = env.storage().persistent();
+        if p.has(&DataKey::PendingAgent(agent.clone())) || p.has(&DataKey::PendingDataBudget(agent.clone())) { return Err(Error::ProposalPending); }
+        let now_hour = env.ledger().timestamp() / BUCKET_SECONDS;
+        let mut w = Self::load_agent_window(&env, &agent);
+        Self::advance(&mut w, now_hour);
+        let data_sum = p.get::<_, UsageWindow>(&DataKey::DataBudgetWindow(agent.clone()))
+            .map(|mut dw| { Self::advance(&mut dw, now_hour); Self::window_sum(&dw) }).transpose()?.unwrap_or(0);
+        if Self::window_sum(&w)? != 0 || data_sum != 0 { return Err(Error::AgentUsageLive); }
+        let slot = Self::slot_of(&env, &agent).ok_or(Error::InvalidConfig)?;
+        let last = Self::agent_count(env.clone()) - 1;
+        let moved = if slot != last {
+            let tail: Address = p.get(&DataKey::AgentAt(last)).ok_or(Error::NotInitialized)?;
+            Self::put_persistent(&env, &DataKey::AgentAt(slot), &tail);
+            Self::put_persistent(&env, &DataKey::AgentSlot(tail.clone()), &slot);
+            Some(tail)
+        } else { None };
+        p.remove(&DataKey::AgentAt(last));
+        p.remove(&DataKey::AgentSlot(agent.clone()));
+        p.remove(&DataKey::AgentWindow(agent.clone()));
+        env.storage().instance().set(&DataKey::AgentCount, &last);
+        Self::ensure_settler(&env)?;
+        AgentSlotReclaimed { agent, slot, moved }.publish(&env);
         Ok(())
     }
 
@@ -2223,7 +2257,7 @@ impl Treasury {
             .get(&DataKey::PendingAgent(agent))
     }
 
-    /// Agents ever registered (removed ones included).
+    /// Agents currently enumerated (removed agents keep their slot until `reclaim_agent_slot`).
     pub fn agent_count(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -4950,16 +4984,26 @@ impl Treasury {
         }
     }
 
+    /// Slot of `agent` in `AgentAt`, if enumerated (backfills legacy entries).
+    fn slot_of(env: &Env, agent: &Address) -> Option<u32> {
+        if let Some(i) = env.storage().persistent().get::<_, u32>(&DataKey::AgentSlot(agent.clone())) { return Some(i); }
+        for i in 0..Self::agent_count(env.clone()) {
+            if Self::agent_at(env.clone(), i).as_ref() == Some(agent) { Self::put_persistent(env, &DataKey::AgentSlot(agent.clone()), &i); return Some(i); }
+        }
+        None
+    }
+
     /// Stores `policy`, enumerating `agent` on first registration (bounded
     /// by `MAX_AGENTS`; re-adding an agent never counts twice).
     fn write_agent(env: &Env, agent: &Address, policy: &AgentPolicy) -> Result<(), Error> {
         let key = DataKey::Agent(agent.clone());
-        if !env.storage().persistent().has(&key) {
+        if Self::slot_of(env, agent).is_none() {
             let count = Self::agent_count(env.clone());
             if count >= MAX_AGENTS {
                 return Err(Error::InvalidConfig);
             }
             Self::put_persistent(env, &DataKey::AgentAt(count), agent);
+            Self::put_persistent(env, &DataKey::AgentSlot(agent.clone()), &count);
             env.storage()
                 .instance()
                 .set(&DataKey::AgentCount, &(count + 1));
@@ -9179,6 +9223,89 @@ mod test {
                 .try_set_agent(&Address::generate(&f.env), &policy(ROLE_TRADE, USDC, USDC)),
             Err(Ok(Error::InvalidConfig))
         );
+    }
+
+    #[test]
+    fn reclaim_agent_slot_frees_capacity_and_validates_state() {
+        let f = fixture();
+        let a = Address::generate(&f.env);
+        let p = policy(ROLE_TRADE, 20 * USDC, 60 * USDC);
+        register_agent(&f, &a, p.clone());
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::AgentStillActive)));
+        for _ in 2..MAX_AGENTS {
+            register_agent(&f, &Address::generate(&f.env), policy(ROLE_TRADE, USDC, USDC));
+        }
+        let tail = f.treasury.agent_at(&(MAX_AGENTS - 1)).unwrap();
+        f.treasury.remove_agent(&a);
+        f.treasury.set_agent(&a, &policy(ROLE_TRADE, 30 * USDC, 60 * USDC));
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::ProposalPending)));
+        f.treasury.cancel_agent(&a);
+        let mut t = f.env.ledger().timestamp() + (BUCKETS as u64 + 1) * BUCKET_SECONDS;
+        f.env.ledger().set_timestamp(t);
+        f.treasury.reclaim_agent_slot(&a);
+        assert!(has_event(&f, &AgentSlotReclaimed { agent: a.clone(), slot: 1, moved: Some(tail.clone()) }));
+        assert_eq!(f.treasury.agent_count(), MAX_AGENTS - 1);
+        assert_eq!(f.treasury.agent_at(&1), Some(tail));
+        assert_eq!(f.treasury.get_agent(&a).map(|x| x.active), Some(false));
+        let extra = Address::generate(&f.env);
+        register_agent(&f, &extra, policy(ROLE_TRADE, USDC, USDC));
+        assert_eq!(f.treasury.agent_count(), MAX_AGENTS);
+        // Legacy layout without AgentSlot: tightening must not re-enumerate.
+        f.env.as_contract(&f.treasury.address, || {
+            f.env.storage().persistent().remove(&DataKey::AgentSlot(extra.clone()));
+        });
+        f.treasury.set_agent(&extra, &policy(ROLE_TRADE, USDC / 2, USDC));
+        assert_eq!(f.treasury.agent_count(), MAX_AGENTS);
+        t += 1;
+        f.env.ledger().set_timestamp(t);
+    }
+
+    #[test]
+    fn reclaim_agent_slot_checks_windows_tail_and_reregistration() {
+        let f = fixture();
+        let a = Address::generate(&f.env);
+        let b = Address::generate(&f.env);
+        let p = policy(ROLE_SETTLE | ROLE_TRADE, 20 * USDC, 60 * USDC);
+        register_agent(&f, &a, p.clone());
+        register_agent(&f, &b, p.clone());
+        // Live AgentWindow usage blocks reclaim until 25h window expires.
+        let now_hour = f.env.ledger().timestamp() / BUCKET_SECONDS;
+        f.env.as_contract(&f.treasury.address, || {
+            let mut w = Treasury::empty_window(&f.env, now_hour);
+            w.amounts.set(0, 100);
+            Treasury::put_persistent(&f.env, &DataKey::AgentWindow(a.clone()), &w);
+        });
+        f.treasury.remove_agent(&a);
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::AgentUsageLive)));
+        // Live DataBudgetWindow usage also blocks reclaim.
+        let t = f.env.ledger().timestamp() + (BUCKETS as u64 + 1) * BUCKET_SECONDS;
+        f.env.ledger().set_timestamp(t);
+        f.env.as_contract(&f.treasury.address, || {
+            let mut dw = Treasury::empty_window(&f.env, t / BUCKET_SECONDS);
+            dw.amounts.set(0, 50);
+            Treasury::put_persistent(&f.env, &DataKey::DataBudgetWindow(a.clone()), &dw);
+        });
+        assert_eq!(f.treasury.try_reclaim_agent_slot(&a), Err(Ok(Error::AgentUsageLive)));
+        // Advance past DataBudgetWindow; reclaim last slot (moved: None) for b first.
+        let t2 = t + (BUCKETS as u64 + 1) * BUCKET_SECONDS;
+        f.env.ledger().set_timestamp(t2);
+        f.treasury.remove_agent(&b);
+        f.treasury.reclaim_agent_slot(&b);
+        assert!(has_event(&f, &AgentSlotReclaimed { agent: b.clone(), slot: 2, moved: None }));
+        // Reclaim slot 0 (f.agent) while `a` is inactive and `b` is reclaimed; add settler `c` first.
+        let c = Address::generate(&f.env);
+        register_agent(&f, &c, policy(ROLE_SETTLE, USDC, USDC));
+        f.treasury.remove_agent(&f.agent);
+        f.treasury.reclaim_agent_slot(&f.agent);
+        assert!(has_event(&f, &AgentSlotReclaimed { agent: f.agent.clone(), slot: 0, moved: Some(c.clone()) }));
+        assert_eq!(f.treasury.get_config().agent, c);
+        // Re-registering reclaimed agent `b` goes through NeedsDelay and increments agent_count.
+        let count_before = f.treasury.agent_count();
+        f.treasury.set_agent(&b, &p);
+        assert!(f.treasury.pending_agent(&b).is_some());
+        f.env.ledger().set_timestamp(t2 + DELAY);
+        f.treasury.execute_agent(&b);
+        assert_eq!(f.treasury.agent_count(), count_before + 1);
     }
 
     #[test]
