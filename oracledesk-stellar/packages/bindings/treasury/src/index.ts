@@ -144,176 +144,176 @@ export interface Epoch {
 }
 
 export const Errors = {
-  1: {message:"NotInitialized"},
-  2: {message:"Unauthorized"},
-  3: {message:"InvalidConfig"},
-  4: {message:"InvalidAmount"},
-  5: {message:"TradeCapExceeded"},
-  6: {message:"MarketCapExceeded"},
-  7: {message:"DailyCapExceeded"},
-  8: {message:"MarketNotOpen"},
-  9: {message:"InsufficientBalance"},
-  10: {message:"Paused"},
-  11: {message:"NoSuccessor"},
-  12: {message:"NetExposureExceeded"},
-  13: {message:"AgentDailyCapExceeded"},
-  14: {message:"ProposalPending"},
-  15: {message:"TimelockActive"},
-  16: {message:"NoPendingConfig"},
-  17: {message:"LegacyCoreUnknown"},
-  18: {message:"TooManyOpenMarkets"},
-  19: {message:"CapitalReserved"},
-  20: {message:"DepositTooSmall"},
-  21: {message:"InsufficientShares"},
-  22: {message:"TicketNotFound"},
-  23: {message:"NothingToPay"},
-  24: {message:"PriceOutOfBand"},
-  25: {message:"PriceImpactExceeded"},
-  26: {message:"InvalidPricePolicy"},
-  27: {message:"SlippageExceeded"},
-  28: {message:"NotPaused"},
-  29: {message:"MarketCoreMarketNotFound"},
-  30: {message:"MarketCoreNotFinal"},
-  31: {message:"MarketCoreMarketNotOpen"},
-  32: {message:"MarketCoreMarketClosed"},
-  33: {message:"MarketCoreInsufficientLiquidity"},
-  34: {message:"MarketCoreInsufficientShares"},
-  35: {message:"MarketCoreAlreadyClaimed"},
-  36: {message:"MarketCoreNothingToRedeem"},
-  37: {message:"MarketCoreInvalidAmount"},
-  38: {message:"MarketCoreOverflow"},
-  39: {message:"MarketCoreSlippageExceeded"},
-  40: {message:"MarketCoreCallFailed"},
-  44: {message:"MarketNotFinal"},
-  45: {message:"MarketCoreError"},
-  46: {message:"DrawdownTripped"},
-  47: {message:"InvalidDrawdownConfig"},
-  48: {message:"NotAcknowledged"},
-  49: {message:"SeedCapExceeded"},
-  50: {message:"CreationRateExceeded"},
-  51: {message:"CloseTimeTooSoon"},
-  52: {message:"CloseTimeTooFar"},
-  53: {message:"CategoryNotAllowed"},
-  54: {message:"PolicyLoosening"},
-  55: {message:"YieldDisabled"},
-  56: {message:"YieldCapExceeded"},
-  57: {message:"YieldWithdrawFailed"},
-  58: {message:"VenueHasPrincipal"},
+  2001: {message:"NotInitialized"},
+  2002: {message:"Unauthorized"},
+  2003: {message:"InvalidConfig"},
+  2004: {message:"InvalidAmount"},
+  2005: {message:"TradeCapExceeded"},
+  2006: {message:"MarketCapExceeded"},
+  2007: {message:"DailyCapExceeded"},
+  2008: {message:"MarketNotOpen"},
+  2009: {message:"InsufficientBalance"},
+  2010: {message:"Paused"},
+  2011: {message:"NoSuccessor"},
+  2012: {message:"NetExposureExceeded"},
+  2013: {message:"AgentDailyCapExceeded"},
+  2014: {message:"ProposalPending"},
+  2015: {message:"TimelockActive"},
+  2016: {message:"NoPendingConfig"},
+  2017: {message:"LegacyCoreUnknown"},
+  2018: {message:"TooManyOpenMarkets"},
+  2019: {message:"CapitalReserved"},
+  2020: {message:"DepositTooSmall"},
+  2021: {message:"InsufficientShares"},
+  2022: {message:"TicketNotFound"},
+  2023: {message:"NothingToPay"},
+  2024: {message:"PriceOutOfBand"},
+  2025: {message:"PriceImpactExceeded"},
+  2026: {message:"InvalidPricePolicy"},
+  2027: {message:"SlippageExceeded"},
+  2028: {message:"NotPaused"},
+  2029: {message:"MarketCoreMarketNotFound"},
+  2030: {message:"MarketCoreNotFinal"},
+  2031: {message:"MarketCoreMarketNotOpen"},
+  2032: {message:"MarketCoreMarketClosed"},
+  2033: {message:"MarketCoreInsufficientLiquidity"},
+  2034: {message:"MarketCoreInsufficientShares"},
+  2035: {message:"MarketCoreAlreadyClaimed"},
+  2036: {message:"MarketCoreNothingToRedeem"},
+  2037: {message:"MarketCoreInvalidAmount"},
+  2038: {message:"MarketCoreOverflow"},
+  2039: {message:"MarketCoreSlippageExceeded"},
+  2040: {message:"MarketCoreCallFailed"},
+  2044: {message:"MarketNotFinal"},
+  2045: {message:"MarketCoreError"},
+  2046: {message:"DrawdownTripped"},
+  2047: {message:"InvalidDrawdownConfig"},
+  2048: {message:"NotAcknowledged"},
+  2049: {message:"SeedCapExceeded"},
+  2050: {message:"CreationRateExceeded"},
+  2051: {message:"CloseTimeTooSoon"},
+  2052: {message:"CloseTimeTooFar"},
+  2053: {message:"CategoryNotAllowed"},
+  2054: {message:"PolicyLoosening"},
+  2055: {message:"YieldDisabled"},
+  2056: {message:"YieldCapExceeded"},
+  2057: {message:"YieldWithdrawFailed"},
+  2058: {message:"VenueHasPrincipal"},
   /**
    * Category exposure would exceed its correlation cap (#49).
    */
-  59: {message:"CategoryCapExceeded"},
+  2059: {message:"CategoryCapExceeded"},
   /**
    * Close-date bucket exposure would exceed its cap (#49).
    */
-  60: {message:"BucketCapExceeded"},
+  2060: {message:"BucketCapExceeded"},
   /**
    * `accept_admin`/`cancel_admin_transfer` called with nothing proposed.
    */
-  61: {message:"NoPendingAdmin"},
+  2061: {message:"NoPendingAdmin"},
   /**
    * A proposed admin handover was not accepted within its `expires_at`.
    */
-  62: {message:"PendingAdminExpired"},
-  63: {message:"InvalidResolution"},
-  64: {message:"TraceRequired"},
-  65: {message:"TraceDecisionMismatch"},
-  66: {message:"TraceMismatch"},
-  67: {message:"TraceAgentMismatch"},
-  68: {message:"TraceFlagged"},
-  69: {message:"TraceStale"},
-  70: {message:"TraceConsumed"},
-  71: {message:"TraceRegistryCallFailed"},
-  72: {message:"TracePolicyPending"},
-  73: {message:"TracePolicyNotPending"},
-  74: {message:"TraceTimelockActive"},
-  75: {message:"StaleMarks"},
-  76: {message:"MarkBatchTooLarge"},
-  93: {message:"OpNotReady"},
-  94: {message:"OpExpired"},
-  95: {message:"NoPendingOp"},
-  96: {message:"BelowExitFloor"},
-  97: {message:"InvalidExitFloor"},
-  98: {message:"CollateralNotAllowed"},
+  2062: {message:"PendingAdminExpired"},
+  2063: {message:"InvalidResolution"},
+  2064: {message:"TraceRequired"},
+  2065: {message:"TraceDecisionMismatch"},
+  2066: {message:"TraceMismatch"},
+  2067: {message:"TraceAgentMismatch"},
+  2068: {message:"TraceFlagged"},
+  2069: {message:"TraceStale"},
+  2070: {message:"TraceConsumed"},
+  2071: {message:"TraceRegistryCallFailed"},
+  2072: {message:"TracePolicyPending"},
+  2073: {message:"TracePolicyNotPending"},
+  2074: {message:"TraceTimelockActive"},
+  2075: {message:"StaleMarks"},
+  2076: {message:"MarkBatchTooLarge"},
+  2093: {message:"OpNotReady"},
+  2094: {message:"OpExpired"},
+  2095: {message:"NoPendingOp"},
+  2096: {message:"BelowExitFloor"},
+  2097: {message:"InvalidExitFloor"},
+  2098: {message:"CollateralNotAllowed"},
   /**
    * The treasury is in `Mode::Emergency`: only settlement, claiming existing
    * withdrawal tickets and `emergency_withdraw` are open (#272).
    */
-  99: {message:"EmergencyMode"},
+  2099: {message:"EmergencyMode"},
   /**
    * `resume_agents`: the realized window PnL has not recovered above
    * `-max_drawdown` (reset the window or wait for old losses to expire) (#272).
    */
-  100: {message:"NotRecovered"},
+  2100: {message:"NotRecovered"},
   /**
    * The market's resolution spec was never revealed to its resolver, or a
    * resolver accepted `register_spec_v2` and stored nothing (#273).
    */
-  101: {message:"SpecNotRevealed"},
+  2101: {message:"SpecNotRevealed"},
   /**
    * The market's spec kind is not in `allowed_specs` (#273).
    */
-  102: {message:"SpecKindNotAllowed"},
+  2102: {message:"SpecKindNotAllowed"},
   /**
    * The market is `Disputed`: finalization is frozen (#273).
    */
-  103: {message:"MarketDisputed"},
+  2103: {message:"MarketDisputed"},
   /**
    * A signer proposal is pending and the policy blocks buys then (#273).
    */
-  89: {message:"ProposalOpen"},
+  2089: {message:"ProposalOpen"},
   /**
    * Past `close_time + RESOLUTION_GRACE_SECS`: the market can already be voided (#273).
    */
-  90: {message:"PastResolutionDeadline"},
+  2090: {message:"PastResolutionDeadline"},
   /**
    * Closer to `close_time` than `min_secs_to_close` (#273).
    */
-  91: {message:"TooCloseToClose"},
+  2091: {message:"TooCloseToClose"},
   /**
    * A call to the resolver failed (#273).
    */
-  92: {message:"ResolverCallFailed"},
-  83: {message:"MigrationInProgress"},
-  84: {message:"MigrationNotReady"},
-  85: {message:"IncompatibleSuccessor"},
-  86: {message:"AlreadyMigrated"},
+  2092: {message:"ResolverCallFailed"},
+  2083: {message:"MigrationInProgress"},
+  2084: {message:"MigrationNotReady"},
+  2085: {message:"IncompatibleSuccessor"},
+  2086: {message:"AlreadyMigrated"},
   /**
    * The ticket predates #277 (no `TicketMeta`) and cannot be cancelled;
    * it still drains and can be transferred.
    */
-  77: {message:"TicketNotCancellable"},
+  2110: {message:"TicketNotCancellable"},
   /**
    * `cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.
    */
-  78: {message:"CancelTooEarly"},
+  2111: {message:"CancelTooEarly"},
   /**
    * The core was retired; it can never be current or legacy again.
    */
-  79: {message:"CoreRetired"},
+  2112: {message:"CoreRetired"},
   /**
    * `retire_core` before `init_core_accounting` has run.
    */
-  80: {message:"AccountingNotInitialized"},
+  2113: {message:"AccountingNotInitialized"},
   /**
    * `retire_core` while the core still has index entries or open exposure.
    */
-  81: {message:"CoreNotDrained"},
+  2104: {message:"CoreNotDrained"},
   /**
    * The current market-core cannot be retired.
    */
-  82: {message:"CoreIsCurrent"},
+  2105: {message:"CoreIsCurrent"},
   /**
    * `KnownCores` is full; retire a drained legacy core first.
    */
-  87: {message:"TooManyCores"},
+  2106: {message:"TooManyCores"},
   /**
    * `sweep_retired` on a core that is not retired.
    */
-  88: {message:"CoreNotRetired"},
-  104: {message:"HoldingPeriod"},
-  105: {message:"EpochNotReady"},
-  106: {message:"EpochNotClosed"},
+  2088: {message:"CoreNotRetired"},
+  2114: {message:"HoldingPeriod"},
+  2115: {message:"EpochNotReady"},
+  2116: {message:"EpochNotClosed"},
   /**
    * `redeem` / `claim_pool_remainder` on a market that `finalize_market`
    * closed (#351); `settle_market` or `sweep_closed_markets` books it.

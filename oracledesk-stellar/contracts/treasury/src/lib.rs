@@ -945,10 +945,16 @@ pub struct TraceConsumeInfo {
 pub const NO_MARKET: u64 = u64::MAX;
 pub const DECISION_DOMAIN: &[u8] = b"oracledesk.decision.v1";
 
+/// ADR 0006 reserves `2001..=2999` for this contract; every [`Error`]
+/// discriminant lives in that range and is unique (see
+/// `treasury_error_codes_are_unique_and_in_range`).
+pub const TREASURY_ERROR_BASE: u32 = 2000;
+
 /// Note that market-core errors reach callers of treasury entrypoints with
-/// market-core's own codes, which overlap these numerically (e.g. its
-/// `NotFinal = 11`). The one market-core error a trade's own bounds can
-/// cause, `SlippageExceeded`, is remapped to [`Error::SlippageExceeded`].
+/// market-core's own codes, which are numerically disjoint from this
+/// contract's `2001..=2999` range. The one market-core error a trade's own
+/// bounds can cause, `SlippageExceeded`, is remapped to
+/// [`Error::SlippageExceeded`].
 /// A proposed admin handover (#62). Absent when no transfer is pending.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -961,153 +967,154 @@ pub struct PendingAdmin {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
-    Unauthorized = 2,
-    InvalidConfig = 3,
-    InvalidAmount = 4,
-    TradeCapExceeded = 5,
-    MarketCapExceeded = 6,
-    DailyCapExceeded = 7,
-    MarketNotOpen = 8,
-    InsufficientBalance = 9,
-    Paused = 10,
-    NoSuccessor = 11,
-    NetExposureExceeded = 12,
-    AgentDailyCapExceeded = 13,
-    ProposalPending = 14,
-    TimelockActive = 15,
-    NoPendingConfig = 16,
-    LegacyCoreUnknown = 17,
-    TooManyOpenMarkets = 18,
-    CapitalReserved = 19,
-    DepositTooSmall = 20,
-    InsufficientShares = 21,
-    TicketNotFound = 22,
-    NothingToPay = 23,
-    PriceOutOfBand = 24,
-    PriceImpactExceeded = 25,
-    InvalidPricePolicy = 26,
-    SlippageExceeded = 27,
-    NotPaused = 28,
+    NotInitialized = 2001,
+    Unauthorized = 2002,
+    InvalidConfig = 2003,
+    InvalidAmount = 2004,
+    TradeCapExceeded = 2005,
+    MarketCapExceeded = 2006,
+    DailyCapExceeded = 2007,
+    MarketNotOpen = 2008,
+    InsufficientBalance = 2009,
+    Paused = 2010,
+    NoSuccessor = 2011,
+    NetExposureExceeded = 2012,
+    AgentDailyCapExceeded = 2013,
+    ProposalPending = 2014,
+    TimelockActive = 2015,
+    NoPendingConfig = 2016,
+    LegacyCoreUnknown = 2017,
+    TooManyOpenMarkets = 2018,
+    CapitalReserved = 2019,
+    DepositTooSmall = 2020,
+    InsufficientShares = 2021,
+    TicketNotFound = 2022,
+    NothingToPay = 2023,
+    PriceOutOfBand = 2024,
+    PriceImpactExceeded = 2025,
+    InvalidPricePolicy = 2026,
+    SlippageExceeded = 2027,
+    NotPaused = 2028,
     // Typed market-core failures (`map_market_core_error`). These occupy the
     // reserved 29..=40 range so the treasury ABI never leaks market-core
     // numeric codes. `MarketCoreError` below is the legacy collapse code.
-    MarketCoreMarketNotFound = 29,
-    MarketCoreNotFinal = 30,
-    MarketCoreMarketNotOpen = 31,
-    MarketCoreMarketClosed = 32,
-    MarketCoreInsufficientLiquidity = 33,
-    MarketCoreInsufficientShares = 34,
-    MarketCoreAlreadyClaimed = 35,
-    MarketCoreNothingToRedeem = 36,
-    MarketCoreInvalidAmount = 37,
-    MarketCoreOverflow = 38,
-    MarketCoreSlippageExceeded = 39,
-    MarketCoreCallFailed = 40,
-    MarketNotFinal = 44,
-    MarketCoreError = 45,
-    DrawdownTripped = 46,
-    InvalidDrawdownConfig = 47,
-    NotAcknowledged = 48,
-    SeedCapExceeded = 49,
-    CreationRateExceeded = 50,
-    CloseTimeTooSoon = 51,
-    CloseTimeTooFar = 52,
-    CategoryNotAllowed = 53,
-    PolicyLoosening = 54,
-    YieldDisabled = 55,
-    YieldCapExceeded = 56,
-    YieldWithdrawFailed = 57,
-    VenueHasPrincipal = 58,
+    MarketCoreMarketNotFound = 2029,
+    MarketCoreNotFinal = 2030,
+    MarketCoreMarketNotOpen = 2031,
+    MarketCoreMarketClosed = 2032,
+    MarketCoreInsufficientLiquidity = 2033,
+    MarketCoreInsufficientShares = 2034,
+    MarketCoreAlreadyClaimed = 2035,
+    MarketCoreNothingToRedeem = 2036,
+    MarketCoreInvalidAmount = 2037,
+    MarketCoreOverflow = 2038,
+    MarketCoreSlippageExceeded = 2039,
+    MarketCoreCallFailed = 2040,
+    MarketNotFinal = 2044,
+    MarketCoreError = 2045,
+    DrawdownTripped = 2046,
+    InvalidDrawdownConfig = 2047,
+    NotAcknowledged = 2048,
+    SeedCapExceeded = 2049,
+    CreationRateExceeded = 2050,
+    CloseTimeTooSoon = 2051,
+    CloseTimeTooFar = 2052,
+    CategoryNotAllowed = 2053,
+    PolicyLoosening = 2054,
+    YieldDisabled = 2055,
+    YieldCapExceeded = 2056,
+    YieldWithdrawFailed = 2057,
+    VenueHasPrincipal = 2058,
     /// Category exposure would exceed its correlation cap (#49).
-    CategoryCapExceeded = 59,
+    CategoryCapExceeded = 2059,
     /// Close-date bucket exposure would exceed its cap (#49).
-    BucketCapExceeded = 60,
+    BucketCapExceeded = 2060,
     /// `accept_admin`/`cancel_admin_transfer` called with nothing proposed.
-    NoPendingAdmin = 61,
+    NoPendingAdmin = 2061,
     /// A proposed admin handover was not accepted within its `expires_at`.
-    PendingAdminExpired = 62,
+    PendingAdminExpired = 2062,
     // `agent_create_market_and_reveal` was given a malformed resolution
     // envelope or a rule outside the two primary modes (#64).
-    InvalidResolution = 63,
+    InvalidResolution = 2063,
     /// The vault epoch a deposit/redeem settles against is missing.
-    TraceRequired = 64,
-    TraceDecisionMismatch = 65,
-    TraceMismatch = 66,
-    TraceAgentMismatch = 67,
-    TraceFlagged = 68,
-    TraceStale = 69,
-    TraceConsumed = 70,
-    TraceRegistryCallFailed = 71,
-    TracePolicyPending = 72,
-    TracePolicyNotPending = 73,
-    TraceTimelockActive = 74,
-    StaleMarks = 75,
-    MarkBatchTooLarge = 76,
+    TraceRequired = 2064,
+    TraceDecisionMismatch = 2065,
+    TraceMismatch = 2066,
+    TraceAgentMismatch = 2067,
+    TraceFlagged = 2068,
+    TraceStale = 2069,
+    TraceConsumed = 2070,
+    TraceRegistryCallFailed = 2071,
+    TracePolicyPending = 2072,
+    TracePolicyNotPending = 2073,
+    TraceTimelockActive = 2074,
+    StaleMarks = 2075,
+    MarkBatchTooLarge = 2076,
     // A delayed admin op was executed before `executable_at`.
-    OpNotReady = 93,
+    OpNotReady = 2093,
     // A delayed admin op was executed after `expires_at`.
-    OpExpired = 94,
+    OpExpired = 2094,
     // `execute_op` / `cancel_op` found nothing pending for the kind.
-    NoPendingOp = 95,
+    NoPendingOp = 2095,
     // A sell in `Unwinding` executed below the market's exit floor (#150).
-    BelowExitFloor = 96,
+    BelowExitFloor = 2096,
     // Exit floor outside `1..=10_000` bps.
-    InvalidExitFloor = 97,
+    InvalidExitFloor = 2097,
     // `deposit_token` named a token market-core does not allow (#151).
-    CollateralNotAllowed = 98,
+    CollateralNotAllowed = 2098,
     /// The treasury is in `Mode::Emergency`: only settlement, claiming existing
     /// withdrawal tickets and `emergency_withdraw` are open (#272).
-    EmergencyMode = 99,
+    EmergencyMode = 2099,
     /// `resume_agents`: the realized window PnL has not recovered above
     /// `-max_drawdown` (reset the window or wait for old losses to expire) (#272).
-    NotRecovered = 100,
+    NotRecovered = 2100,
     /// The market's resolution spec was never revealed to its resolver, or a
     /// resolver accepted `register_spec_v2` and stored nothing (#273).
-    SpecNotRevealed = 101,
+    SpecNotRevealed = 2101,
     /// The market's spec kind is not in `allowed_specs` (#273).
-    SpecKindNotAllowed = 102,
+    SpecKindNotAllowed = 2102,
     /// The market is `Disputed`: finalization is frozen (#273).
-    MarketDisputed = 103,
+    MarketDisputed = 2103,
     /// A signer proposal is pending and the policy blocks buys then (#273).
-    ProposalOpen = 89,
+    ProposalOpen = 2089,
     /// Past `close_time + RESOLUTION_GRACE_SECS`: the market can already be voided (#273).
-    PastResolutionDeadline = 90,
+    PastResolutionDeadline = 2090,
     /// Closer to `close_time` than `min_secs_to_close` (#273).
-    TooCloseToClose = 91,
+    TooCloseToClose = 2091,
     /// A call to the resolver failed (#273).
-    ResolverCallFailed = 92,
-    MigrationInProgress = 83,
-    MigrationNotReady = 84,
-    IncompatibleSuccessor = 85,
-    AlreadyMigrated = 86,
+    ResolverCallFailed = 2092,
+    MigrationInProgress = 2083,
+    MigrationNotReady = 2084,
+    IncompatibleSuccessor = 2085,
+    AlreadyMigrated = 2086,
     /// The ticket predates #277 (no `TicketMeta`) and cannot be cancelled;
     /// it still drains and can be transferred.
-    TicketNotCancellable = 100,
+    TicketNotCancellable = 2110,
     /// `cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.
-    CancelTooEarly = 101,
+    CancelTooEarly = 2111,
     // ── #320 core retirement ────────────────────────────────────────────
     /// The core was retired; it can never be current or legacy again.
-    CoreRetired = 102,
+    CoreRetired = 2112,
     /// `retire_core` before `init_core_accounting` has run.
-    AccountingNotInitialized = 103,
+    AccountingNotInitialized = 2113,
     /// `retire_core` while the core still has index entries or open exposure.
-    CoreNotDrained = 104,
+    CoreNotDrained = 2104,
     /// The current market-core cannot be retired.
-    CoreIsCurrent = 105,
+    CoreIsCurrent = 2105,
     /// `KnownCores` is full; retire a drained legacy core first.
-    TooManyCores = 106,
+    TooManyCores = 2106,
     /// `sweep_retired` on a core that is not retired.
-    CoreNotRetired = 88,
-    // Holding-period / epoch gates (renumbered past the published range).
-    HoldingPeriod = 104,
-    EpochNotReady = 105,
-    EpochNotClosed = 106,
+    CoreNotRetired = 2088,
+    // Holding-period / epoch gates (the second declarations of colliding
+    // codes 104..=106, renumbered to the next free codes in range).
+    HoldingPeriod = 2114,
+    EpochNotReady = 2115,
+    EpochNotClosed = 2116,
     /// `redeem` / `claim_pool_remainder` on a market that `finalize_market`
     /// closed (#351); `settle_market` or `sweep_closed_markets` books it.
-    MarketClosedOut = 107,
-    AgentStillActive = 108,
-    AgentUsageLive = 109,
+    MarketClosedOut = 2107,
+    AgentStillActive = 2108,
+    AgentUsageLive = 2109,
 }
 
 #[contractevent]
@@ -3744,7 +3751,7 @@ impl Treasury {
     pub fn redeem(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
-        Self::redeem_and_drain(&env, &global.market_core, market_id)
+        Self::settle_market_redeem(&env, &global.market_core, market_id)
     }
 
     /// Claims the LP pool remainder for a market the treasury created
@@ -3765,7 +3772,7 @@ impl Treasury {
     ) -> Result<i128, Error> {
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::require_legacy(&env, &core)?;
-        Self::redeem_and_drain(&env, &core, market_id)
+        Self::settle_market_redeem(&env, &core, market_id)
     }
 
     /// `claim_pool_remainder` against a legacy market-core.
@@ -5622,14 +5629,14 @@ impl Treasury {
 
     /// `redeem` / `legacy_redeem`: the payout lands in idle, so queued
     /// withdrawals are paid in the same transaction (#277).
-    fn redeem_and_drain(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
+    fn settle_market_redeem(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
         let payout = Self::do_redeem(env, core, market_id)?;
         Self::drain_after_proceeds(env);
         Ok(payout)
     }
 
     /// `claim_pool_remainder` / `legacy_claim_pool_remainder`; drains like
-    /// `redeem_and_drain`.
+    /// `settle_market_redeem`.
     fn settle_claim(env: &Env, core: &Address, market_id: u64) -> Result<i128, Error> {
         let payout = Self::do_claim(env, core, market_id)?;
         Self::drain_after_proceeds(env);
@@ -7980,6 +7987,52 @@ mod test {
             market_core,
             market_id,
         }
+    }
+
+    /// ADR 0006 reserves `2001..=2999` for this contract. Parses the enum out
+    /// of the source so a variant added without a unique in-range code fails.
+    #[test]
+    fn treasury_error_codes_are_unique_and_in_range() {
+        let source = include_str!("lib.rs");
+        let enum_src = source
+            .split("pub enum Error {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("Error enum must be present in lib.rs");
+        let mut codes = std::vec::Vec::new();
+        for line in enum_src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('/') {
+                continue;
+            }
+            let Some((name, rest)) = trimmed.split_once(" = ") else {
+                continue;
+            };
+            if name.is_empty() || !rest.contains(',') {
+                continue;
+            }
+            let literal: u32 = rest
+                .split(',')
+                .next()
+                .expect("discriminant")
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} must have a literal numeric discriminant"));
+            codes.push(literal);
+        }
+        assert!(!codes.is_empty(), "no error variants parsed");
+        let mut sorted = codes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            codes.len(),
+            "duplicate treasury error discriminants: {codes:?}"
+        );
+        assert!(
+            codes.iter().all(|c| *c > TREASURY_ERROR_BASE && *c <= 2999),
+            "treasury error codes must sit in 2001..=2999: {codes:?}"
+        );
     }
 
     #[test]
