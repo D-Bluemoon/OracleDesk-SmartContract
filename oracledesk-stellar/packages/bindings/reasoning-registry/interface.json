@@ -242,6 +242,23 @@
         ]
       }
     },
+    "agent_missed_reveal_count": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Number of traces an agent missed the reveal deadline for.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "agent_missed_reveal_count",
+        "outputs": [
+          "u64"
+        ]
+      }
+    },
     "agent_trace_at": {
       "kind": "function_v0",
       "spec": {
@@ -357,6 +374,106 @@
         ]
       }
     },
+    "commit_chained_trace": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Stores a commitment for a future chained trace (#506). Same checks as `commit_trace`; the intent is recorded in `CommitChained(id)` (a side key, so the `TraceCommit` XDR is unchanged) and enforced at reveal: the commit can only be revealed through `reveal_chained_trace`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "TraceAction"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "commitment",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "reveal_deadline_secs",
+            "type_": "u64"
+          }
+        ],
+        "name": "commit_chained_trace",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "commit_trace": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Stores a commitment for a future unchained trace. Returns the commit id. The agent must reveal within `reveal_deadline_secs` (capped to `DEFAULT_REVEAL_DEADLINE_SECS` when zero).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "TraceAction"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "commitment",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "reveal_deadline_secs",
+            "type_": "u64"
+          }
+        ],
+        "name": "commit_trace",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
     "compute_merkle_root": {
       "kind": "function_v0",
       "spec": {
@@ -413,7 +530,7 @@
     "consume_trace": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Marks a trace as having backed an action, exactly once (#50). Only an allow-listed consumer contract can call it; the treasury passes its own address, which satisfies `require_auth` as the direct invoker.",
+        "doc": "Marks a trace as having backed an action, exactly once (#50). Only an allow-listed consumer contract can call it; the treasury passes its own address, which satisfies `require_auth` as the direct invoker. #504: the trace must still be valid evidence (`check_consumable`): not admin-flagged, its agent active and not revoked at or before publication, its signing key not compromised, and (#505) not revealed late nor from a penalised agent. Validity is checked before replay, so a flagged trace that was also consumed reports `TraceFlagged`.",
         "inputs": [
           {
             "doc": "",
@@ -528,7 +645,7 @@
     "flag_trace": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Admin moderation flag. Never fails on history size (#509): the admin history is a ring of `FLAG_HISTORY_SLOTS` entries.",
         "inputs": [
           {
             "doc": "",
@@ -542,6 +659,33 @@
           }
         ],
         "name": "flag_trace",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "forgive_missed_reveals": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Lowers an agent's missed-reveal count (#505). Fails with `LimitExceeded` if `new_count` is above the current count. Admin only.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "new_count",
+            "type_": "u64"
+          }
+        ],
+        "name": "forgive_missed_reveals",
         "outputs": [
           {
             "result": {
@@ -570,6 +714,31 @@
               "value_type": {
                 "udt": {
                   "name": "AgentRecord"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "get_availability_flag": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reporter-owned availability state of a trace, if any (#509).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "get_availability_flag",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "TraceFlag"
                 }
               }
             }
@@ -679,10 +848,35 @@
         ]
       }
     },
+    "get_trace_commit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Returns a pending commitment record by its id.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "commit_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "get_trace_commit",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "TraceCommit"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "get_trace_flag": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "The flag that currently applies (#509): an active admin flag, else an active availability flag, else the last (inactive) admin flag, else the last availability state.",
         "inputs": [
           {
             "doc": "",
@@ -786,6 +980,23 @@
         ]
       }
     },
+    "is_commit_chained": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Whether a commit was made through `commit_chained_trace` (#506).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "commit_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "is_commit_chained",
+        "outputs": [
+          "bool"
+        ]
+      }
+    },
     "is_consumed": {
       "kind": "function_v0",
       "spec": {
@@ -849,6 +1060,23 @@
           }
         ],
         "name": "is_trace_late",
+        "outputs": [
+          "bool"
+        ]
+      }
+    },
+    "is_trace_revealed_late": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Whether a trace was revealed after its commit's deadline (#505).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "is_trace_revealed_late",
         "outputs": [
           "bool"
         ]
@@ -941,6 +1169,28 @@
                   "element_type": "u64"
                 }
               }
+            }
+          }
+        ]
+      }
+    },
+    "mark_reveal_missed": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Records a missed reveal deadline without the agent's cooperation (#505). Permissionless: the inputs are on-chain facts and the caller pays the fee. Succeeds only for an unrevealed commit strictly after its `reveal_deadline`, at most once per commit. Returns the agent's new missed-reveal total.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "commit_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "mark_reveal_missed",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
             }
           }
         ]
@@ -1049,6 +1299,17 @@
         "name": "market_trace_count",
         "outputs": [
           "u64"
+        ]
+      }
+    },
+    "missed_reveal_limit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Missed reveals that trigger the penalty (default 3, 0 = off).",
+        "inputs": [],
+        "name": "missed_reveal_limit",
+        "outputs": [
+          "u32"
         ]
       }
     },
@@ -1606,6 +1867,120 @@
         ]
       }
     },
+    "reveal_chained_trace": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reveals a commit into the agent's hash chain (#506): the chain position is taken at reveal time, with the same head check, writes and `TraceChained` event as `publish_chained_trace`. A stale `expected_seq`/`prev_trace_hash` fails with `ChainHeadMismatch` before any write, so the commit stays unrevealed and retryable. Unchained commits may be revealed here too (an agent that started chaining after committing).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "commit_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "salt",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "ipfs_cid",
+            "type_": "string"
+          },
+          {
+            "doc": "",
+            "name": "expected_seq",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "prev_trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          }
+        ],
+        "name": "reveal_chained_trace",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "reveal_trace": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reveals a previously committed unchained trace. Verifies the commitment and publishes the trace through the normal `write_trace` path. Refused with `ChainedAgentMustChain` for a chained commit or an agent that already keeps a chain (#506): use `reveal_chained_trace`. A reveal after the deadline is still accepted, counted once as a missed reveal unless `mark_reveal_missed` already counted it, and the trace is marked `TraceRevealedLate` so it can never back an action (#505).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "commit_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "salt",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "ipfs_cid",
+            "type_": "string"
+          }
+        ],
+        "name": "reveal_trace",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
     "revoke_agent": {
       "kind": "function_v0",
       "spec": {
@@ -1723,6 +2098,28 @@
           }
         ],
         "name": "set_availability_reporter",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_missed_reveal_limit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Sets the missed-reveal penalty limit (#505); 0 disables the penalty. Lowering it immediately penalises agents already at or above the new limit; that is intended. Admin only.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "limit",
+            "type_": "u32"
+          }
+        ],
+        "name": "set_missed_reveal_limit",
         "outputs": [
           {
             "result": {
@@ -1851,6 +2248,36 @@
         ]
       }
     },
+    "trace_availability_flags": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The at most `AVAIL_HISTORY_SLOTS` retained availability toggles, oldest first (#509).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "trace_availability_flags",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "vec": {
+                  "element_type": {
+                    "udt": {
+                      "name": "TraceFlag"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "trace_count": {
       "kind": "function_v0",
       "spec": {
@@ -1862,10 +2289,36 @@
         ]
       }
     },
+    "trace_flag_window": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Retained admin flag history window `[oldest_seq, next_seq)` (#509).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "trace_flag_window",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "FlagWindow"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "trace_flags": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Pages the admin flag history (#509). `start` is an absolute sequence number; it is clamped up to `trace_flag_window().oldest_seq`, because older entries were overwritten in the `FLAG_HISTORY_SLOTS` ring, and up to `limit` retained entries from there are returned.",
         "inputs": [
           {
             "doc": "",
@@ -2384,6 +2837,26 @@
         "name": "ChainLink"
       }
     },
+    "FlagWindow": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#509: the retained window of a trace's admin flag history. Sequence numbers are absolute; `[oldest_seq, next_seq)` is what `trace_flags` can still return.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "next_seq",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "oldest_seq",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "FlagWindow"
+      }
+    },
     "IndexKey": {
       "kind": "udt_union_v0",
       "spec": {
@@ -2698,6 +3171,59 @@
         "name": "TraceBatch"
       }
     },
+    "TraceCommit": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "A pending trace commitment stored before the reveal.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "TraceAction"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "commitment",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "committed_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reveal_deadline",
+            "type_": "u64"
+          },
+          {
+            "doc": "True after `reveal_trace` succeeds; the record is kept for auditing.",
+            "name": "revealed",
+            "type_": "bool"
+          }
+        ],
+        "lib": "",
+        "name": "TraceCommit"
+      }
+    },
     "TraceFlag": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -2860,6 +3386,11 @@
             "doc": "",
             "name": "AgentNotRegistered",
             "value": 3004
+          },
+          {
+            "doc": "`mark_reveal_missed` on a commit whose missed deadline was already counted.",
+            "name": "AlreadyMarkedMissed",
+            "value": 3066
           },
           {
             "doc": "",
@@ -3032,6 +3563,16 @@
             "value": 3018
           },
           {
+            "doc": "The agent's missed reveals reached `missed_reveal_limit` (> 0): it may not open commits and its traces cannot back actions until forgiven.",
+            "name": "RevealPenaltyActive",
+            "value": 3063
+          },
+          {
+            "doc": "`mark_reveal_missed` before the commit's `reveal_deadline` has passed.",
+            "name": "RevealWindowOpen",
+            "value": 3065
+          },
+          {
             "doc": "`grant_consumer_legacy` called after scoping has been enabled.",
             "name": "ScopingAlreadyEnabled",
             "value": 3047
@@ -3072,6 +3613,11 @@
             "value": 3035
           },
           {
+            "doc": "The trace was published at or after its agent's revocation `effective_from`.",
+            "name": "TraceAgentRevoked",
+            "value": 3061
+          },
+          {
             "doc": "`bind_trace_consumer` called on a trace that already has a binding.",
             "name": "TraceAlreadyBound",
             "value": 3046
@@ -3097,6 +3643,11 @@
             "value": 3032
           },
           {
+            "doc": "The trace's signing key was reported compromised at or before `published_at`.",
+            "name": "TraceKeyCompromised",
+            "value": 3062
+          },
+          {
             "doc": "",
             "name": "TraceMismatch",
             "value": 3036
@@ -3110,6 +3661,11 @@
             "doc": "",
             "name": "TraceNotSigned",
             "value": 3027
+          },
+          {
+            "doc": "The trace was revealed after its commit's deadline and can never back an action.",
+            "name": "TraceRevealedLate",
+            "value": 3064
           },
           {
             "doc": "",
@@ -3481,6 +4037,96 @@
         ]
       }
     },
+    "MissedRevealLimitSet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#505: the admin changed the missed-reveal penalty limit (0 = off).",
+        "lib": "",
+        "name": "MissedRevealLimitSet",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "to",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "missed_reveal_limit_set"
+        ]
+      }
+    },
+    "MissedRevealsForgiven": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#505: the admin lowered an agent's missed-reveal count.",
+        "lib": "",
+        "name": "MissedRevealsForgiven",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "to",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "missed_reveals_forgiven"
+        ]
+      }
+    },
+    "RevealDeadlineMissed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RevealDeadlineMissed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "commit_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "missed_total",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "reveal_deadline_missed"
+        ]
+      }
+    },
     "SigningKeyRevoked": {
       "kind": "event_v0",
       "spec": {
@@ -3578,6 +4224,54 @@
         ],
         "prefix_topics": [
           "trace_chained"
+        ]
+      }
+    },
+    "TraceCommitted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "TraceCommitted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "commit_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "commitment",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reveal_deadline",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "trace_committed"
         ]
       }
     },
@@ -3694,6 +4388,38 @@
         ],
         "prefix_topics": [
           "trace_published"
+        ]
+      }
+    },
+    "TraceRevealed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "TraceRevealed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "commit_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "trace_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "trace_revealed"
         ]
       }
     },
