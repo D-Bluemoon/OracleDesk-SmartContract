@@ -195,6 +195,17 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      # #488: Postgres lease variants of the agentd failover chaos suite.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: agents
+          POSTGRES_PASSWORD: agents
+          POSTGRES_DB: agents
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agents" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -253,6 +264,8 @@ jobs:
 
       # Fake-RPC fault injection against the real live adapter (#106).
       - name: agents — chaos tests
+        env:
+          AGENTS_PG_TEST_URL: postgres://agents:agents@localhost:5432/agents
         run: |
           cd agents
           npm run test:chaos
