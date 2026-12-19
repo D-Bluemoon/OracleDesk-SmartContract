@@ -789,6 +789,10 @@ pub enum DataKey {
     PendingRedeem(Address),
     PendingDepositTotal,
     LastMintEpoch(Address),
+    /// While set, spot `deposit`/`request_withdraw` are retired and only the
+    /// epoch-priced paths remain (#489, ADR 0005). Set once by
+    /// `enable_epoch_pricing`; there is no off switch (it only tightens).
+    EpochPricing,
     /// The operating mode's independent reasons ([`ModeState`], issue #272).
     ModeState,
     /// The pre-trade resolvability policy ([`ResolvabilityPolicy`], #273).
@@ -1148,6 +1152,13 @@ pub enum Error {
     /// market-core `RedemptionClosed` on a non-settlement redeem path (the
     /// settlement paths special-case it into `MarketClosedOut` / a sweep).
     MarketCoreRedemptionClosed = 116,
+    // ── #489 epoch-priced vault (ADR 0005) ─────────────────────────────
+    /// A second `request_deposit`/`request_redeem` arrived while an earlier
+    /// one still awaits its settlement epoch; settle or cancel it first.
+    PendingNotSettled = 117,
+    /// Spot `deposit`/`request_withdraw` are retired: the vault runs on
+    /// `request_deposit`/`request_redeem` and their epoch settlement.
+    EpochPricingActive = 118,
 }
 
 #[contractevent]
@@ -1372,6 +1383,78 @@ pub struct WithdrawRequested {
     pub paid_now: i128,
     /// 0 when everything was paid at once.
     pub ticket_id: u64,
+}
+
+/// `request_deposit`: `amount` is escrowed and will be priced by the
+/// snapshot of epoch `epoch` when it closes (#489).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepositRequested {
+    #[topic]
+    pub owner: Address,
+    pub amount: i128,
+    pub epoch: u64,
+}
+
+/// `request_redeem`: `shares` left the owner's balance into escrow and will
+/// be priced by the snapshot of epoch `epoch` when it closes (#489).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RedeemRequested {
+    #[topic]
+    pub owner: Address,
+    pub shares: i128,
+    pub epoch: u64,
+}
+
+/// `settle_deposit`: the escrowed `amount` minted `shares` at the closing
+/// snapshot `(nav, supply)` of epoch `epoch` (#489).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepositSettled {
+    #[topic]
+    pub owner: Address,
+    pub amount: i128,
+    pub shares: i128,
+    pub nav: i128,
+    pub epoch: u64,
+}
+
+/// `settle_redeem`: the escrowed `shares` paid `assets` at the closing
+/// snapshot of epoch `epoch`; `paid_now` went out immediately and
+/// `ticket_id` (0 when none) is the queued remainder (#489).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RedeemSettled {
+    #[topic]
+    pub owner: Address,
+    pub shares: i128,
+    pub assets: i128,
+    pub paid_now: i128,
+    pub ticket_id: u64,
+    pub epoch: u64,
+}
+
+/// `cancel_deposit`: the escrowed `amount` went back to `owner` before its
+/// epoch was priced (#489).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepositCancelled {
+    #[topic]
+    pub owner: Address,
+    pub amount: i128,
+    pub epoch: u64,
+}
+
+/// `cancel_redeem`: the escrowed `shares` went back to `owner` while the
+/// vault was paused (#489).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RedeemCancelled {
+    #[topic]
+    pub owner: Address,
+    pub shares: i128,
+    pub epoch: u64,
 }
 
 #[contractevent]
@@ -2840,6 +2923,9 @@ impl Treasury {
     /// Deposits `amount` of collateral and mints shares to `from` at the NAV
     /// as it was before the deposit. Returns the shares minted.
     pub fn deposit(env: Env, from: Address, amount: i128) -> Result<i128, Error> {
+        if Self::epoch_pricing(&env) {
+            return Err(Error::EpochPricingActive);
+        }
         Self::ensure_migration_allows_activity(&env)?;
         Self::assert_not_paused(&env)?;
         let global = Self::load_global(&env)?;
@@ -2879,6 +2965,9 @@ impl Treasury {
     /// window. Returns `(paid_now, ticket_id)`, `ticket_id` 0 when nothing
     /// was queued.
     pub fn request_withdraw(env: Env, owner: Address, shares: i128) -> Result<(i128, u64), Error> {
+        if Self::epoch_pricing(&env) {
+            return Err(Error::EpochPricingActive);
+        }
         let global = Self::load_global(&env)?;
         owner.require_auth();
         if shares <= 0 {
@@ -2887,19 +2976,7 @@ impl Treasury {
         if Self::shares_of(env.clone(), owner.clone()) < shares {
             return Err(Error::InsufficientShares);
         }
-        let current_epoch: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::CurrentEpoch)
-            .unwrap_or(0);
-        let last_mint: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::LastMintEpoch(owner.clone()))
-            .unwrap_or(0);
-        if last_mint >= current_epoch.saturating_sub(1) && last_mint > 0 {
-            return Err(Error::HoldingPeriod);
-        }
+        Self::check_holding(&env, &owner)?;
         Self::assert_marks_fresh(&env)?;
         let nav = Self::compute_nav(&env, &global)?;
         let assets =
@@ -2908,46 +2985,7 @@ impl Treasury {
             return Err(Error::InvalidAmount);
         }
         Self::burn_shares(&env, &owner, shares)?;
-        let reserved = Self::reserved(&env);
-        let free = Self::idle(&env, &global).saturating_sub(reserved).max(0);
-        let paid_now = assets.min(free);
-        if paid_now > 0 {
-            token::TokenClient::new(&env, &global.collateral).transfer(
-                &env.current_contract_address(),
-                &owner,
-                &paid_now,
-            );
-        }
-        let remaining = assets - paid_now;
-        let mut ticket_id = 0;
-        if remaining > 0 {
-            ticket_id = Self::queue_tail(&env);
-            Self::put_persistent(
-                &env,
-                &DataKey::Ticket(ticket_id),
-                &WithdrawTicket {
-                    owner: owner.clone(),
-                    remaining,
-                    created_at: env.ledger().timestamp(),
-                },
-            );
-            Self::put_persistent(
-                &env,
-                &DataKey::TicketMeta(ticket_id),
-                &TicketMeta {
-                    shares_burned: shares,
-                    assets_at_request: assets,
-                },
-            );
-            let storage = env.storage().instance();
-            storage.set(&DataKey::QueueTail, &(ticket_id + 1));
-            storage.set(
-                &DataKey::QueueReserved,
-                &reserved
-                    .checked_add(remaining)
-                    .ok_or(Error::InvalidAmount)?,
-            );
-        }
+        let (paid_now, ticket_id) = Self::pay_or_queue(&env, &global, &owner, assets, shares)?;
         WithdrawRequested {
             owner,
             shares,
@@ -2957,6 +2995,202 @@ impl Treasury {
         }
         .publish(&env);
         Ok((paid_now, ticket_id))
+    }
+
+    /// Escrows `amount` of collateral for the epoch-priced path (#489,
+    /// ADR 0005): the tokens move in now, but no shares are minted yet —
+    /// `settle_deposit` mints them at the closing snapshot of the returned
+    /// epoch (the current epoch + 1, i.e. the next `close_epoch` that
+    /// starts it plus its own close: at least one full epoch away).
+    /// Repeated calls in the same epoch merge into one pending deposit; a
+    /// call that would straddle an already-priced epoch fails with
+    /// `PendingNotSettled`. While the deposit is pending it is excluded from
+    /// NAV (`PendingDepositTotal`) and is refundable via `cancel_deposit`.
+    pub fn request_deposit(env: Env, from: Address, amount: i128) -> Result<u64, Error> {
+        Self::ensure_migration_allows_activity(&env)?;
+        Self::assert_not_paused(&env)?;
+        from.require_auth();
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if amount < MIN_DEPOSIT {
+            return Err(Error::DepositTooSmall);
+        }
+        let global = Self::load_global(&env)?;
+        let target = Self::current_epoch(&env) + 1;
+        token::TokenClient::new(&env, &global.collateral).transfer(
+            &from,
+            env.current_contract_address(),
+            &amount,
+        );
+        let key = DataKey::PendingDeposit(from.clone());
+        let mut p: PendingDeposit = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(PendingDeposit {
+                owner: from.clone(),
+                amount: 0,
+                epoch: target,
+            });
+        if p.amount > 0 && p.epoch != target {
+            return Err(Error::PendingNotSettled);
+        }
+        p.amount = p.amount.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        p.epoch = target;
+        Self::put_persistent(&env, &key, &p);
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDepositTotal)
+            .unwrap_or(0);
+        env.storage().instance().set(
+            &DataKey::PendingDepositTotal,
+            &total.checked_add(amount).ok_or(Error::InvalidAmount)?,
+        );
+        DepositRequested {
+            owner: from,
+            amount,
+            epoch: target,
+        }
+        .publish(&env);
+        Ok(target)
+    }
+
+    /// Moves `shares` out of `owner`'s balance into escrow for the
+    /// epoch-priced path (#489, ADR 0005). The shares stay in `TotalShares`
+    /// (so the closing snapshot prices them with everyone else) but can no
+    /// longer be transferred or spot-withdrawn. `settle_redeem` pays them at
+    /// that snapshot; while the vault is paused `cancel_redeem` gives them
+    /// back. Returns the settlement epoch (current + 1).
+    pub fn request_redeem(env: Env, owner: Address, shares: i128) -> Result<u64, Error> {
+        Self::ensure_migration_allows_activity(&env)?;
+        owner.require_auth();
+        if shares <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        Self::check_holding(&env, &owner)?;
+        if Self::shares_of(env.clone(), owner.clone()) < shares {
+            return Err(Error::InsufficientShares);
+        }
+        let target = Self::current_epoch(&env) + 1;
+        let balance = Self::shares_of(env.clone(), owner.clone());
+        Self::put_persistent(
+            &env,
+            &DataKey::Shares(owner.clone()),
+            &(balance - shares),
+        );
+        let key = DataKey::PendingRedeem(owner.clone());
+        let mut p: PendingRedeem = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(PendingRedeem {
+                owner: owner.clone(),
+                shares: 0,
+                epoch: target,
+            });
+        if p.shares > 0 && p.epoch != target {
+            return Err(Error::PendingNotSettled);
+        }
+        p.shares = p.shares.checked_add(shares).ok_or(Error::InvalidAmount)?;
+        p.epoch = target;
+        Self::put_persistent(&env, &key, &p);
+        RedeemRequested {
+            owner,
+            shares,
+            epoch: target,
+        }
+        .publish(&env);
+        Ok(target)
+    }
+
+    /// Refunds a pending deposit: always before its epoch was priced, and
+    /// while paused even after (an emergency exit for capital that never
+    /// became shares, #489). Returns the refunded `amount`.
+    pub fn cancel_deposit(env: Env, owner: Address) -> Result<i128, Error> {
+        owner.require_auth();
+        let key = DataKey::PendingDeposit(owner.clone());
+        let pending: PendingDeposit = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::EpochNotClosed)?;
+        // The target epoch's record may not exist yet (it is written by the
+        // `close_epoch` that starts it): no record means not priced.
+        let priced = env
+            .storage()
+            .instance()
+            .get::<_, Epoch>(&DataKey::Epoch(pending.epoch))
+            .map(|e| e.closed)
+            .unwrap_or(false);
+        if priced && !Self::mode_paused(&env) {
+            return Err(Error::EpochNotClosed);
+        }
+        env.storage().persistent().remove(&key);
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDepositTotal)
+            .unwrap_or(0);
+        env.storage().instance().set(
+            &DataKey::PendingDepositTotal,
+            &total.saturating_sub(pending.amount).max(0),
+        );
+        let global = Self::load_global(&env)?;
+        token::TokenClient::new(&env, &global.collateral).transfer(
+            &env.current_contract_address(),
+            &owner,
+            &pending.amount,
+        );
+        DepositCancelled {
+            owner,
+            amount: pending.amount,
+            epoch: pending.epoch,
+        }
+        .publish(&env);
+        Ok(pending.amount)
+    }
+
+    /// Returns a pending redeem's escrowed shares to `owner`. Only while the
+    /// vault is paused (which includes `Mode::Emergency`: an emergency can
+    /// only be declared from `Paused`, #489) — otherwise the shares settle
+    /// at their epoch's snapshot instead.
+    pub fn cancel_redeem(env: Env, owner: Address) -> Result<i128, Error> {
+        owner.require_auth();
+        if !Self::mode_paused(&env) {
+            return Err(Error::NotPaused);
+        }
+        let key = DataKey::PendingRedeem(owner.clone());
+        let pending: PendingRedeem = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::EpochNotClosed)?;
+        env.storage().persistent().remove(&key);
+        let balance = Self::shares_of(env.clone(), owner.clone());
+        Self::put_persistent(
+            &env,
+            &DataKey::Shares(owner.clone()),
+            &(balance.checked_add(pending.shares).ok_or(Error::InvalidAmount)?),
+        );
+        RedeemCancelled {
+            owner,
+            shares: pending.shares,
+            epoch: pending.epoch,
+        }
+        .publish(&env);
+        Ok(pending.shares)
+    }
+
+    /// Retires the spot-priced `deposit`/`request_withdraw` paths: from now
+    /// on only `request_deposit`/`request_redeem` and their epoch settlement
+    /// move value in and out (#489). Admin-only and irreversible — it only
+    /// ever removes a capability.
+    pub fn enable_epoch_pricing(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        env.storage().instance().set(&DataKey::EpochPricing, &true);
+        Ok(())
     }
 
     /// Closes the current epoch at the permissionless boundary and opens the
@@ -2980,6 +3214,9 @@ impl Treasury {
         if now < epoch.starts_at + EPOCH_SECS {
             return Err(Error::EpochNotReady);
         }
+        // The snapshot prices every request queued for this epoch, so a
+        // stale mark must not be able to set it (#489).
+        Self::assert_marks_fresh(&env)?;
         let global = Self::load_global(&env)?;
         let nav = Self::compute_nav(&env, &global)?;
         let supply = Self::supply(&env);
@@ -3005,6 +3242,10 @@ impl Treasury {
         Ok(current)
     }
 
+    /// Mints the pending deposit at its epoch's closing snapshot `(nav,
+    /// supply)`, so every deposit queued for that epoch gets the same price
+    /// regardless of settlement order (#489). Requires the target epoch to
+    /// have closed; returns the shares minted.
     pub fn settle_deposit(env: Env, owner: Address) -> Result<i128, Error> {
         let pending: PendingDeposit = env
             .storage()
@@ -3022,7 +3263,7 @@ impl Treasury {
         env.storage()
             .persistent()
             .remove(&DataKey::PendingDeposit(owner.clone()));
-        let shares = Self::mint_shares(&env, &owner, pending.amount, epoch.nav)?;
+        let shares = Self::mint_at(&env, &owner, pending.amount, epoch.nav, epoch.supply)?;
         let total: i128 = env
             .storage()
             .instance()
@@ -3032,9 +3273,22 @@ impl Treasury {
             &DataKey::PendingDepositTotal,
             &total.saturating_sub(pending.amount).max(0),
         );
+        DepositSettled {
+            owner,
+            amount: pending.amount,
+            shares,
+            nav: epoch.nav,
+            epoch: pending.epoch,
+        }
+        .publish(&env);
         Ok(shares)
     }
 
+    /// Pays the pending redeem at its epoch's closing snapshot `(nav,
+    /// supply)`: `min(assets, free)` now, the rest queued as a normal
+    /// `WithdrawTicket` (#489). The escrowed shares leave `TotalShares`
+    /// here — they were already out of the owner's balance, so nothing is
+    /// burned twice. Returns the amount paid immediately.
     pub fn settle_redeem(env: Env, owner: Address) -> Result<i128, Error> {
         let pending: PendingRedeem = env
             .storage()
@@ -3052,10 +3306,28 @@ impl Treasury {
         env.storage()
             .persistent()
             .remove(&DataKey::PendingRedeem(owner.clone()));
+        let global = Self::load_global(&env)?;
         let assets = assets_for_shares(pending.shares, epoch.nav, epoch.supply)
             .ok_or(Error::InvalidAmount)?;
-        Self::burn_shares(&env, &owner, pending.shares)?;
-        Ok(assets)
+        let supply = Self::supply(&env);
+        env.storage().instance().set(
+            &DataKey::TotalShares,
+            &supply
+                .checked_sub(pending.shares)
+                .ok_or(Error::InvalidAmount)?,
+        );
+        let (paid_now, ticket_id) =
+            Self::pay_or_queue(&env, &global, &owner, assets, pending.shares)?;
+        RedeemSettled {
+            owner,
+            shares: pending.shares,
+            assets,
+            paid_now,
+            ticket_id,
+            epoch: pending.epoch,
+        }
+        .publish(&env);
+        Ok(paid_now)
     }
 
     pub fn epoch(env: Env, id: u64) -> Option<Epoch> {
@@ -4913,9 +5185,25 @@ impl Treasury {
         if balance < amount {
             return Err(Error::InsufficientShares);
         }
-        Self::put_persistent(&env, &DataKey::Shares(from), &(balance - amount));
+        Self::put_persistent(&env, &DataKey::Shares(from.clone()), &(balance - amount));
         let dst = Self::shares_of(env.clone(), to.clone());
-        Self::put_persistent(&env, &DataKey::Shares(to), &(dst.saturating_add(amount)));
+        Self::put_persistent(&env, &DataKey::Shares(to.clone()), &(dst.saturating_add(amount)));
+        // The holding period follows the shares: a fresh address must not
+        // receive them and redeem immediately (#489). `max` keeps whichever
+        // side is more restrictive.
+        let from_mint: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LastMintEpoch(from))
+            .unwrap_or(0);
+        let to_mint: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LastMintEpoch(to.clone()))
+            .unwrap_or(0);
+        if from_mint > 0 || to_mint > 0 {
+            Self::put_persistent(&env, &DataKey::LastMintEpoch(to), &from_mint.max(to_mint));
+        }
         Ok(())
     }
 
@@ -6251,12 +6539,21 @@ impl Treasury {
             0
         };
         let yield_val = Self::yield_value(env).max(0);
+        // Pending deposits sit in idle but are not owned by anyone yet:
+        // without this subtraction they would inflate NAV for every other
+        // holder until they settle (#489, ADR 0005).
+        let pending_total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDepositTotal)
+            .unwrap_or(0);
         Ok(Self::idle(env, global)
             .checked_add(holdings)
             .and_then(|v| v.checked_add(carried))
             .and_then(|v| v.checked_add(yield_val))
             .ok_or(Error::InvalidAmount)?
             .saturating_sub(Self::reserved(env))
+            .saturating_sub(pending_total)
             .max(0))
     }
 
@@ -6815,8 +7112,22 @@ impl Treasury {
     /// credited to `owner`. The first mint withholds `VIRTUAL_SHARES` as dead
     /// shares nobody owns.
     fn mint_shares(env: &Env, owner: &Address, amount: i128, nav: i128) -> Result<i128, Error> {
+        Self::mint_at(env, owner, amount, nav, Self::supply(env))
+    }
+
+    /// Like `mint_shares`, but priced against `price_supply` instead of the
+    /// live supply: `settle_deposit` passes the epoch's closing snapshot so
+    /// every deposit in the batch gets the same price regardless of
+    /// settlement order (#489). Shares are still added to the live supply.
+    fn mint_at(
+        env: &Env,
+        owner: &Address,
+        amount: i128,
+        nav: i128,
+        price_supply: i128,
+    ) -> Result<i128, Error> {
+        let minted = shares_for_deposit(amount, nav, price_supply).ok_or(Error::InvalidAmount)?;
         let supply = Self::supply(env);
-        let minted = shares_for_deposit(amount, nav, supply).ok_or(Error::InvalidAmount)?;
         let credited = if supply == 0 {
             minted - VIRTUAL_SHARES
         } else {
@@ -6834,15 +7145,112 @@ impl Treasury {
         env.storage()
             .instance()
             .set(&DataKey::TotalShares, &new_supply);
-        let epoch: u64 = env
+        // Stored as `epoch + 1` so `check_holding` can tell "minted in
+        // epoch E" from "never minted" without a sentinel, and so a plain
+        // `set` (no TTL) can never be mistaken for a fresh encoding (#489).
+        let epoch = Self::current_epoch(env) + 1;
+        Self::put_persistent(env, &DataKey::LastMintEpoch(owner.clone()), &epoch);
+        Ok(credited)
+    }
+
+    /// Shares minted in epoch `E` may not leave until epoch `E + 2`: the
+    /// minting epoch and the one immediately after it are locked (#489,
+    /// ADR 0005). `LastMintEpoch` stores `E + 1`; entries written before
+    /// #489 stored the raw epoch `E`, which reads as `E - 1` — one epoch
+    /// more lenient, never stricter (a pre-#489 `0` reads as a mint in
+    /// epoch 0 and is held like any other).
+    fn check_holding(env: &Env, owner: &Address) -> Result<(), Error> {
+        let cur = Self::current_epoch(env);
+        if let Some(stored) = env
             .storage()
+            .persistent()
+            .get::<_, u64>(&DataKey::LastMintEpoch(owner.clone()))
+        {
+            let minted = stored.saturating_sub(1);
+            if cur <= minted + 1 {
+                return Err(Error::HoldingPeriod);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pays `assets` to `owner` from free idle collateral now and queues
+    /// the remainder as a `WithdrawTicket`, reading `reserved` fresh so two
+    /// settlements in one transaction cannot pay from the same free
+    /// collateral (#489). Shared by `request_withdraw` and
+    /// `settle_redeem`. Returns `(paid_now, ticket_id)`.
+    fn pay_or_queue(
+        env: &Env,
+        global: &GlobalConfig,
+        owner: &Address,
+        assets: i128,
+        shares: i128,
+    ) -> Result<(i128, u64), Error> {
+        let reserved = Self::reserved(env);
+        let free = Self::idle(env, global).saturating_sub(reserved).max(0);
+        let paid_now = assets.min(free);
+        if paid_now > 0 {
+            token::TokenClient::new(env, &global.collateral).transfer(
+                &env.current_contract_address(),
+                owner,
+                &paid_now,
+            );
+        }
+        let remaining = assets - paid_now;
+        let mut ticket_id = 0;
+        if remaining > 0 {
+            ticket_id = Self::queue_tail(env);
+            Self::put_persistent(
+                env,
+                &DataKey::Ticket(ticket_id),
+                &WithdrawTicket {
+                    owner: owner.clone(),
+                    remaining,
+                    created_at: env.ledger().timestamp(),
+                },
+            );
+            Self::put_persistent(
+                env,
+                &DataKey::TicketMeta(ticket_id),
+                &TicketMeta {
+                    shares_burned: shares,
+                    assets_at_request: assets,
+                },
+            );
+            let storage = env.storage().instance();
+            storage.set(&DataKey::QueueTail, &(ticket_id + 1));
+            storage.set(
+                &DataKey::QueueReserved,
+                &reserved
+                    .checked_add(remaining)
+                    .ok_or(Error::InvalidAmount)?,
+            );
+        }
+        Ok((paid_now, ticket_id))
+    }
+
+    /// The epoch whose close prices requests made now (`CurrentEpoch` + 1
+    /// is the settlement target written by `request_*`).
+    fn current_epoch(env: &Env) -> u64 {
+        env.storage()
             .instance()
             .get(&DataKey::CurrentEpoch)
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    /// Whether `enable_epoch_pricing` has retired the spot paths (#489).
+    fn epoch_pricing(env: &Env) -> bool {
         env.storage()
-            .persistent()
-            .set(&DataKey::LastMintEpoch(owner.clone()), &epoch);
-        Ok(credited)
+            .instance()
+            .get(&DataKey::EpochPricing)
+            .unwrap_or(false)
+    }
+
+    /// Whether the admin pause is on (`DataKey::Paused`, the live flag the
+    /// rest of the contract gates on; an emergency is only ever declared
+    /// from `Paused`, so this also covers the emergency state).
+    fn mode_paused(env: &Env) -> bool {
+        Self::is_paused(env)
     }
 
     fn burn_shares(env: &Env, owner: &Address, shares: i128) -> Result<(), Error> {
@@ -10325,12 +10733,14 @@ mod test {
         );
         let shares = f.treasury.deposit(&victim, &(100 * USDC));
         assert!(shares > 0);
+        clear_holding(&f, &victim);
         f.treasury.request_withdraw(&victim, &shares);
         let back = balance(&f, &victim);
         // At most rounding dust is lost, nowhere near the donation's leverage.
         assert!(back >= 100 * USDC - 2, "victim got {back}");
 
         let attacker_shares = f.treasury.shares_of(&attacker);
+        clear_holding(&f, &attacker);
         f.treasury.request_withdraw(&attacker, &attacker_shares);
         assert!(balance(&f, &attacker) <= 1_010 * USDC);
     }
@@ -10369,6 +10779,7 @@ mod test {
         for amount in [MIN_DEPOSIT, 77 * USDC + 3, 250 * USDC + 1] {
             let before = balance(&f, &bob);
             let shares = f.treasury.deposit(&bob, &amount);
+            clear_holding(&f, &bob);
             f.treasury.request_withdraw(&bob, &shares);
             assert!(balance(&f, &bob) <= before);
         }
@@ -10458,6 +10869,7 @@ mod test {
         let assets = assets_for_shares(shares, nav, f.treasury.total_shares()).unwrap();
         assert!(assets > 10 * USDC);
 
+        clear_holding(&f, &alice);
         let (paid, ticket_id) = f.treasury.request_withdraw(&alice, &shares);
         assert!(has_event(
             &f,
@@ -10492,6 +10904,7 @@ mod test {
     fn agent_buy_cannot_spend_queue_reserved_capital() {
         let (f, alice, _) = deployed_vault();
         let shares = f.treasury.shares_of(&alice);
+        clear_holding(&f, &alice);
         f.treasury.request_withdraw(&alice, &shares);
         let reserved = f.treasury.queue_reserved();
         // New money arrives without a drain (a plain token transfer, e.g. a
@@ -10590,6 +11003,7 @@ mod test {
             .agent_buy(&f.agent, &f.market_id, &Outcome::No, &no, &0);
         assert_eq!(balance(&f, &f.treasury_id), 10 * USDC);
         for who in owners.iter() {
+            clear_holding(&f, who);
             f.treasury.request_withdraw(who, &f.treasury.shares_of(who));
         }
         assert_eq!(f.treasury.queue_bounds(), (1, n as u64 + 1));
@@ -10608,9 +11022,11 @@ mod test {
     #[test]
     fn settle_market_drains_queue_in_same_tx() {
         let (f, alice, bob) = deployed_vault();
+        clear_holding(&f, &alice);
         let (_, t1) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
+        clear_holding(&f, &bob);
         let (paid_bob, t2) = f
             .treasury
             .request_withdraw(&bob, &f.treasury.shares_of(&bob));
@@ -10651,8 +11067,10 @@ mod test {
     #[test]
     fn pro_rata_window_dust_to_oldest() {
         let (f, alice, bob) = deployed_vault();
+        clear_holding(&f, &alice);
         f.treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
+        clear_holding(&f, &bob);
         f.treasury
             .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let (a, b) = (remaining(&f, 1), remaining(&f, 2));
@@ -10784,6 +11202,7 @@ mod test {
     #[test]
     fn deposit_drains_queue_and_is_priced_before_the_drain() {
         let (f, alice, _) = deployed_vault();
+        clear_holding(&f, &alice);
         f.treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
         let owed = f.treasury.queue_reserved();
@@ -10810,6 +11229,7 @@ mod test {
         f.treasury
             .agent_buy(&f.agent, &f.market_id, &Outcome::No, &(90 * USDC), &0);
         // Bob queues first and takes the idle 10 USDC.
+        clear_holding(&f, &bob);
         f.treasury
             .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let rb = f.treasury.queue_reserved();
@@ -10818,6 +11238,7 @@ mod test {
         let giver = sponsor(&f, rb);
         donate(&f, &giver, rb - 1);
         let burned = f.treasury.shares_of(&alice);
+        clear_holding(&f, &alice);
         let (paid, t) = f.treasury.request_withdraw(&alice, &burned);
         assert_eq!(paid, 0);
         let ra = remaining(&f, t);
@@ -10858,9 +11279,11 @@ mod test {
     #[test]
     fn cancel_after_gain_mints_at_current_nav() {
         let (f, alice, bob) = deployed_vault();
+        clear_holding(&f, &bob);
         f.treasury
             .request_withdraw(&bob, &f.treasury.shares_of(&bob));
         let burned = f.treasury.shares_of(&alice);
+        clear_holding(&f, &alice);
         let (_, t) = f.treasury.request_withdraw(&alice, &burned);
         // A gain after the request (fees, a donation...) raises NAV, but
         // not enough idle arrives to pay the queue.
@@ -10877,8 +11300,10 @@ mod test {
     #[test]
     fn cancel_reads_nav_after_releasing_reservation() {
         let (f, alice, bob) = deployed_vault();
+        clear_holding(&f, &bob);
         f.treasury
             .request_withdraw(&bob, &f.treasury.shares_of(&bob));
+        clear_holding(&f, &alice);
         let (_, t) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -10903,6 +11328,7 @@ mod test {
     #[test]
     fn cancel_before_delay_rejected() {
         let (f, alice, bob) = deployed_vault();
+        clear_holding(&f, &alice);
         let (_, t) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -10934,6 +11360,7 @@ mod test {
     #[test]
     fn legacy_ticket_not_cancellable() {
         let (f, alice, _) = deployed_vault();
+        clear_holding(&f, &alice);
         let (_, t) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -10963,6 +11390,7 @@ mod test {
     fn transfer_then_cancel_by_new_owner() {
         let (f, alice, _) = deployed_vault();
         let burned = f.treasury.shares_of(&alice);
+        clear_holding(&f, &alice);
         let (_, t) = f.treasury.request_withdraw(&alice, &burned);
         let carol = Address::generate(&f.env);
         let mallory = Address::generate(&f.env);
@@ -10996,6 +11424,7 @@ mod test {
     #[test]
     fn cancel_and_transfer_require_owner_auth() {
         let (f, alice, _) = deployed_vault();
+        clear_holding(&f, &alice);
         let (_, t) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -11043,6 +11472,7 @@ mod test {
         assert_eq!(balance(&f, &f.treasury_id), 0);
         assert_eq!(f.treasury.open_market_at(&0).unwrap().market_id, late);
 
+        clear_holding(&f, &alice);
         let (_, ta) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -11053,6 +11483,7 @@ mod test {
         );
         assert_eq!(f.treasury.estimated_unlock(&ta), Some(early_close));
 
+        clear_holding(&f, &bob);
         let (_, tb) = f
             .treasury
             .request_withdraw(&bob, &f.treasury.shares_of(&bob));
@@ -11095,6 +11526,7 @@ mod test {
     #[test]
     fn claim_withdraw_still_permissionless() {
         let (f, alice, _) = deployed_vault();
+        clear_holding(&f, &alice);
         let (_, t) = f
             .treasury
             .request_withdraw(&alice, &f.treasury.shares_of(&alice));
@@ -11157,6 +11589,7 @@ mod test {
                     let part = 1 + (next() as i128 % shares);
                     let nav = f.treasury.nav();
                     let assets = assets_for_shares(part, nav, f.treasury.total_shares()).unwrap();
+                    clear_holding(&f, who);
                     let (_, id) = f.treasury.request_withdraw(who, &part);
                     if id != 0 {
                         live.push((id, i, part, assets));
@@ -11260,6 +11693,7 @@ mod test {
             if step == "deposit" {
                 f.treasury.deposit(&alice, &(100 * USDC));
             } else {
+                clear_holding(&f, &alice);
                 f.treasury
                     .request_withdraw(&alice, &f.treasury.shares_of(&alice));
             }
@@ -12959,6 +13393,7 @@ mod test {
         let nav = f.treasury.nav().max(1);
         let supply = f.treasury.total_shares().max(1);
         let shares = (assets * supply) / nav.max(assets);
+        clear_holding(&f, &f.admin);
         let (paid, _ticket) = f.treasury.request_withdraw(&f.admin, &shares.max(1));
         assets - paid
     }
@@ -14035,4 +14470,407 @@ mod test {
         settle_market_after_finalize_books_own_share_and_closes,
         settle_closed_books_lp_share,
     );
+
+    // ----- epoch-priced entry/exit (#489, ADR 0005) -------------------------
+
+    /// Closes `n` epochs back to back, one `EPOCH_SECS` apart: a request made
+    /// in epoch `E` targets `E + 1`, whose record only exists after the first
+    /// close and only closes with the second.
+    /// Clears `who`'s holding-period record so a pre-#489 test can withdraw
+    /// right after minting instead of advancing two epochs; the hold itself
+    /// is covered by
+    /// `holding_period_locks_the_mint_epoch_and_the_next_one`.
+    fn clear_holding(f: &Fixture, who: &Address) {
+        f.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::LastMintEpoch(who.clone()));
+    }
+
+    fn close_epochs(f: &Fixture, n: u64) {
+        for _ in 0..n {
+            let now = f.env.ledger().timestamp();
+            f.env.ledger().set_timestamp(now + EPOCH_SECS);
+            f.treasury.close_epoch();
+        }
+    }
+
+    #[test]
+    fn request_deposit_escrows_collateral_and_keeps_nav_flat() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 150 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        let nav = f.treasury.nav();
+        let alice_before = balance(&f, &alice);
+        let vault_before = balance(&f, &f.treasury_id);
+
+        assert_eq!(f.treasury.request_deposit(&alice, &(50 * USDC)), 1);
+        assert!(has_event(
+            &f,
+            &DepositRequested {
+                owner: alice.clone(),
+                amount: 50 * USDC,
+                epoch: 1,
+            }
+        ));
+        assert_eq!(balance(&f, &alice), alice_before - 50 * USDC);
+        assert_eq!(balance(&f, &f.treasury_id), vault_before + 50 * USDC);
+        // The collateral is escrowed, not owned yet: NAV must not move.
+        assert_eq!(f.treasury.nav(), nav);
+        assert_eq!(
+            f.treasury.pending_deposit(&alice),
+            Some(PendingDeposit {
+                owner: alice.clone(),
+                amount: 50 * USDC,
+                epoch: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn request_deposit_merges_in_epoch_and_refuses_to_straddle() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 200 * USDC);
+        assert_eq!(f.treasury.request_deposit(&alice, &(50 * USDC)), 1);
+        assert_eq!(f.treasury.request_deposit(&alice, &(30 * USDC)), 1);
+        assert_eq!(
+            f.treasury.pending_deposit(&alice),
+            Some(PendingDeposit {
+                owner: alice.clone(),
+                amount: 80 * USDC,
+                epoch: 1,
+            })
+        );
+
+        // The target epoch has closed but the deposit never settled: a new
+        // request would straddle the priced epoch (#489).
+        close_epochs(&f, 2);
+        assert_eq!(
+            f.treasury.try_request_deposit(&alice, &(10 * USDC)),
+            Err(Ok(Error::PendingNotSettled))
+        );
+        assert_eq!(
+            f.treasury.pending_deposit(&alice),
+            Some(PendingDeposit {
+                owner: alice.clone(),
+                amount: 80 * USDC,
+                epoch: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn settle_deposit_waits_for_the_target_epoch_and_prices_at_the_snapshot() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 150 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        assert_eq!(f.treasury.request_deposit(&alice, &(50 * USDC)), 1);
+
+        // The first close opens epoch 1 but does not price it yet.
+        close_epochs(&f, 1);
+        assert_eq!(
+            f.treasury.try_settle_deposit(&alice),
+            Err(Ok(Error::EpochNotClosed))
+        );
+
+        close_epochs(&f, 1);
+        let epoch = f.treasury.epoch(&1).unwrap();
+        let expected = shares_for_deposit(50 * USDC, epoch.nav, epoch.supply).unwrap();
+        let shares = f.treasury.settle_deposit(&alice);
+        assert!(has_event(
+            &f,
+            &DepositSettled {
+                owner: alice.clone(),
+                amount: 50 * USDC,
+                shares,
+                nav: epoch.nav,
+                epoch: 1,
+            }
+        ));
+        assert_eq!(shares, expected);
+        assert_eq!(f.treasury.pending_deposit(&alice), None);
+        // The escrow became shares, so the whole balance counts again.
+        assert_eq!(f.treasury.nav(), 150 * USDC);
+    }
+
+    #[test]
+    fn settle_deposit_pays_the_same_price_regardless_of_order() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 150 * USDC);
+        let bob = depositor(&f, 100 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        assert_eq!(f.treasury.request_deposit(&alice, &(50 * USDC)), 1);
+        assert_eq!(f.treasury.request_deposit(&bob, &(100 * USDC)), 1);
+        close_epochs(&f, 2);
+
+        let epoch = f.treasury.epoch(&1).unwrap();
+        // Bob settles first: Alice's settlement then runs against a live
+        // supply that already includes Bob's mint and must still price at
+        // the closing snapshot.
+        let bob_shares = f.treasury.settle_deposit(&bob);
+        let alice_shares = f.treasury.settle_deposit(&alice);
+        assert_eq!(
+            bob_shares,
+            shares_for_deposit(100 * USDC, epoch.nav, epoch.supply).unwrap()
+        );
+        assert_eq!(
+            alice_shares,
+            shares_for_deposit(50 * USDC, epoch.nav, epoch.supply).unwrap()
+        );
+        assert_eq!(f.treasury.pending_deposit(&alice), None);
+        assert_eq!(f.treasury.pending_deposit(&bob), None);
+    }
+
+    #[test]
+    fn request_redeem_escrows_and_full_idle_settles_in_one_payment() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 100 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        close_epochs(&f, 2);
+
+        let shares = f.treasury.shares_of(&alice);
+        let supply = f.treasury.total_shares();
+        assert_eq!(f.treasury.request_redeem(&alice, &shares), 3);
+        assert!(has_event(
+            &f,
+            &RedeemRequested {
+                owner: alice.clone(),
+                shares,
+                epoch: 3,
+            }
+        ));
+        assert_eq!(f.treasury.shares_of(&alice), 0);
+        // Escrowed shares stay in TotalShares so the snapshot prices them.
+        assert_eq!(f.treasury.total_shares(), supply);
+        assert_eq!(
+            f.treasury.pending_redeem(&alice),
+            Some(PendingRedeem {
+                owner: alice.clone(),
+                shares,
+                epoch: 3,
+            })
+        );
+
+        close_epochs(&f, 2);
+        let epoch = f.treasury.epoch(&3).unwrap();
+        let assets = assets_for_shares(shares, epoch.nav, epoch.supply).unwrap();
+        let paid = f.treasury.settle_redeem(&alice);
+        assert!(has_event(
+            &f,
+            &RedeemSettled {
+                owner: alice.clone(),
+                shares,
+                assets,
+                paid_now: paid,
+                ticket_id: 0,
+                epoch: 3,
+            }
+        ));
+        // Idle covers the whole payout: no ticket, nothing queued.
+        assert_eq!(paid, assets);
+        assert_eq!(balance(&f, &alice), assets);
+        assert_eq!(f.treasury.total_shares(), supply - shares);
+        assert_eq!(f.treasury.queue_reserved(), 0);
+        assert_eq!(f.treasury.pending_redeem(&alice), None);
+    }
+
+    #[test]
+    fn settle_redeem_queues_the_shortfall_until_claim() {
+        let (f, alice, _) = deployed_vault();
+        close_epochs(&f, 2);
+
+        let shares = f.treasury.shares_of(&alice);
+        assert_eq!(f.treasury.request_redeem(&alice, &shares), 3);
+        close_epochs(&f, 2);
+
+        let epoch = f.treasury.epoch(&3).unwrap();
+        let assets = assets_for_shares(shares, epoch.nav, epoch.supply).unwrap();
+        let idle = balance(&f, &f.treasury_id);
+        assert!(assets > idle, "queue needs a shortfall: {assets} <= {idle}");
+
+        let paid = f.treasury.settle_redeem(&alice);
+        assert!(has_event(
+            &f,
+            &RedeemSettled {
+                owner: alice.clone(),
+                shares,
+                assets,
+                paid_now: paid,
+                ticket_id: 1,
+                epoch: 3,
+            }
+        ));
+        assert_eq!(paid, idle);
+        assert_eq!(f.treasury.queue_reserved(), assets - paid);
+        assert_eq!(
+            f.treasury.withdraw_ticket(&1),
+            Some(WithdrawTicket {
+                owner: alice.clone(),
+                remaining: assets - paid,
+                created_at: 1_000 + 4 * EPOCH_SECS,
+            })
+        );
+        assert_queue_consistent(&f);
+
+        // Collateral arrives later; the permissionless claim pays the ticket.
+        let giver = sponsor(&f, assets - paid);
+        donate(&f, &giver, assets - paid);
+        assert_eq!(f.treasury.claim_withdraw(&1), assets - paid);
+        assert_eq!(f.treasury.withdraw_ticket(&1), None);
+        assert_eq!(f.treasury.queue_reserved(), 0);
+        assert_eq!(balance(&f, &alice), assets);
+        assert_queue_consistent(&f);
+    }
+
+    #[test]
+    fn holding_period_locks_the_mint_epoch_and_the_next_one() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 100 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        let shares = f.treasury.shares_of(&alice);
+
+        // Minted in epoch 0: locked in epochs 0 and 1, open from epoch 2.
+        assert_eq!(
+            f.treasury.try_request_redeem(&alice, &shares),
+            Err(Ok(Error::HoldingPeriod))
+        );
+        close_epochs(&f, 1);
+        assert_eq!(
+            f.treasury.try_request_redeem(&alice, &shares),
+            Err(Ok(Error::HoldingPeriod))
+        );
+        close_epochs(&f, 1);
+        assert_eq!(f.treasury.request_redeem(&alice, &shares), 3);
+    }
+
+    #[test]
+    fn transfer_shares_carries_the_holding_period() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 100 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        let bob = Address::generate(&f.env);
+        let shares = f.treasury.shares_of(&alice);
+        f.treasury.transfer_shares(&alice, &bob, &shares);
+        assert_eq!(f.treasury.shares_of(&bob), shares);
+
+        // Bob never minted, but the shares carry Alice's holding period.
+        close_epochs(&f, 1);
+        assert_eq!(
+            f.treasury.try_request_redeem(&bob, &shares),
+            Err(Ok(Error::HoldingPeriod))
+        );
+        close_epochs(&f, 1);
+        assert_eq!(f.treasury.request_redeem(&bob, &shares), 3);
+    }
+
+    #[test]
+    fn cancel_deposit_refunds_before_pricing_and_while_paused() {
+        // Before the target epoch is priced the escrow is refundable outright.
+        let f = vault_fixture();
+        let alice = depositor(&f, 100 * USDC);
+        assert_eq!(f.treasury.request_deposit(&alice, &(50 * USDC)), 1);
+        close_epochs(&f, 1); // opens epoch 1; nothing priced yet
+        assert_eq!(f.treasury.cancel_deposit(&alice), 50 * USDC);
+        assert!(has_event(
+            &f,
+            &DepositCancelled {
+                owner: alice.clone(),
+                amount: 50 * USDC,
+                epoch: 1,
+            }
+        ));
+        assert_eq!(f.treasury.pending_deposit(&alice), None);
+        assert_eq!(balance(&f, &alice), 100 * USDC);
+
+        // Once priced the refund closes, except while paused.
+        let g = vault_fixture();
+        let bob = depositor(&g, 100 * USDC);
+        assert_eq!(g.treasury.request_deposit(&bob, &(50 * USDC)), 1);
+        close_epochs(&g, 2);
+        assert_eq!(
+            g.treasury.try_cancel_deposit(&bob),
+            Err(Ok(Error::EpochNotClosed))
+        );
+        g.treasury.set_paused(&true);
+        assert_eq!(g.treasury.cancel_deposit(&bob), 50 * USDC);
+        assert!(has_event(
+            &g,
+            &DepositCancelled {
+                owner: bob.clone(),
+                amount: 50 * USDC,
+                epoch: 1,
+            }
+        ));
+        assert_eq!(balance(&g, &bob), 100 * USDC);
+    }
+
+    #[test]
+    fn cancel_redeem_returns_escrowed_shares_only_while_paused() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 100 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+        close_epochs(&f, 2);
+        let shares = f.treasury.shares_of(&alice);
+        let supply = f.treasury.total_shares();
+        assert_eq!(f.treasury.request_redeem(&alice, &shares), 3);
+
+        assert_eq!(
+            f.treasury.try_cancel_redeem(&alice),
+            Err(Ok(Error::NotPaused))
+        );
+        f.treasury.set_paused(&true);
+        assert_eq!(f.treasury.cancel_redeem(&alice), shares);
+        assert!(has_event(
+            &f,
+            &RedeemCancelled {
+                owner: alice.clone(),
+                shares,
+                epoch: 3,
+            }
+        ));
+        assert_eq!(f.treasury.shares_of(&alice), shares);
+        assert_eq!(f.treasury.pending_redeem(&alice), None);
+        // The shares never left TotalShares, so returning them changes nothing.
+        assert_eq!(f.treasury.total_shares(), supply);
+    }
+
+    #[test]
+    fn close_epoch_refuses_stale_marks() {
+        let f = vault_fixture();
+        // One live LP mark past the age window: the snapshot must not be
+        // taken from stale marks (#489).
+        f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().instance().set(&DataKey::StaleLpCount, &1u32);
+            f.env
+                .storage()
+                .instance()
+                .set(&DataKey::OldestLpRefresh, &0u32);
+            f.env
+                .storage()
+                .instance()
+                .set(&DataKey::MaxMarkAgeLedgers, &0u32);
+        });
+        f.env.ledger().set_sequence_number(1);
+        f.env.ledger().set_timestamp(1_000 + EPOCH_SECS);
+        assert_eq!(f.treasury.try_close_epoch(), Err(Ok(Error::StaleMarks)));
+    }
+
+    #[test]
+    fn enable_epoch_pricing_retires_the_spot_paths() {
+        let f = vault_fixture();
+        let alice = depositor(&f, 150 * USDC);
+        f.treasury.deposit(&alice, &(100 * USDC));
+
+        f.treasury.enable_epoch_pricing();
+        assert_eq!(
+            f.treasury.try_deposit(&alice, &(50 * USDC)),
+            Err(Ok(Error::EpochPricingActive))
+        );
+        assert_eq!(
+            f.treasury.try_request_withdraw(&alice, &1),
+            Err(Ok(Error::EpochPricingActive))
+        );
+        // The epoch path keeps working.
+        assert_eq!(f.treasury.request_deposit(&alice, &(50 * USDC)), 1);
+    }
 }

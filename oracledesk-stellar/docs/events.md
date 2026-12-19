@@ -118,6 +118,22 @@ All new events introduced in this issue carry an explicit version topic to enabl
 - `AgentSold` / `AgentRedeemed` / `AgentPoolClaimed`: Emitted by treasury, tracking agent actions
   - Even though market-core emits `Redeemed`, treasury emits `AgentRedeemed` to track agent-initiated redemptions separately
 
+### Epoch Entry/Exit Events (Issue #489)
+
+| Event Name | Topics | Data Fields | Emitted By | Rationale |
+|---|---|---|---|---|
+| **DepositRequested** | owner | amount, epoch | request_deposit | Collateral escrowed for an epoch-priced mint |
+| **RedeemRequested** | owner | shares, epoch | request_redeem | Shares escrowed for an epoch-priced payout |
+| **DepositSettled** | owner | amount, shares, nav, epoch | settle_deposit | Pending deposit minted at the closing snapshot |
+| **RedeemSettled** | owner | shares, assets, paid_now, ticket_id, epoch | settle_redeem | Pending redeem paid/queued at the closing snapshot |
+| **DepositCancelled** | owner | amount, epoch | cancel_deposit | Pending deposit refunded before pricing (or while paused) |
+| **RedeemCancelled** | owner | shares, epoch | cancel_redeem | Escrowed shares returned to the owner while paused |
+
+**Emission Rules**:
+- `DepositRequested` / `RedeemRequested`: Emitted after the escrow write; repeated requests in the same epoch merge, and each call emits its own event. `epoch` is the settlement target (`current + 1`), i.e. the next `close_epoch` that opens it plus its own close.
+- `DepositSettled` / `RedeemSettled`: Emitted once per pending record, priced at the closing snapshot `(nav, supply)` of `epoch`. `RedeemSettled.ticket_id` is `0` when idle collateral covered the whole payout; otherwise it names the queued `WithdrawTicket`.
+- `DepositCancelled` / `RedeemCancelled`: Emitted when the escrow goes back to the owner — before the target epoch was priced (deposits) or while the vault is paused (both).
+
 ---
 
 ## Reasoning-Registry Contract

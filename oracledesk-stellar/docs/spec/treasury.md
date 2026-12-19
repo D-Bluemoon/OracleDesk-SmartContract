@@ -58,6 +58,218 @@ Deposits collateral into the treasury.
 
 **TR-DEPOSIT-EVT-1** `Deposited { depositor, amount }`.
 
+**NOTES** Since #489 (`enable_epoch_pricing`), `deposit` returns
+`EpochPricingActive(118)` before any other check; the epoch path below is the
+replacement.
+
+---
+
+### `request_deposit` (New, Issue #489)
+
+Queues collateral for an epoch-priced mint (ADR 0005). The tokens move in
+now; shares are minted later at the closing snapshot of the target epoch.
+
+**TR-REQUEST_DEPOSIT-AUTH-1** `auth(from)`.
+
+**TR-REQUEST_DEPOSIT-PRE-1** Migration not in progress; not paused
+(`Paused(10)`).
+
+**TR-REQUEST_DEPOSIT-PRE-2** `amount > 0` else `InvalidAmount(1)`;
+`amount >= MIN_DEPOSIT` else `DepositTooSmall(20)`.
+
+**TR-REQUEST_DEPOSIT-PRE-3** No existing `P[PendingDeposit(from)]` with
+`amount > 0` targeting another epoch, else `PendingNotSettled(117)` (settle
+or cancel it first).
+
+**TR-REQUEST_DEPOSIT-POST-1** `collateral.transfer(from, treasury, amount)`
+executed.
+
+**TR-REQUEST_DEPOSIT-POST-2** `P[PendingDeposit(from)]` merged (or created)
+for epoch `I[CurrentEpoch] + 1` — the next `close_epoch` that opens it plus
+its own close, i.e. at least one full epoch away.
+
+**TR-REQUEST_DEPOSIT-POST-3** `I[PendingDepositTotal]` += `amount`;
+`compute_nav` subtracts it until settlement, so the escrow never moves NAV.
+
+**TR-REQUEST_DEPOSIT-POST-4** Returns the target epoch.
+
+**TR-REQUEST_DEPOSIT-EVT-1** `DepositRequested { owner, amount, epoch }`.
+
+---
+
+### `request_redeem` (New, Issue #489)
+
+Moves shares into escrow for an epoch-priced payout.
+
+**TR-REQUEST_REDEEM-AUTH-1** `auth(owner)`.
+
+**TR-REQUEST_REDEEM-PRE-1** `shares > 0` else `InvalidAmount(1)`.
+
+**TR-REQUEST_REDEEM-PRE-2** Holding period: `P[LastMintEpoch(owner)]`, when
+present, stores the minting epoch plus one; the request fails with
+`HoldingPeriod(104)` while `I[CurrentEpoch] <= stored` — i.e. in the minting
+epoch and the one immediately after it (minted in epoch `E`, redeemable from
+`E + 2`). `transfer_shares` writes `max(from, to)` to the recipient, so the
+period survives transfers; pre-#489 entries stored the raw epoch and read one
+epoch more lenient.
+
+**TR-REQUEST_REDEEM-PRE-3** `P[Shares(owner)] >= shares` else
+`InsufficientShares(21)`.
+
+**TR-REQUEST_REDEEM-PRE-4** No existing `P[PendingRedeem(owner)]` with
+`shares > 0` targeting another epoch, else `PendingNotSettled(117)`.
+
+**TR-REQUEST_REDEEM-POST-1** `P[Shares(owner)]` -= `shares`;
+`I[TotalShares]` unchanged (the snapshot must price the escrow with everyone
+else).
+
+**TR-REQUEST_REDEEM-POST-2** `P[PendingRedeem(owner)]` merged for epoch
+`I[CurrentEpoch] + 1`. Returns the target epoch.
+
+**TR-REQUEST_REDEEM-EVT-1** `RedeemRequested { owner, shares, epoch }`.
+
+---
+
+### `settle_deposit` (Changed, Issue #489)
+
+Mints a pending deposit at its epoch's closing snapshot. Permissionless.
+
+**TR-SETTLE_DEPOSIT-PRE-1** `P[PendingDeposit(owner)]` exists else
+`EpochNotClosed(106)`.
+
+**TR-SETTLE_DEPOSIT-PRE-2** `I[Epoch(p.epoch)]` exists and `closed`, else
+`EpochNotClosed(106)`.
+
+**TR-SETTLE_DEPOSIT-POST-1** Mints `shares_for_deposit(p.amount,
+epoch.nav, epoch.supply)` — the snapshot pair, so every deposit queued for
+that epoch gets the same price regardless of settlement order — and credits
+it to `owner` (the first-ever mint withholds `VIRTUAL_SHARES` dead shares).
+
+**TR-SETTLE_DEPOSIT-POST-2** `P[LastMintEpoch(owner)]` =
+`I[CurrentEpoch] + 1`; pending record removed;
+`I[PendingDepositTotal]` -= `p.amount`.
+
+**TR-SETTLE_DEPOSIT-POST-3** Returns the shares credited.
+
+**TR-SETTLE_DEPOSIT-EVT-1** `DepositSettled { owner, amount, shares, nav,
+epoch }`.
+
+---
+
+### `settle_redeem` (Changed, Issue #489)
+
+Pays a pending redeem at its epoch's closing snapshot. Permissionless.
+
+**TR-SETTLE_REDEEM-PRE-1** `P[PendingRedeem(owner)]` exists else
+`EpochNotClosed(106)`.
+
+**TR-SETTLE_REDEEM-PRE-2** `I[Epoch(p.epoch)]` exists and `closed`, else
+`EpochNotClosed(106)`.
+
+**TR-SETTLE_REDEEM-POST-1** `assets = assets_for_shares(p.shares,
+epoch.nav, epoch.supply)` at the snapshot pair.
+
+**TR-SETTLE_REDEEM-POST-2** The escrowed shares leave `I[TotalShares]`
+(they are already out of `P[Shares(owner)]`; they are never burned twice).
+
+**TR-SETTLE_REDEEM-POST-3** Pays `min(assets, idle - I[QueueReserved])` now;
+any remainder becomes a normal `WithdrawTicket` and raises
+`I[QueueReserved]` (shared `pay_or_queue` with `request_withdraw`).
+
+**TR-SETTLE_REDEEM-POST-4** Returns `paid_now`.
+
+**TR-SETTLE_REDEEM-EVT-1** `RedeemSettled { owner, shares, assets, paid_now,
+ticket_id, epoch }` (`ticket_id = 0` when nothing was queued).
+
+---
+
+### `cancel_deposit` (New, Issue #489)
+
+Refunds a pending deposit before it became shares.
+
+**TR-CANCEL_DEPOSIT-AUTH-1** `auth(owner)`.
+
+**TR-CANCEL_DEPOSIT-PRE-1** `P[PendingDeposit(owner)]` exists and
+`I[Epoch(p.epoch)]` exists, else `EpochNotClosed(106)` (the target epoch's
+record is created by the first `close_epoch`).
+
+**TR-CANCEL_DEPOSIT-PRE-2** `I[Epoch(p.epoch)].closed` implies paused, else
+`EpochNotClosed(106)` — a priced deposit is refundable only as an emergency
+exit.
+
+**TR-CANCEL_DEPOSIT-POST-1** Pending record removed;
+`I[PendingDepositTotal]` -= `p.amount`;
+`collateral.transfer(treasury, owner, p.amount)` executed. Returns the
+refunded amount.
+
+**TR-CANCEL_DEPOSIT-EVT-1** `DepositCancelled { owner, amount, epoch }`.
+
+---
+
+### `cancel_redeem` (New, Issue #489)
+
+Returns a pending redeem's escrowed shares to the owner.
+
+**TR-CANCEL_REDEEM-AUTH-1** `auth(owner)`.
+
+**TR-CANCEL_REDEEM-PRE-1** The vault is paused (emergency is a sub-state of
+paused), else `NotPaused(28)`.
+
+**TR-CANCEL_REDEEM-PRE-2** `P[PendingRedeem(owner)]` exists else
+`EpochNotClosed(106)`.
+
+**TR-CANCEL_REDEEM-POST-1** Pending record removed; `p.shares` credited back
+to `P[Shares(owner)]`; `I[TotalShares]` unchanged. Returns the shares.
+
+**TR-CANCEL_REDEEM-EVT-1** `RedeemCancelled { owner, shares, epoch }`.
+
+---
+
+### `enable_epoch_pricing` (New, Issue #489)
+
+Retires the spot-priced `deposit` / `request_withdraw` paths.
+
+**TR-ENABLE_EPOCH_PRICING-AUTH-1** `auth(admin)`.
+
+**TR-ENABLE_EPOCH_PRICING-POST-1** `I[EpochPricing] = true`. Irreversible —
+the flag only ever removes a capability.
+
+**TR-ENABLE_EPOCH_PRICING-POST-2** While set, `deposit` and
+`request_withdraw` return `EpochPricingActive(118)` as their first check;
+only `request_deposit` / `request_redeem` and their epoch settlement move
+value.
+
+---
+
+### `close_epoch` (Changed, Issue #489)
+
+Permissionless epoch boundary: snapshots NAV once for the batch.
+
+**TR-CLOSE_EPOCH-PRE-1** `I[Epoch(I[CurrentEpoch])]` exists else
+`EpochNotReady(105)`; if it is already closed the call returns its id
+unchanged.
+
+**TR-CLOSE_EPOCH-PRE-2** `now >= epoch.starts_at + EPOCH_SECS` else
+`EpochNotReady(105)`.
+
+**TR-CLOSE_EPOCH-PRE-3** LP marks fresh (`StaleMarks(75)` otherwise): a
+stale mark must not price the whole batch.
+
+**TR-CLOSE_EPOCH-POST-1** `epoch.nav = compute_nav`, `epoch.supply =
+I[TotalShares]`, `epoch.closed = true`.
+
+**TR-CLOSE_EPOCH-POST-2** `I[CurrentEpoch]` += 1; a fresh open
+`I[Epoch(next)]` is written with `starts_at = now`. Returns the closed id.
+
+---
+
+### `compute_nav` (View, Changed, Issue #489)
+
+**TR-COMPUTE_NAV-POST-1** `nav = idle + holdings + carried + yield -
+QueueReserved - PendingDepositTotal`, floored at 0. Pending deposits sit in
+`idle` but are excluded until they settle, so a request can never move the
+price others transact at.
+
 ---
 
 ### `withdraw`
@@ -229,6 +441,15 @@ View: returns the current daily usage for an agent.
 | 5 | `MarketCapExceeded` | Exposure for market > max_market. |
 | 6 | `DailyCapExceeded` | Daily usage would exceed max_daily. |
 | 7 | `NoExposure` | No exposure to close. |
+| 20 | `DepositTooSmall` | Deposit below `MIN_DEPOSIT` (10 USDC). |
+| 21 | `InsufficientShares` | Share balance < requested amount. |
+| 28 | `NotPaused` | `cancel_redeem` while the vault is running. |
+| 75 | `StaleMarks` | `close_epoch` with an LP mark past `max_mark_age_ledgers`. |
+| 104 | `HoldingPeriod` | Redeem request in the minting epoch or the next one. |
+| 105 | `EpochNotReady` | `close_epoch` before `starts_at + EPOCH_SECS`. |
+| 106 | `EpochNotClosed` | Settle/cancel before the target epoch closed (or a priced, unpaused deposit cancel). |
+| 117 | `PendingNotSettled` | New `request_*` while an earlier pending one targets another epoch. |
+| 118 | `EpochPricingActive` | Spot `deposit`/`request_withdraw` after `enable_epoch_pricing`. |
 
 ---
 
@@ -243,6 +464,14 @@ Admin-only entrypoint that frees an inactive agent's `AgentAt` enumeration slot 
 - `SYS-INV-7`: Treasury exposure monotone per market (only increases or resets).
 - Exposure counts seed + bounty (new).
 - Daily usage rolling window enforced at `agent_create_market` and `agent_buy`.
+- `SYS-INV-489-1` (new): over all owners, `Shares(owner) +
+  PendingRedeem(owner).shares == TotalShares - VIRTUAL_SHARES` — every share
+  is either held, escrowed for a pending redeem, or the first mint's dead
+  shares; no path removes escrowed shares without paying or queueing them.
+- `SYS-INV-489-2` (new): collateral backing pending deposits is held in the
+  treasury balance and equals `PendingDepositTotal` on top of the spendable
+  vault; `compute_nav` subtracts it, so `Σ balances` changes only through
+  real flows (deposit/withdraw/settlement/cancellation).
 
 ## See Also
 
