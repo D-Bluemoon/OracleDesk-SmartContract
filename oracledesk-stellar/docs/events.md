@@ -141,6 +141,8 @@ manifest by `scripts/gen-contract-docs/events-doc.test.mjs`.
 | **AgentSold** | version(u32), market_id, outcome | collateral_out, shares_in | agent_sell | Agent liquidates position |
 | **AgentRedeemed** | version(u32), market_id | payout | agent_redeem | Agent redeems shares after market resolution |
 | **AgentPoolClaimed** | version(u32), market_id | payout | agent_claim_pool_remainder | Agent claims LP remainder |
+| **EpochClosed** | id | nav, supply, starts_at, closed_at | close_epoch | Epoch NAV/supply snapshot for indexers |
+| **EpochsMigrated** | — | from, to, remaining | migrate_epochs | Instance→persistent epoch relocation progress |
 
 **Emission Rules**:
 - `Deposited` / `Withdrawn`: Track flows in and out of treasury

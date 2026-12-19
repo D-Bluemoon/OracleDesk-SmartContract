@@ -20,6 +20,13 @@ This runbook migrates the 97b144a-era live contracts to the develop contract sui
 6. **Governance handover**: deploy or reuse the timelock, run `scripts/wire-timelock.sh`, then execute pending admin transfers after the timelock delay.
 7. **Publish**: record WASM hashes, source commit, generation, and legacy retirement time in `deployments/testnet.json`.
 
+After upgrading a deployed treasury, call `migrate_epochs(64)` until it
+returns `0`: each call moves up to 64 `Epoch(n)` records from instance storage
+into persistent storage and is permissionless, so any keeper can run it.
+`epoch_migration_status()` returns `(cursor, current_epoch)` and reports a
+cursor past the end once the migration is complete; new deployments start
+already migrated.
+
 The migration journal is `deployments/testnet-migration.json`. Completed steps are skipped on rerun. A step is successful only after its postcondition check passes.
 
 ## Rollback

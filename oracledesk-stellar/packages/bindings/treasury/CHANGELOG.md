@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- #492: `migrate_epochs` and `epoch_migration_status`, and the `EpochClosed`
+  and `EpochsMigrated` events. Epoch records now live in persistent storage;
+  `epoch(id)`, `close_epoch` and the settlement readers keep their signatures.
+
 ## 0.3.1
 
 - #351: `sweep_closed_markets` and `protocol_windfall`, the `ClosedMarketsSwept` and

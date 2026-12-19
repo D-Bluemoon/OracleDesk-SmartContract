@@ -461,6 +461,13 @@ Deposits and withdrawal requests are queued for the first epoch boundary at leas
 
 Bounded entry and exit fees (maximum 100 bps) reduce residual intra-epoch drift; fees remain in the vault and accrue to remaining holders. Pending deposits are excluded from NAV and refundable while paused. Pending redeems are released back to the owner for emergency handling. The FIFO ticket queue, virtual-share inflation guard, and queue reservation remain unchanged.
 
+Epoch records (`Epoch(id)`: `starts_at`, `nav`, `supply`, `closed`) live in
+persistent storage, not in the shared instance entry, so an hourly
+`close_epoch` cannot grow the instance toward the entry-size limit. Legacy
+deployments move their existing instance records with the permissionless
+`migrate_epochs(max)` until it returns 0 (`epoch_migration_status` reports the
+cursor); closed epochs archive naturally once no settlement extends their TTL.
+
 ## Consequences
 
 - Outside funders can back an agent. Their claim is enforced on-chain, and
