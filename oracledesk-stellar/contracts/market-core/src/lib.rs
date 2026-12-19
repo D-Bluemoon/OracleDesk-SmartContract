@@ -952,6 +952,75 @@ pub struct DefaultFeeSet {
     pub new_fee_bps: u32,
 }
 
+/// V1 event: default breaker for new markets changed.
+#[contractevent]
+pub struct DefaultBreakerSet {
+    #[topic]
+    pub version: u32,
+    pub max_impact_bps: u32,
+    pub band_bps: u32,
+}
+
+/// V1 event: V2 breaker defaults for new markets changed.
+#[contractevent]
+pub struct DefaultBreakerV2Set {
+    #[topic]
+    pub version: u32,
+    pub breaker: BreakerConfigV2,
+}
+
+/// V1 event: default oracle bucket seconds changed.
+#[contractevent]
+pub struct DefaultOracleBucketSet {
+    #[topic]
+    pub version: u32,
+    pub old_secs: u32,
+    pub new_secs: u32,
+}
+
+/// V1 event: default redeem horizon seconds changed.
+#[contractevent]
+pub struct DefaultRedeemHorizonSet {
+    #[topic]
+    pub version: u32,
+    pub old_secs: u64,
+    pub new_secs: u64,
+}
+
+/// V1 event: default LP-expiry policy for new markets changed.
+#[contractevent]
+pub struct DefaultLpExpirySet {
+    #[topic]
+    pub version: u32,
+    pub policy: LpExpiryPolicy,
+}
+
+/// V1 event: pending per-market resolver migration cancelled.
+#[contractevent]
+pub struct MarketResolverCancelled {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub market_id: u64,
+    pub pending: Address,
+}
+
+/// V1 event: pending global resolver proposal cancelled.
+#[contractevent]
+pub struct ResolverProposalCancelled {
+    #[topic]
+    pub version: u32,
+    pub resolver: Address,
+}
+
+/// V1 event: pending treasury proposal cancelled.
+#[contractevent]
+pub struct TreasuryProposalCancelled {
+    #[topic]
+    pub version: u32,
+    pub treasury: Address,
+}
+
 // ---------------------------------------------------------------------------
 // Contract
 // ---------------------------------------------------------------------------
@@ -1092,10 +1161,17 @@ impl MarketCore {
 
     pub fn cancel_resolver_proposal(env: Env) -> Result<(), Error> {
         Self::require_admin(&env)?;
-        if !env.storage().instance().has(&DataKey::PendingResolver) {
-            return Err(Error::NoPendingWiring);
-        }
+        let resolver: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingResolver)
+            .ok_or(Error::NoPendingWiring)?;
         env.storage().instance().remove(&DataKey::PendingResolver);
+        ResolverProposalCancelled {
+            version: EVENT_VERSION,
+            resolver,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1220,10 +1296,18 @@ impl MarketCore {
     pub fn cancel_market_resolver(env: Env, market_id: u64) -> Result<(), Error> {
         Self::require_admin(&env)?;
         let key = DataKey::PendingMarketResolver(market_id);
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NoPendingMarketResolver);
-        }
+        let pending: PendingMarketResolver = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NoPendingMarketResolver)?;
         env.storage().persistent().remove(&key);
+        MarketResolverCancelled {
+            version: EVENT_VERSION,
+            market_id,
+            pending: pending.new_resolver,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1241,10 +1325,17 @@ impl MarketCore {
 
     pub fn cancel_treasury_proposal(env: Env) -> Result<(), Error> {
         Self::require_admin(&env)?;
-        if !env.storage().instance().has(&DataKey::PendingTreasury) {
-            return Err(Error::NoPendingWiring);
-        }
+        let treasury: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTreasury)
+            .ok_or(Error::NoPendingWiring)?;
         env.storage().instance().remove(&DataKey::PendingTreasury);
+        TreasuryProposalCancelled {
+            version: EVENT_VERSION,
+            treasury,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1306,6 +1397,12 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::DefaultBreaker, &breaker);
+        DefaultBreakerSet {
+            version: EVENT_VERSION,
+            max_impact_bps: breaker.max_impact_bps,
+            band_bps: breaker.band_bps,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1337,6 +1434,11 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::DefaultBreakerV2, &breaker);
+        DefaultBreakerV2Set {
+            version: EVENT_VERSION,
+            breaker,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1350,9 +1452,20 @@ impl MarketCore {
         if !(MIN_BUCKET_SECS..=MAX_BUCKET_SECS).contains(&secs) {
             return Err(Error::InvalidAmount);
         }
+        let old_secs: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DefaultOracleBucket)
+            .unwrap_or(DEFAULT_BUCKET_SECS);
         env.storage()
             .instance()
             .set(&DataKey::DefaultOracleBucket, &secs);
+        DefaultOracleBucketSet {
+            version: EVENT_VERSION,
+            old_secs,
+            new_secs: secs,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1364,9 +1477,20 @@ impl MarketCore {
         if !(MIN_REDEEM_HORIZON_SECS..=MAX_REDEEM_HORIZON_SECS).contains(&secs) {
             return Err(Error::InvalidAmount);
         }
+        let old_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DefaultRedeemHorizon)
+            .unwrap_or(DEFAULT_REDEEM_HORIZON_SECS);
         env.storage()
             .instance()
             .set(&DataKey::DefaultRedeemHorizon, &secs);
+        DefaultRedeemHorizonSet {
+            version: EVENT_VERSION,
+            old_secs,
+            new_secs: secs,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1379,6 +1503,11 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::DefaultLpExpiry, &policy);
+        DefaultLpExpirySet {
+            version: EVENT_VERSION,
+            policy,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -2007,6 +2136,13 @@ impl MarketCore {
         }
         PoolRemainderClaimed {
             market_id,
+            creator: creator.clone(),
+            payout,
+        }
+        .publish(&env);
+        PoolRemainderClaimedV1 {
+            version: EVENT_VERSION,
+            market_id,
             creator,
             payout,
         }
@@ -2165,6 +2301,13 @@ impl MarketCore {
             }
             total = total.checked_add(payout).ok_or(Error::Overflow)?;
             PoolRemainderClaimed {
+                market_id: id,
+                creator: creator.clone(),
+                payout,
+            }
+            .publish(&env);
+            PoolRemainderClaimedV1 {
+                version: EVENT_VERSION,
                 market_id: id,
                 creator: creator.clone(),
                 payout,
@@ -7180,17 +7323,313 @@ mod test {
 
         let payout = client.claim_pool_remainder(&market_id);
 
-        // Exactly one market-core event: the claim itself (the token transfer
+        // Two market-core events: the frozen v0 claim followed by the
+        // versioned v1 twin carrying the same values (the token transfer
         // event belongs to the collateral contract and is filtered out).
         let emitted = core_events(&env, &client);
-        assert_eq!(emitted.len(), 1);
-        let expected = PoolRemainderClaimed {
+        assert_eq!(emitted.len(), 2);
+        let expected_v0 = PoolRemainderClaimed {
             market_id,
             creator: creator.clone(),
             payout,
         }
         .to_xdr(&env, &client.address);
-        assert_eq!(emitted[0], expected);
+        assert_eq!(emitted[0], expected_v0);
+        let expected_v1 = PoolRemainderClaimedV1 {
+            version: EVENT_VERSION,
+            market_id,
+            creator: creator.clone(),
+            payout,
+        }
+        .to_xdr(&env, &client.address);
+        assert_eq!(emitted[1], expected_v1);
+    }
+
+    /// Asserts the last market-core invocation published exactly one event,
+    /// equal to `expected` (`Events::all()` reports only that invocation).
+    fn assert_single_event<E: soroban_sdk::Event>(
+        env: &Env,
+        client: &MarketCoreClient,
+        expected: &E,
+    ) {
+        let emitted = core_events(env, client);
+        assert_eq!(emitted.len(), 1, "expected exactly one market-core event");
+        assert_eq!(emitted[0], expected.to_xdr(env, &client.address));
+    }
+
+    /// Every `require_admin` entrypoint that mutates storage publishes exactly
+    /// one event. The guard at the end reads this file, so adding a silent
+    /// admin setter fails the test until it gets a row here.
+    #[test]
+    fn every_admin_setter_emits_an_event() {
+        let (env, client, creator, _trader, resolver, _) = setup_market();
+        let peer = register_wiring_peer(&env, &client);
+        let market_id = new_market(&env, &client, &creator, 5_000);
+        let mut covered = 0usize;
+
+        macro_rules! covers {
+            ($body:block) => {{
+                $body
+                covered += 1;
+            }};
+        }
+
+        covers!({
+            let new_admin = Address::generate(&env);
+            client.propose_admin(&new_admin);
+            assert_single_event(&env, &client, &AdminTransferProposed { new_admin });
+        });
+
+        covers!({
+            let other = Address::generate(&env);
+            client.propose_admin(&other);
+            client.cancel_admin_transfer();
+            assert_single_event(&env, &client, &AdminTransferCancelled {});
+        });
+
+        covers!({
+            client.set_paused(&true);
+            assert_single_event(
+                &env,
+                &client,
+                &PausedSet {
+                    version: EVENT_VERSION,
+                    paused: true,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_fee_bps(&150u32);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultFeeSet {
+                    version: EVENT_VERSION,
+                    old_fee_bps: 100,
+                    new_fee_bps: 150,
+                },
+            );
+        });
+
+        covers!({
+            client.propose_resolver(&peer);
+            assert_single_event(
+                &env,
+                &client,
+                &ResolverProposed {
+                    resolver: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_resolver(&peer);
+            client.cancel_resolver_proposal();
+            assert_single_event(
+                &env,
+                &client,
+                &ResolverProposalCancelled {
+                    version: EVENT_VERSION,
+                    resolver: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_resolver(&peer);
+            client.accept_resolver();
+            assert_single_event(
+                &env,
+                &client,
+                &ResolverChanged {
+                    old: resolver.clone(),
+                    new: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_market_resolver(&market_id, &peer);
+            assert_single_event(
+                &env,
+                &client,
+                &MarketResolverProposed {
+                    market_id,
+                    old: resolver.clone(),
+                    new: peer.clone(),
+                    eta: env.ledger().timestamp() + MARKET_RESOLVER_DELAY_SECS,
+                },
+            );
+        });
+
+        covers!({
+            client.propose_market_resolver(&market_id, &peer);
+            client.cancel_market_resolver(&market_id);
+            assert_single_event(
+                &env,
+                &client,
+                &MarketResolverCancelled {
+                    version: EVENT_VERSION,
+                    market_id,
+                    pending: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_treasury(&peer);
+            assert_single_event(
+                &env,
+                &client,
+                &TreasuryProposed {
+                    treasury: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_treasury(&peer);
+            client.cancel_treasury_proposal();
+            assert_single_event(
+                &env,
+                &client,
+                &TreasuryProposalCancelled {
+                    version: EVENT_VERSION,
+                    treasury: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            let old = client.get_config().treasury;
+            client.propose_treasury(&peer);
+            client.accept_treasury();
+            assert_single_event(
+                &env,
+                &client,
+                &TreasuryChanged {
+                    old,
+                    new: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.set_protocol_fee_share_bps(&2_500u32);
+            assert_single_event(
+                &env,
+                &client,
+                &ProtocolFeeShareChanged {
+                    old: 10_000,
+                    new: 2_500,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_breaker(&BreakerConfig {
+                max_impact_bps: 300,
+                band_bps: 500,
+            });
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultBreakerSet {
+                    version: EVENT_VERSION,
+                    max_impact_bps: 300,
+                    band_bps: 500,
+                },
+            );
+        });
+
+        covers!({
+            let breaker = BreakerConfigV2 {
+                max_impact_bps: 300,
+                band_bps: 500,
+                anchor: BandAnchor::Twap(600),
+                min_twap_obs: 2,
+            };
+            client.set_default_breaker_v2(&breaker);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultBreakerV2Set {
+                    version: EVENT_VERSION,
+                    breaker,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_oracle_bucket(&300u32);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultOracleBucketSet {
+                    version: EVENT_VERSION,
+                    old_secs: DEFAULT_BUCKET_SECS,
+                    new_secs: 300,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_redeem_horizon(&MIN_REDEEM_HORIZON_SECS);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultRedeemHorizonSet {
+                    version: EVENT_VERSION,
+                    old_secs: DEFAULT_REDEEM_HORIZON_SECS,
+                    new_secs: MIN_REDEEM_HORIZON_SECS,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_lp_expiry(&LpExpiryPolicy::SweepToResidual);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultLpExpirySet {
+                    version: EVENT_VERSION,
+                    policy: LpExpiryPolicy::SweepToResidual,
+                },
+            );
+        });
+
+        let src = std::include_str!("lib.rs");
+        let needle = ["Self::", "require_admin(&env)"].concat();
+        let sites = src.matches(&needle).count();
+        assert_eq!(
+            sites, covered,
+            "every require_admin mutator needs an event row in this test"
+        );
+    }
+
+    #[test]
+    fn rejected_admin_setter_emits_no_event() {
+        let (env, client, _, _, _, _) = setup_market();
+        assert_eq!(
+            client.try_set_default_oracle_bucket(&1u32),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_set_default_redeem_horizon(&1u64),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert!(core_events(&env, &client).is_empty());
+    }
+
+    #[test]
+    fn cancel_market_resolver_without_pending_emits_no_event() {
+        let (env, client, _, _, _, _) = setup_market();
+        assert_eq!(
+            client.try_cancel_market_resolver(&7u64),
+            Err(Ok(Error::NoPendingMarketResolver))
+        );
+        assert!(core_events(&env, &client).is_empty());
     }
 
     #[test]
