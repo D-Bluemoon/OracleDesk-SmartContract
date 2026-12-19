@@ -4,13 +4,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { calcBuy, calcSell, seedReserves } from "../core/fpmm.js";
+import { evaluateAgentRisk } from "../core/risk.js";
 import { executionOrder, runSimulation, type SimConfig } from "./engine.js";
 import { checkInvariants, Ledger, SimContractError, SimMarketCore, type Outcome } from "./market.js";
 import { compareExit } from "./exit-compare.js";
 import { runExperiment, substitute, toJson, type ExperimentConfig } from "./report.js";
 import { Rng } from "./rng.js";
-import { BUCKET_SECONDS, SimTreasury } from "./treasury.js";
-import type { PendingOrder } from "./types.js";
+import { BUCKET_SECONDS, defaultCreationPolicy, SimTreasury, type TreasuryRiskOptions } from "./treasury.js";
+import type { AgentContext, PendingOrder } from "./types.js";
 import { OracleDeskTrader } from "./agents/oracledesk.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -157,12 +158,12 @@ test("SimMarket mirrors market-core preconditions and error names", () => {
   throwsCode(() => c.buy("t", 99, "Yes", 1n, 0n, 1n), "MarketNotFound");
 });
 
-function treasuryWorld(caps: { maxTrade: bigint; maxMarket: bigint; maxDaily: bigint }) {
+function treasuryWorld(caps: { maxTrade: bigint; maxMarket: bigint; maxDaily: bigint }, risk?: TreasuryRiskOptions) {
   const { ledger, core: c } = core();
   ledger.mint("lp", 1_000n * USDC);
   ledger.mint("tr", 10_000n * USDC);
   const id = c.createMarket("lp", 1_000n * USDC, 5_000n, 1_000_000n, 0n);
-  const tr = new SimTreasury("tr", ledger, c, caps, {});
+  const tr = new SimTreasury("tr", ledger, c, caps, {}, risk);
   return { ledger, core: c, tr, id };
 }
 
@@ -220,7 +221,10 @@ test("sandwich ordering executes front-run before victim and back-run after", ()
   const od = cfg.agents.find((a) => a.type === "oracledesk-trader")!;
   const unprotected = runSimulation({ ...cfg, agents: cfg.agents.map((a) => (a === od ? { ...a, slippageBps: null } : a)) }, 3n);
   const protectedRun = runSimulation({ ...cfg, agents: cfg.agents.map((a) => (a === od ? { ...a, slippageBps: 50 } : a)) }, 3n);
-  assert.ok((protectedRun.reverts["buy:SlippageExceeded"] ?? 0) > (unprotected.reverts["buy:SlippageExceeded"] ?? 0));
+  // The risk mirror reports the same bound as `SlippageFloor` before market-core's `SlippageExceeded` (#491).
+  const slipped = (r: ReturnType<typeof runSimulation>) =>
+    (r.reverts["buy:SlippageFloor"] ?? 0) + (r.reverts["buy:SlippageExceeded"] ?? 0);
+  assert.ok(slipped(protectedRun) > slipped(unprotected));
 });
 
 test("void settlement pays (yes+no)/2 floor and records dust", () => {
@@ -272,10 +276,10 @@ test("OracleDeskTrader exit sells within the held position and respects the impa
   };
   const ctx = { signal: () => 7_000, nextMarketSignal: () => 5_000 };
   const trader = new OracleDeskTrader("od", "treasury:od", ctx, {
-    signalGroup: "od", signalNoiseBps: 0, minEdgeBps: 300, tradeSize: 100n * USDC, sizing: "fixed", slippageBps: 50, exit,
+    signalGroup: "od", signalNoiseBps: 0, minEdgeBps: 300, tradeSize: 100n * USDC, sizing: "fixed", slippageBps: 50, strategy: "legacy", exit,
   });
   const [reserveYes, reserveNo] = [1_000n * USDC, 1_000n * USDC];
-  const market = { id: 0, yesBps: 5_000n, reserveYes, reserveNo, feeBps: 100n, closeTime: 100_000n, creator: "lp" };
+  const market = { id: 0, yesBps: 5_000n, reserveYes, reserveNo, feeBps: 100n, closeTime: 100_000n, creator: "lp", setsMinted: 1_000n * USDC };
   // Step 1: buys YES (fair 70% vs price 50%).
   const buys = trader.act({ t: 0n, markets: [market], mempool: [], balance: 1_000n * USDC, positions: {} });
   assert.equal(buys[0]?.kind, "buy");
@@ -293,4 +297,135 @@ test("OracleDeskTrader exit sells within the held position and respects the impa
   assert.ok(5_000n - after <= 450n, "impact within max - margin");
   // Step 3: cooldown, no re-entry in that market.
   assert.deepEqual(trader.act({ t: 98_600n, markets: [market], mempool: [], balance: 900n * USDC, positions: { 0: { yes: held, no: 0n } } }), []);
+});
+
+test("production strategy sizes within the treasury caps (#491)", () => {
+  const { ledger, core: c } = core();
+  ledger.mint("lp", 1_000n * USDC);
+  ledger.mint("tr", 10_000n * USDC);
+  const id = c.createMarket("lp", 1_000n * USDC, 5_000n, 1_000_000n, 0n);
+  const tr = new SimTreasury(
+    "tr",
+    ledger,
+    c,
+    { maxTrade: 100n * USDC, maxMarket: 40n * USDC, maxDaily: 1_000n * USDC },
+    { od: { maxTrade: 30n * USDC, maxDaily: 1_000n * USDC } },
+  );
+  const now = 10n * BUCKET_SECONDS;
+  tr.agentBuy("od", id, "Yes", 25n * USDC, 0n, now);
+  const caps = tr.capsView("od", id, now);
+  assert.equal(caps.maxTrade, 30n * USDC, "per-agent max_trade");
+  assert.equal(caps.marketExposure, 25n * USDC);
+  assert.equal(caps.dailyUsed, 25n * USDC);
+  assert.equal(caps.dailyHeadroom, 975n * USDC);
+  assert.equal(caps.availableCapital, 975n * USDC, "min(balance, daily headroom)");
+  const ctx: AgentContext = {
+    signal: () => 7_000,
+    nextMarketSignal: () => 5_000,
+    treasuryView: (agentId) => ({
+      caps: (marketId) => tr.capsView(agentId, marketId, now),
+      holdings: (marketId) => tr.holdings(marketId),
+      risk: (marketId) => tr.riskState(agentId, marketId, now),
+    }),
+  };
+  const trader = new OracleDeskTrader("od", "tr", ctx, {
+    signalGroup: "od",
+    signalNoiseBps: 0,
+    minEdgeBps: 300,
+    tradeSize: 100n * USDC,
+    sizing: "fixed",
+    slippageBps: 50,
+    sizingParams: { kellyFractionNumerator: 1n, kellyFractionDenominator: 1n, bufferBps: 25n, slippageBps: 50n, minTradeStroops: 1n },
+    uncertaintyBps: 0n,
+  });
+  const m = c.market(id);
+  const orders = trader.act({
+    t: now,
+    markets: [{
+      id,
+      yesBps: c.priceYes(id),
+      reserveYes: m.reserveYes,
+      reserveNo: m.reserveNo,
+      feeBps: m.feeBps,
+      closeTime: m.closeTime,
+      creator: m.creator,
+      setsMinted: m.setsMinted,
+    }],
+    mempool: [],
+    balance: ledger.balance("tr"),
+    positions: {},
+  });
+  const buy = orders.find((o) => o.kind === "buy");
+  assert.ok(buy, "the default (production) path sized a buy");
+  if (buy.kind !== "buy") throw new Error("unreachable");
+  assert.ok(buy.collateralIn > 0n && buy.collateralIn <= 15n * USDC, `size ${buy.collateralIn} within the max_market headroom`);
+  assert.ok(buy.minSharesOut > 0n);
+});
+
+test("strategy legacy reproduces the fixed and edge sizing (#491)", () => {
+  const ctx: AgentContext = { signal: () => 5_500, nextMarketSignal: () => 5_000 };
+  const market = { id: 0, yesBps: 5_000n, reserveYes: 1_000n * USDC, reserveNo: 1_000n * USDC, feeBps: 100n, closeTime: 100_000n, creator: "lp", setsMinted: 1_000n * USDC };
+  const obs = { t: 0n, markets: [market], mempool: [], balance: 1_000n * USDC, positions: {} };
+  const fixed = new OracleDeskTrader("od", "t", ctx, {
+    signalGroup: "g", signalNoiseBps: 0, minEdgeBps: 300, tradeSize: 50n * USDC,
+    sizing: "fixed", slippageBps: 50, strategy: "legacy",
+  }).act(obs);
+  const fixedBuy = fixed.find((o) => o.kind === "buy");
+  assert.ok(fixedBuy, "legacy fixed trades");
+  if (fixedBuy.kind !== "buy") throw new Error("unreachable");
+  assert.equal(fixedBuy.collateralIn, 50n * USDC);
+  const q = calcBuy(market.reserveYes, market.reserveNo, fixedBuy.collateralIn, market.feeBps);
+  assert.equal(fixedBuy.minSharesOut, (q.sharesOut * (10_000n - 50n)) / 10_000n, "quote-based min_shares_out");
+
+  const edge = new OracleDeskTrader("od", "t", ctx, {
+    signalGroup: "g", signalNoiseBps: 0, minEdgeBps: 300, tradeSize: 50n * USDC,
+    sizing: "edge", edgeScaleBps: 2_000, slippageBps: 50, strategy: "legacy",
+  }).act(obs);
+  const edgeBuy = edge.find((o) => o.kind === "buy");
+  assert.ok(edgeBuy, "legacy edge trades");
+  if (edgeBuy.kind !== "buy") throw new Error("unreachable");
+  assert.equal(edgeBuy.collateralIn, (50n * USDC * 500n) / 2_000n, "edge-proportional size");
+});
+
+test("the risk mirror reports no unverifiable checks in the sim (#491)", () => {
+  const now = 10n * BUCKET_SECONDS;
+  const { tr, id } = treasuryWorld({ maxTrade: 100n * USDC, maxMarket: 10_000n * USDC, maxDaily: 10_000n * USDC });
+  const buy = evaluateAgentRisk(
+    { kind: "buy", amount: 10n * USDC, priceBeforeBps: 5_000n, priceAfterBps: 5_100n, quotedShares: 1_000n, minSharesOut: 990n },
+    tr.riskState("od", id, now),
+  );
+  assert.deepEqual(buy.unverifiable, []);
+  const create = evaluateAgentRisk(
+    {
+      kind: "create",
+      seedAmount: 100n * USDC,
+      closeTime: now + 3_600n,
+      category: "Crypto",
+      initialYesBps: 5_000n,
+      creationPolicy: defaultCreationPolicy(1_000n * USDC),
+      creationBuckets: [],
+    },
+    tr.riskState("od", undefined, now),
+  );
+  assert.deepEqual(create.unverifiable, []);
+});
+
+test("a narrow price band rejects the buy and reverts the market (#491)", () => {
+  const { ledger, core: c, tr, id } = treasuryWorld(
+    { maxTrade: 100n * USDC, maxMarket: 10_000n * USDC, maxDaily: 10_000n * USDC },
+    { price: { maxBuyPriceBps: 4_000n, minSellPriceBps: 0n, maxImpactBps: 10_000n, maxSlippageBps: 10_000n } },
+  );
+  const before = structuredClone({ core: c.state, ledger: ledger.state, tr: tr.state });
+  throwsCode(() => tr.agentBuy("od", id, "Yes", 10n * USDC, 0n, 1n), "PriceBandExceeded");
+  assert.deepEqual({ core: c.state, ledger: ledger.state, tr: tr.state }, before, "the market mutation is reverted");
+});
+
+test("max_net_exposure rejects buys above the configured cap (#491)", () => {
+  const { tr, id } = treasuryWorld(
+    { maxTrade: 100n * USDC, maxMarket: 10_000n * USDC, maxDaily: 10_000n * USDC },
+    { maxNetExposure: 50n * USDC },
+  );
+  tr.agentBuy("od", id, "Yes", 40n * USDC, 0n, 1n);
+  throwsCode(() => tr.agentBuy("od", id, "No", 20n * USDC, 0n, 2n), "NetExposureExceeded");
+  assert.equal(tr.marketExposure(id), 40n * USDC, "the rejected buy did not count");
 });
