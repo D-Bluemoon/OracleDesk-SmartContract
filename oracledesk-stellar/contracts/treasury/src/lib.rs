@@ -1108,6 +1108,22 @@ pub enum Error {
     MarketClosedOut = 107,
     AgentStillActive = 108,
     AgentUsageLive = 109,
+    // ── #504/#505 typed trace-consumption failures (registry codes mapped by
+    // `map_registry_trace_error`). The issue proposed 93..=96, but those are
+    // already OpNotReady/OpExpired/NoPendingOp/BelowExitFloor, so these are
+    // appended after the last code instead.
+    /// The trace's agent is not `Active` now: retired, or revoked after the
+    /// trace was published (registry `AgentNotActive = 3028`).
+    TraceAgentInactive = 110,
+    /// The trace was published at or after its agent's revocation
+    /// `effective_from` (registry `TraceAgentRevoked = 3061`).
+    TraceAgentRevoked = 111,
+    /// The trace's signing key was reported compromised at or before its
+    /// publication (registry `TraceKeyCompromised = 3062`).
+    TraceKeyCompromised = 112,
+    /// The trace's agent passed the registry's missed-reveal limit
+    /// (registry `RevealPenaltyActive = 3063`).
+    TraceRevealPenalty = 113,
 }
 
 #[contractevent]
@@ -7716,12 +7732,28 @@ impl Treasury {
         }
     }
 
+    /// Maps a reasoning-registry contract error (ADR 0006: `3001..=3999`) to
+    /// a distinct treasury error, so a refused trade says why (#504, #505).
     fn map_registry_trace_error(e: soroban_sdk::Error) -> Error {
-        let code = |v: u32| soroban_sdk::Error::from_contract_error(v);
-        if e == code(10) {
-            Error::TraceConsumed
-        } else {
-            Error::TraceMismatch
+        const REG_AGENT_NOT_ACTIVE: u32 = 3028;
+        const REG_TRACE_ALREADY_CONSUMED: u32 = 3010;
+        const REG_TRACE_FLAGGED: u32 = 3032;
+        const REG_TRACE_AGENT_REVOKED: u32 = 3061;
+        const REG_TRACE_KEY_COMPROMISED: u32 = 3062;
+        const REG_REVEAL_PENALTY: u32 = 3063;
+        const REG_REVEALED_LATE: u32 = 3064;
+        if !e.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
+            return Error::TraceMismatch;
+        }
+        match e.get_code() {
+            REG_TRACE_ALREADY_CONSUMED => Error::TraceConsumed,
+            REG_TRACE_FLAGGED => Error::TraceFlagged,
+            REG_AGENT_NOT_ACTIVE => Error::TraceAgentInactive,
+            REG_TRACE_AGENT_REVOKED => Error::TraceAgentRevoked,
+            REG_TRACE_KEY_COMPROMISED => Error::TraceKeyCompromised,
+            REG_REVEAL_PENALTY => Error::TraceRevealPenalty,
+            REG_REVEALED_LATE => Error::TraceStale,
+            _ => Error::TraceMismatch,
         }
     }
 }
@@ -13925,4 +13957,41 @@ mod test {
         settle_market_after_finalize_books_own_share_and_closes,
         settle_closed_books_lp_share,
     );
+}
+
+/// #504 / #505: each registry trace-consumption failure maps to a distinct
+/// treasury error, so operators and agents can tell why a trade was refused.
+#[cfg(test)]
+mod trace_error_map_tests {
+    use super::*;
+
+    fn map(code: u32) -> Error {
+        Treasury::map_registry_trace_error(soroban_sdk::Error::from_contract_error(code))
+    }
+
+    #[test]
+    fn registry_trace_errors_map_to_distinct_treasury_errors() {
+        assert_eq!(map(3010), Error::TraceConsumed);
+        assert_eq!(map(3032), Error::TraceFlagged);
+        assert_eq!(map(3028), Error::TraceAgentInactive);
+        assert_eq!(map(3061), Error::TraceAgentRevoked);
+        assert_eq!(map(3062), Error::TraceKeyCompromised);
+        assert_eq!(map(3063), Error::TraceRevealPenalty);
+        assert_eq!(map(3064), Error::TraceStale);
+        // Anything else keeps the previous catch-all.
+        assert_eq!(map(3036), Error::TraceMismatch);
+        let host = soroban_sdk::Error::from_type_and_code(
+            soroban_sdk::xdr::ScErrorType::Context,
+            soroban_sdk::xdr::ScErrorCode::InvalidAction,
+        );
+        assert_eq!(Treasury::map_registry_trace_error(host), Error::TraceMismatch);
+    }
+
+    #[test]
+    fn new_trace_error_codes_are_pinned() {
+        assert_eq!(Error::TraceAgentInactive as u32, 110);
+        assert_eq!(Error::TraceAgentRevoked as u32, 111);
+        assert_eq!(Error::TraceKeyCompromised as u32, 112);
+        assert_eq!(Error::TraceRevealPenalty as u32, 113);
+    }
 }

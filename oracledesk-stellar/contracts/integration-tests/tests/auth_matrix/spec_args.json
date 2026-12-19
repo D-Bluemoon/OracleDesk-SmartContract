@@ -324,6 +324,9 @@
     "reasoning-registry::agent_chain_head": [
       "address"
     ],
+    "reasoning-registry::agent_missed_reveal_count": [
+      "address"
+    ],
     "reasoning-registry::agent_trace_at": [
       "address",
       "u64"
@@ -338,6 +341,36 @@
     "reasoning-registry::cancel_admin_transfer": [],
     "reasoning-registry::clear_unavailable": [
       "address",
+      "u64"
+    ],
+    "reasoning-registry::commit_chained_trace": [
+      "address",
+      "u64",
+      {
+        "udt": {
+          "name": "TraceAction"
+        }
+      },
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      },
+      "u64"
+    ],
+    "reasoning-registry::commit_trace": [
+      "address",
+      "u64",
+      {
+        "udt": {
+          "name": "TraceAction"
+        }
+      },
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      },
       "u64"
     ],
     "reasoning-registry::compute_merkle_root": [
@@ -366,8 +399,15 @@
       "u64",
       "symbol"
     ],
+    "reasoning-registry::forgive_missed_reveals": [
+      "address",
+      "u64"
+    ],
     "reasoning-registry::get_agent": [
       "address"
+    ],
+    "reasoning-registry::get_availability_flag": [
+      "u64"
     ],
     "reasoning-registry::get_batch": [
       "u64"
@@ -385,6 +425,9 @@
     "reasoning-registry::get_trace": [
       "u64"
     ],
+    "reasoning-registry::get_trace_commit": [
+      "u64"
+    ],
     "reasoning-registry::get_trace_flag": [
       "u64"
     ],
@@ -397,6 +440,9 @@
     "reasoning-registry::get_trace_signature": [
       "u64"
     ],
+    "reasoning-registry::is_commit_chained": [
+      "u64"
+    ],
     "reasoning-registry::is_consumed": [
       "u64"
     ],
@@ -405,6 +451,9 @@
     ],
     "reasoning-registry::is_registered": [
       "address"
+    ],
+    "reasoning-registry::is_trace_revealed_late": [
+      "u64"
     ],
     "reasoning-registry::key_affected_from": [
       {
@@ -438,6 +487,9 @@
       "u64",
       "u32"
     ],
+    "reasoning-registry::mark_reveal_missed": [
+      "u64"
+    ],
     "reasoning-registry::market_action_trace_at": [
       "u64",
       "string",
@@ -454,6 +506,7 @@
     "reasoning-registry::market_trace_count": [
       "u64"
     ],
+    "reasoning-registry::missed_reveal_limit": [],
     "reasoning-registry::pending_admin": [],
     "reasoning-registry::propose_admin": [
       "address"
@@ -587,6 +640,42 @@
         }
       }
     ],
+    "reasoning-registry::reveal_chained_trace": [
+      "address",
+      "u64",
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      },
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      },
+      "string",
+      "u64",
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      }
+    ],
+    "reasoning-registry::reveal_trace": [
+      "address",
+      "u64",
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      },
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      },
+      "string"
+    ],
     "reasoning-registry::revoke_agent": [
       "address",
       "u64",
@@ -606,6 +695,9 @@
     "reasoning-registry::set_availability_reporter": [
       "address",
       "bool"
+    ],
+    "reasoning-registry::set_missed_reveal_limit": [
+      "u32"
     ],
     "reasoning-registry::signature_verdict": [
       "u64"
@@ -632,7 +724,13 @@
         }
       }
     ],
+    "reasoning-registry::trace_availability_flags": [
+      "u64"
+    ],
     "reasoning-registry::trace_count": [],
+    "reasoning-registry::trace_flag_window": [
+      "u64"
+    ],
     "reasoning-registry::trace_flags": [
       "u64",
       "u32",
