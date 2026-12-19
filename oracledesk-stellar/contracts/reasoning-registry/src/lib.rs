@@ -1537,6 +1537,11 @@ impl ReasoningRegistry {
         active: bool,
         reason: Symbol,
     ) -> Result<(), Error> {
+        // Both per-trace availability keys follow the trace's audit target,
+        // so a rate-limit toggle cannot outlive (or be archived before) the
+        // trace it throttles.
+        let trace = Self::get_trace(env.clone(), trace_id)?;
+        let target = Self::market_target(env, trace.market_id);
         let toggle_key = DataKey::AvailabilityToggle(trace_id);
         if let Some(last) = env.storage().persistent().get::<_, u64>(&toggle_key) {
             if env.ledger().timestamp().saturating_sub(last) < AVAIL_MIN_TOGGLE_SECS {
@@ -1558,13 +1563,13 @@ impl ReasoningRegistry {
         let owner_key = DataKey::AvailabilityFlag(trace_id);
         Self::put(env, &flag_key, &flag);
         if active {
-            Self::put(env, &owner_key, reporter);
+            Self::put_class(env, &owner_key, reporter, target);
         } else {
             env.storage().persistent().remove(&owner_key);
         }
         Self::put(env, &history_key, &flag);
         Self::put(env, &count_key, &(count + 1));
-        env.storage().persistent().set(&toggle_key, &env.ledger().timestamp());
+        Self::put_class(env, &toggle_key, &env.ledger().timestamp(), target);
         if active {
             TraceFlagged { trace_id, reason }.publish(env);
         } else {
@@ -2978,6 +2983,8 @@ impl ReasoningRegistry {
         ext(DataKey::Consumed(trace_id));
         ext(DataKey::TraceLate(trace_id));
         ext(DataKey::Flag(trace_id));
+        ext(DataKey::AvailabilityFlag(trace_id));
+        ext(DataKey::AvailabilityToggle(trace_id));
         if trace.market_id != NO_MARKET {
             ext(DataKey::MarketClose(trace.market_id));
         }
