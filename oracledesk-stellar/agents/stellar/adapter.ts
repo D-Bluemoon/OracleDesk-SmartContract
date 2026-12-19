@@ -47,6 +47,7 @@ import type { RestoreConfig } from "../core/config.js";
 import type { StateStore } from "../runtime/state.js";
 import type { StellarSigner } from "./signers/types.js";
 import type { FencedLease } from "../runtime/lease.js";
+import { assertInSubmit, currentSubmitScope, OutsideSubmitError } from "../runtime/submit-context.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // HERE is agents/stellar/ — the repo root is two levels up.
@@ -124,6 +125,12 @@ interface CommonAdapterOptions {
   deployments: Deployments;
   /** Checked before dry-run descriptions and immediately before live broadcasts. */
   beforeSend?: (hash?: string, attempt?: number) => void | Promise<void>;
+  /**
+   * #479: in live mode, every send must happen inside a `Runtime.submit`
+   * scope (AsyncLocalStorage). Set by `buildAdapter` for agentd-built
+   * adapters; one-shot CLIs leave it false.
+   */
+  requireSubmitScope?: boolean;
   fence?: FencedLease;
   feePolicy?: FeePolicy;
   journal?: TransactionJournal;
@@ -383,6 +390,17 @@ export class StellarAdapter {
   }
 
   private async fenceGuard(hash?: string, attempt?: number): Promise<void> {
+    if (this.opts.mode === "live" && this.opts.requireSubmitScope) {
+      try {
+        assertInSubmit(this.taskName);
+      } catch (err) {
+        if (err instanceof OutsideSubmitError) {
+          // Surface as NotSubmittedError: nothing reached the network (#479).
+          throw new NotSubmittedError(err.message, { cause: err });
+        }
+        throw err;
+      }
+    }
     await this.opts.beforeSend?.(hash, attempt);
     if (this.opts.fence) {
       const fence = this.opts.fence.current();
@@ -412,7 +430,7 @@ export class StellarAdapter {
 
   private async feeOptionsFor(methodName: string, deadlineUnix?: bigint): Promise<MethodOptions | undefined> {
     if (this.opts.mode !== "live" || !this.opts.feePolicy) return undefined;
-    const rule = this.opts.feePolicy.policies[feePolicyFor(methodName)];
+    const rule = this.opts.feePolicy.policies[feePolicyFor(methodName, currentSubmitScope()?.actionClass)];
     const bid = inclusionBid(await this.feeStats(), rule);
     const options: MethodOptions = { fee: bid.toString() };
     if (deadlineUnix !== undefined) {
@@ -619,7 +637,7 @@ export class StellarAdapter {
       plan = after;
     }
 
-    const actionClass = feePolicyFor(methodName);
+    const actionClass = feePolicyFor(methodName, currentSubmitScope()?.actionClass);
     const rule = this.opts.feePolicy?.policies[actionClass];
     const built = assembled.built ?? assembled.signed;
     if (rule && built && this.agentKeypair && this.opts.journal) {

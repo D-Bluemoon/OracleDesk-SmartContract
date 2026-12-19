@@ -161,6 +161,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `cancel_withdraw` | Signer | Holder |
 | `treasury` | `core_accounting_initialized` | View | spec-verified pure read |
 | `treasury` | `core_status` | View | spec-verified pure read |
+| `treasury` | `data_budget` | View | spec-verified pure read |
+| `treasury` | `data_spend_usage` | View | spec-verified pure read |
 | `treasury` | `estimated_unlock` | View | spec-verified pure read |
 | `treasury` | `execute_data_budget` | Permissionless | executable only after the pending-config timelock |
 | `treasury` | `exit_to_successor` | Signer | Holder |

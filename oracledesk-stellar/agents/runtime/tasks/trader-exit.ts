@@ -233,6 +233,7 @@ export async function exitPass(deps: ExitDeps, ctx: TaskContext): Promise<Set<nu
                 deadline: s.deadline,
               }),
             key,
+            { priority: "trade", deadlineMs: Number(s.deadline) * 1000 },
           );
         } catch (error) {
           if (!isSoftExitError(error)) throw error;

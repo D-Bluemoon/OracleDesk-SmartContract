@@ -47,14 +47,17 @@ pub trait OutcomeTokenIface {
     fn redeem_wrapped(env: Env, holder: Address) -> i128;
 }
 
+/// Base discriminant for outcome-token-factory error codes (ADR 0006: 8001..=8999).
+pub const OUTCOME_TOKEN_FACTORY_ERROR_BASE: u32 = 8000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    InvalidAmount = 1,
+    InvalidAmount = 8001,
     /// No token has been deployed for this `(market, outcome)` yet, so there
     /// is nothing to unwrap or redeem.
-    TokenNotDeployed = 2,
+    TokenNotDeployed = 8002,
 }
 
 #[contracttype]

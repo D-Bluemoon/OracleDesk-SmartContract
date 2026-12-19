@@ -125,10 +125,12 @@ export interface ArbChain {
   market(id: bigint): Promise<MarketSnapshot>;
   /** The treasury's shares of each side in a market. */
   position(id: bigint): Promise<{ yes: bigint; no: bigint }>;
-  /** agent_buy; resolves to the shares received. */
-  buy(a: { marketId: bigint; outcome: Side; collateralIn: bigint; minSharesOut: bigint }): Promise<bigint>;
-  /** agent_sell; resolves to the shares sold. */
-  sell(a: { marketId: bigint; outcome: Side; collateralOut: bigint; maxSharesIn: bigint }): Promise<bigint>;
+  /** Ledger time in seconds, read at submission time (#368). */
+  ledgerTime(): Promise<bigint>;
+  /** agent_buy_v2; resolves to the shares received. */
+  buy(a: { marketId: bigint; outcome: Side; collateralIn: bigint; minSharesOut: bigint; limitPriceBps: bigint; deadline: bigint }): Promise<bigint>;
+  /** agent_sell_v2; resolves to the shares sold. */
+  sell(a: { marketId: bigint; outcome: Side; collateralOut: bigint; maxSharesIn: bigint; limitPriceBps: bigint; deadline: bigint }): Promise<bigint>;
   /** Queues the plan trace. `action` is the last leg's real direction. */
   publishTrace(a: { marketId: bigint; action: "buy" | "sell"; traceHash: string; cid: string }): Promise<void>;
 }

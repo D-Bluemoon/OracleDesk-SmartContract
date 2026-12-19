@@ -24,6 +24,7 @@ import { registryErrorName, TERMINAL_TRACE_ERRORS } from "../../core/trace.js";
 import { ChainUnsupportedError, type ChainHeadRead, type StellarAdapter } from "../../stellar/adapter.js";
 import type { TraceSigner } from "../../stellar/signers/trace-signer.js";
 import { AbortedError, type TaskContext } from "../runtime.js";
+import type { Priority } from "../scheduler.js";
 import { pendingTraces, publishPendingTraces, TRACES, type PendingTrace, type PublishOptions } from "./traces.js";
 
 export const TRACE_CHAIN = "traceChain";
@@ -136,6 +137,7 @@ async function publishOne(
   key: string,
   t: PendingTrace,
   publish?: PublishOptions,
+  sched?: { priority?: Priority; deadlineMs?: number },
 ): Promise<Outcome> {
   const agent = adapter.agent;
   return ctx.submit(async () => {
@@ -217,7 +219,7 @@ async function publishOne(
         return "deferred";
       }
     }
-  }, `trace:${key}`);
+  }, `trace:${key}`, { priority: sched?.priority ?? "normal", deadlineMs: sched?.deadlineMs });
 }
 
 /**
@@ -231,12 +233,12 @@ export async function publishChain(
   ctx: TaskContext,
   adapter: Pick<StellarAdapter, "agent" | "mode" | "publishTrace"> & Partial<ChainAdapter & Pick<StellarAdapter, "publishDecisionTrace">>,
   chain?: TraceChainConfig,
-  opts: { only?: string } = {},
+  opts: { only?: string; priority?: Priority; deadlineMs?: number } = {},
 ): Promise<void> {
   if (!chain || chain.mode === "legacy") {
     // #482: the legacy publisher isolates failures per trace and returns a
     // report instead of throwing; log the summary and let the tick continue.
-    const report = await publishPendingTraces(adapter, ctx, { ...chain?.publish, only: opts.only });
+    const report = await publishPendingTraces(adapter, ctx, { ...chain?.publish, only: opts.only, priority: opts.priority, deadlineMs: opts.deadlineMs });
     if (report.failed.length + report.dead.length > 0) {
       ctx.log.warn("TRACE_PUBLISH_REPORT", { failed: report.failed, dead: report.dead, deferred: report.deferred });
     }
@@ -255,7 +257,7 @@ export async function publishChain(
     if (budget <= 0 || ctx.signal.aborted) return;
     if ((t.nextAttemptAt ?? 0) > ctx.now()) return; // keep enqueue order: wait for the backoff
     budget -= 1;
-    const outcome = await publishOne(ctx, chained, chain.signer, key, t, chain.publish);
+    const outcome = await publishOne(ctx, chained, chain.signer, key, t, chain.publish, opts);
     if (outcome === "deferred" || outcome === "dry-run") return;
   }
 }

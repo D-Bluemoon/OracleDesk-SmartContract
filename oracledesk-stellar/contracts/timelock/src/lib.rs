@@ -121,34 +121,37 @@ pub enum DataKey {
     PendingRecovery,
 }
 
+/// Base discriminant for timelock error codes (ADR 0006: 5001..=5999).
+pub const TIMELOCK_ERROR_BASE: u32 = 5000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
-    Unauthorized = 2,
-    InvalidConfig = 3,
-    OperationNotFound = 4,
-    OperationNotReady = 5,
-    OperationExpired = 6,
-    OperationNotPending = 7,
-    EmergencyNotAllowed = 8,
-    DelayOutOfRange = 9,
-    FloorRaiseRequiresTimelock = 10,
-    NoPendingAdmin = 11,
-    AdminTransferExpired = 12,
+    NotInitialized = 5001,
+    Unauthorized = 5002,
+    InvalidConfig = 5003,
+    OperationNotFound = 5004,
+    OperationNotReady = 5005,
+    OperationExpired = 5006,
+    OperationNotPending = 5007,
+    EmergencyNotAllowed = 5008,
+    DelayOutOfRange = 5009,
+    FloorRaiseRequiresTimelock = 5010,
+    NoPendingAdmin = 5011,
+    AdminTransferExpired = 5012,
     /// A scheduled self-call to a function the timelock cannot apply itself.
-    SelfCallUnsupported = 13,
-    EmergencyRuleExpired = 14,
-    EmergencyArgsRejected = 15,
-    EmergencyRateLimited = 16,
-    InvalidEmergencyRule = 17,
-    TooManyEmergencyRules = 18,
-    RequiresSchedule = 19,
-    NoAdmin = 20,
-    InvalidRoles = 21,
-    NoPendingRecovery = 22,
-    RecoveryNotReady = 23,
+    SelfCallUnsupported = 5013,
+    EmergencyRuleExpired = 5014,
+    EmergencyArgsRejected = 5015,
+    EmergencyRateLimited = 5016,
+    InvalidEmergencyRule = 5017,
+    TooManyEmergencyRules = 5018,
+    RequiresSchedule = 5019,
+    NoAdmin = 5020,
+    InvalidRoles = 5021,
+    NoPendingRecovery = 5022,
+    RecoveryNotReady = 5023,
 }
 
 #[contractevent]

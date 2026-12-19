@@ -111,12 +111,15 @@ All new events introduced in this issue carry an explicit version topic to enabl
 | **AgentSold** | version(u32), market_id, outcome | collateral_out, shares_in | agent_sell | Agent liquidates position |
 | **AgentRedeemed** | version(u32), market_id | payout | agent_redeem | Agent redeems shares after market resolution |
 | **AgentPoolClaimed** | version(u32), market_id | payout | agent_claim_pool_remainder | Agent claims LP remainder |
+| **DataBudgetProposed** | agent, account | max_daily, executable_at | set_data_budget | A data-budget proposal is waiting out the config delay (#478) |
+| **DataSpendFunded** | agent, account | amount, purpose_hash, agent_window_used, global_window_used | fund_data_spend | Collateral moved to a data-budget account (#478) |
 
 **Emission Rules**:
 - `Deposited` / `Withdrawn`: Track flows in and out of treasury
 - `TreasuryPausedSet`: Named distinctly from market-core's `PausedSet` (decoder can distinguish without contract address if needed)
 - `AgentSold` / `AgentRedeemed` / `AgentPoolClaimed`: Emitted by treasury, tracking agent actions
   - Even though market-core emits `Redeemed`, treasury emits `AgentRedeemed` to track agent-initiated redemptions separately
+- `DrawdownPause.triggered_by_market` is `u64::MAX` (`DATA_SPEND_MARKET`) when the drawdown trip was caused by a `fund_data_spend` outflow rather than a market (#478); real market ids never reach `u64::MAX`.
 
 ---
 

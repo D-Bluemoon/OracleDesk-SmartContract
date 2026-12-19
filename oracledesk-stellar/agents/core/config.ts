@@ -152,6 +152,7 @@ const DEFAULT_MAX_DAILY_FEES: Record<ActionClass, bigint> = {
   create: 200_000_000n,
   trace: 100_000_000n,
   maintenance: 50_000_000n,
+  protective: 50_000_000n,
 };
 const feePercentileField = (fallback: FeePercentile) =>
   z.enum(FEE_PERCENTILES).optional().transform((value) => value ?? fallback);
@@ -173,17 +174,20 @@ const FeePolicyFileSchema = z.looseObject({
     create: FeeRuleFileSchema.optional(),
     trace: FeeRuleFileSchema.optional(),
     maintenance: FeeRuleFileSchema.optional(),
+    protective: FeeRuleFileSchema.optional(),
   }).optional(),
   maxDailyFees: z.object({
     trade: jsonStroops().optional(),
     create: jsonStroops().optional(),
     trace: jsonStroops().optional(),
     maintenance: jsonStroops().optional(),
+    protective: jsonStroops().optional(),
   }).optional(),
   trade: FeeRuleFileSchema.optional(),
   create: FeeRuleFileSchema.optional(),
   trace: FeeRuleFileSchema.optional(),
   maintenance: FeeRuleFileSchema.optional(),
+  protective: FeeRuleFileSchema.optional(),
 });
 type FeePolicyFile = z.output<typeof FeePolicyFileSchema>;
 
@@ -220,6 +224,14 @@ const FEE_ENV_FIELDS = {
   FEE_MAINTENANCE_BUMP_MULTIPLIER: intField(DEFAULT_FEE_POLICY.maintenance.bumpMultiplier, 10, 1000),
   FEE_MAINTENANCE_MAX_BUMPS: intField(DEFAULT_FEE_POLICY.maintenance.maxBumps, 0, 20),
   FEE_MAINTENANCE_MAX_DAILY_FEES: stroopsField(DEFAULT_MAX_DAILY_FEES.maintenance, 0n),
+  FEE_PROTECTIVE_PERCENTILE: feePercentileField(DEFAULT_FEE_POLICY.protective.percentile),
+  FEE_PROTECTIVE_MIN_INCLUSION: stroopsField(DEFAULT_FEE_POLICY.protective.minInclusion, 1n),
+  FEE_PROTECTIVE_MAX_INCLUSION: stroopsField(DEFAULT_FEE_POLICY.protective.maxInclusion, 1n),
+  FEE_PROTECTIVE_RESOURCE_MARGIN_BPS: bpsField(DEFAULT_FEE_POLICY.protective.resourceMarginBps),
+  FEE_PROTECTIVE_MAX_TOTAL_FEE: stroopsField(DEFAULT_FEE_POLICY.protective.maxTotalFee, 1n),
+  FEE_PROTECTIVE_BUMP_MULTIPLIER: intField(DEFAULT_FEE_POLICY.protective.bumpMultiplier, 10, 1000),
+  FEE_PROTECTIVE_MAX_BUMPS: intField(DEFAULT_FEE_POLICY.protective.maxBumps, 0, 20),
+  FEE_PROTECTIVE_MAX_DAILY_FEES: stroopsField(DEFAULT_MAX_DAILY_FEES.protective, 0n),
 };
 
 export const EnvSchema = z.object({
@@ -411,7 +423,7 @@ function formatIssues(prefix: string, error: z.ZodError): string[] {
 }
 
 function feePolicyFromEnv(e: ParsedEnv): FeePolicy {
-  const rule = (prefix: "TRADE" | "CREATE" | "TRACE" | "MAINTENANCE", fallback: FeeRule): FeeRule => ({
+  const rule = (prefix: "TRADE" | "CREATE" | "TRACE" | "MAINTENANCE" | "PROTECTIVE", fallback: FeeRule): FeeRule => ({
     percentile: e[`FEE_${prefix}_PERCENTILE`] ?? fallback.percentile,
     minInclusion: e[`FEE_${prefix}_MIN_INCLUSION`] ?? fallback.minInclusion,
     maxInclusion: e[`FEE_${prefix}_MAX_INCLUSION`] ?? fallback.maxInclusion,
@@ -428,12 +440,14 @@ function feePolicyFromEnv(e: ParsedEnv): FeePolicy {
       create: rule("CREATE", DEFAULT_FEE_POLICY.create),
       trace: rule("TRACE", DEFAULT_FEE_POLICY.trace),
       maintenance: rule("MAINTENANCE", DEFAULT_FEE_POLICY.maintenance),
+      protective: rule("PROTECTIVE", DEFAULT_FEE_POLICY.protective),
     },
     maxDailyFees: {
       trade: e.FEE_TRADE_MAX_DAILY_FEES ?? DEFAULT_MAX_DAILY_FEES.trade,
       create: e.FEE_CREATE_MAX_DAILY_FEES ?? DEFAULT_MAX_DAILY_FEES.create,
       trace: e.FEE_TRACE_MAX_DAILY_FEES ?? DEFAULT_MAX_DAILY_FEES.trace,
       maintenance: e.FEE_MAINTENANCE_MAX_DAILY_FEES ?? DEFAULT_MAX_DAILY_FEES.maintenance,
+      protective: e.FEE_PROTECTIVE_MAX_DAILY_FEES ?? DEFAULT_MAX_DAILY_FEES.protective,
     },
   };
 }
@@ -463,13 +477,13 @@ function applyFeePolicyFile(
     policies: { ...fee.policies },
     maxDailyFees: { ...fee.maxDailyFees },
   };
-  for (const cls of ["trade", "create", "trace", "maintenance"] as const) {
+  for (const cls of ["trade", "create", "trace", "maintenance", "protective"] as const) {
     const override = file.policies?.[cls] ?? file[cls];
     if (override) merged.policies[cls] = { ...merged.policies[cls], ...override };
     const daily = file.maxDailyFees?.[cls];
     if (daily !== undefined) merged.maxDailyFees[cls] = daily;
   }
-  for (const cls of ["trade", "create", "trace", "maintenance"] as const) {
+  for (const cls of ["trade", "create", "trace", "maintenance", "protective"] as const) {
     const r = merged.policies[cls];
     if (r.minInclusion > r.maxInclusion) issues.push(`FEE_POLICY_FILE: ${cls}.minInclusion exceeds maxInclusion`);
     if (r.bumpMultiplier < 10) issues.push(`FEE_POLICY_FILE: ${cls}.bumpMultiplier must be at least 10`);
