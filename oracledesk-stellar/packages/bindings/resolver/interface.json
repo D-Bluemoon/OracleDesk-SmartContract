@@ -1,0 +1,5514 @@
+{
+  "schema": 1,
+  "contract": "resolver",
+  "functions": {
+    "__constructor": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "admin",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_core",
+            "type_": "address"
+          }
+        ],
+        "name": "__constructor",
+        "outputs": []
+      }
+    },
+    "accept_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "accept_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "accept_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The guardian-elect accepts (an address guardian authorizing itself).",
+        "inputs": [],
+        "name": "accept_guardian",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "accept_guardian_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The guardian-elect accepts; a committee needs threshold `signers`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "accept_guardian_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "accept_market_core_role": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "accept_market_core_role",
+        "outputs": []
+      }
+    },
+    "admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "address"
+            }
+          }
+        ]
+      }
+    },
+    "attest": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Records `signer`'s vote for `outcome` (allowed only once `close_time` has passed). `Invalid` claims the question is unanswerable; an `Invalid` proposal finalizes by voiding the market. Split votes: every outcome, `Invalid` included, has its own counter, and a signer is deduplicated per `(outcome, signer)`, so one signer may attest several outcomes (existing behaviour, extended to `Invalid`). The first outcome to reach threshold becomes the proposal and later `Yes`/`No` quorums never move it. The one exception: `Invalid` reaching threshold replaces a pending `Yes`/`No` proposal and restarts the dispute window, because a quorum saying the question cannot be answered outranks an answer to it. An `Invalid` proposal is never replaced. (Requiring `Invalid` to beat every other count is a possible follow-up.)",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          }
+        ],
+        "name": "attest",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "attest_v1_disabled": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Whether `disable_attest_v1` has run.",
+        "inputs": [],
+        "name": "attest_v1_disabled",
+        "outputs": [
+          "bool"
+        ]
+      }
+    },
+    "attest_with_evidence": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Attests to an outcome backed by an on-chain reasoning trace in reasoning-registry.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "attest_with_evidence",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_admin_transfer": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_admin_transfer",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_count": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Total proposal cancellations executed by the guardian for `market_id`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "cancel_count",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "cancel_guardian_transfer": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_guardian_transfer",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_proposal": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Guardian action: withdraws an unfinalized signer proposal during the dispute window subject to a rate limit of MAX_CANCELS_PER_MARKET. Works the same for an `Invalid` proposal. Only the proposal is removed: attestations and per-outcome counts stay, so the next attestation that brings any outcome to threshold (for example a further `Yes` once `Yes` already has quorum) proposes again.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          }
+        ],
+        "name": "cancel_proposal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_proposal_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: `cancel_proposal` for a committee guardian, whose `signers` (each authorizing) must meet the committee threshold.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "cancel_proposal_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_rotation": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Cancels a pending rotation for a committee (admin only).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "cancel_rotation",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "claim_dispute_bond": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pays a settled dispute's bond to its payee (the disputer, or the market-core treasury when the proposal was upheld). Permissionless.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "claim_dispute_bond",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "committee_members_at": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#297: View returning the members and threshold for a committee at a specific epoch, from the `MemberAt` snapshot.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "epoch",
+            "type_": "u32"
+          }
+        ],
+        "name": "committee_members_at",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "tuple": {
+                  "value_types": [
+                    {
+                      "vec": {
+                        "element_type": "address"
+                      }
+                    },
+                    "u32"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "consent_resolver_migration": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Consent to migrate one market from this resolver to a newly wired resolver. The market-core migration only succeeds while this resolver's address authorizes the market-core call, so this entrypoint provides governance acknowledgement from the resolver admin.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "new_resolver",
+            "type_": "address"
+          }
+        ],
+        "name": "consent_resolver_migration",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "create_committee": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Creates a reusable committee with an admin, member set, threshold, and time-lock delay. The named `admin` must authorise creation (#304): without this gate anyone could create a committee claiming any address as its admin, consuming sequential ids and filling instance storage at zero cost beyond fees.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "admin",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "members",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "rotation_delay",
+            "type_": "u64"
+          }
+        ],
+        "name": "create_committee",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "current_round": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Current attestation round of a weighted-key market; the `round` argument of `submit_signatures` and part of every signed message.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "current_round",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "disable_attest_v1": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "One-way switch that retires the v1 attestation message (issue #326): afterwards `submit_signatures` returns `WrongMode` and only `submit_signatures_v2` is accepted. Admin only; in deployment the admin is the governance timelock, so the switch is itself delayed. There is deliberately no way to turn v1 back on.",
+        "inputs": [],
+        "name": "disable_attest_v1",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "dispute": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Challenges the current proposal of a `SignersDisputable` market while its dispute window is still open (strictly before `proposed_at + dispute_window`, the instant `finalize_signers` becomes callable). The disputer escrows `dispute_bond` of the collateral token, which freezes finalization until the escalation authority rules or `escalation_timeout` lapses. `alternative` is the outcome the disputer claims is correct (`None`: the market is invalid); it only informs the ruling and must differ from the proposal (so `None` is rejected for an `Invalid` proposal). The disputer may also be a proposing signer.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "disputer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "alternative",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "Outcome"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "name": "dispute",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "escalation_attest": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Committee escalation: each member votes once; the first verdict to gather `k` votes settles the dispute.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "member",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "verdict",
+            "type_": {
+              "udt": {
+                "name": "Verdict"
+              }
+            }
+          }
+        ],
+        "name": "escalation_attest",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "evidence_at": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reads the evidence citation at `index` for `market_id`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "index",
+            "type_": "u32"
+          }
+        ],
+        "name": "evidence_at",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "AttestationEvidence"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "evidence_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reads the currently configured evidence settings, if any.",
+        "inputs": [],
+        "name": "evidence_config",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "tuple": {
+                  "value_types": [
+                    "address",
+                    {
+                      "udt": {
+                        "name": "EvidencePolicy"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "evidence_count": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Total evidence citations recorded for `market_id`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "evidence_count",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "execute_guardian_act": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless after `eta`: re-checks the act's reason and performs it. Returns `false` (and drops the act) if the reason no longer holds, e.g. the feed recovered or the proposal is gone.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "execute_guardian_act",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "bool"
+            }
+          }
+        ]
+      }
+    },
+    "execute_rotation": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionlessly executes a matured rotation for a committee, bumping its epoch.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "execute_rotation",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "expire_dispute": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless fallback when the escalation authority never rules: `escalation_timeout` after the dispute opened, the bond is refunded and the market is voided, so neither side wins by default.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "expire_dispute",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "expire_market": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless liveness fallback: once `resolution_deadline` has passed, anyone may void a market that is still unresolved, so collateral is never locked behind a missing reveal, a dead feed or silent signers. Resolution is preferred over voiding. A price market whose feed is valid right now is *resolved* instead (so a stalled caller can never force a void on a resolvable market), and a market with a pending signer proposal is refused with `ResolutionAvailable` until `finalize_signers` settles it.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "expire_market",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "finalize_signers": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Settles the pending proposal once its dispute window has elapsed: `Yes`/`No` resolve the market, `Invalid` voids it (and emits `CommitteeVoided`). market-core's `void_market` has no `close_time` guard, but every attestation path requires `now >= close_time` before any write, so no proposal (and no void) can exist before close.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "finalize_signers",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "AttestedOutcome"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "finalize_signers_for": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#149: [`Resolver::finalize_signers`] that pays the market's bounty to `caller`, with the same single-invocation guarantee as [`Resolver::resolve_price_for`].",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "finalize_signers_for",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "AttestedOutcome"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "fund_bounty": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#149: escrows `amount` of the bounty token for `market_id`. Anyone may fund a market before its `close_time`. An escrow has a single funder (refunds go back to it), so a top-up must come from that same address.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "funder",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "fund_bounty",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "get_committee": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reads committee state and extends its storage TTL.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "get_committee",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "Committee"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The global guardian; `None` means the admin acts as guardian.",
+        "inputs": [],
+        "name": "guardian",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "GuardianRef"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "guardian_options": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Returns the guardian reason codes valid for `market_id` right now.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "guardian_options",
+        "outputs": [
+          {
+            "vec": {
+              "element_type": {
+                "udt": {
+                  "name": "GuardianReason"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "guardian_void_market": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Guardian action: voids a market subject to verified on-chain reason codes and grace periods.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          }
+        ],
+        "name": "guardian_void_market",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "guardian_void_market_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: `guardian_void_market` for a committee guardian.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "guardian_void_market_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "market_committee_epoch": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#297: View returning the pinned (committee_id, epoch) for a market, or `None` if not yet pinned.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "market_committee_epoch",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "tuple": {
+                  "value_types": [
+                    "u64",
+                    "u32"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "market_core": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "market_core",
+        "outputs": [
+          "address"
+        ]
+      }
+    },
+    "market_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The guardian snapshotted when `market_id` was revealed; `None` for markets revealed before a guardian was set (they use the global one).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "market_guardian",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "GuardianRef"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "open_fallback": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Opens fallback signer attestation in a hybrid market if the feed failed past the deadline.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "open_fallback",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "pending_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The pending admin proposal, including its expiry, if one exists.",
+        "inputs": [],
+        "name": "pending_admin",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingAdmin"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "pending_guardian",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingGuardian"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_guardian_act": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "pending_guardian_act",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingGuardianAct"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pin_committee_epoch": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#297: Permissionlessly pins the committee epoch for a market to the epoch in force at `close_time`. Can be called by keepers right after close, before any rotation lands. Idempotent: if already pinned, the existing pin is kept. Must not run before close_time.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "pin_committee_epoch",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "tuple": {
+                  "value_types": [
+                    "u64",
+                    "u32"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "preview_price": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The feed's newest observation (`lastprice`) for the market's committed asset: a read-only health check for keepers before calling `resolve_price`. Resolution never consults it (issue #26): a live `lastprice` can be fresher than `close_time`, and the historical grid lookup is the only settlement source. A trapping feed or a feed with no record is `PriceUnavailable`; signer-mode markets are `WrongMode`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "preview_price",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "PriceData"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "propose_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Starts a two-step handover of the admin role. The new admin must call `accept_admin` itself, so a typo cannot hand control to an address nobody holds.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_admin",
+            "type_": "address"
+          }
+        ],
+        "name": "propose_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "propose_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Admin: proposes a new guardian, who must accept within 7 days.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "guardian",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          }
+        ],
+        "name": "propose_guardian",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "propose_rotation": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Proposes a new member set and threshold for a committee, executable after rotation_delay.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "members",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          }
+        ],
+        "name": "propose_rotation",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "reclaim_bounty": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#149: returns an unpaid escrow to its funder once the market is final. This covers a market finalized through `resolve_price` or `finalize_signers` rather than their `_for` variants, which would otherwise leave the escrow stranded. Returns the amount refunded.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "funder",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "reclaim_bounty",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "register_committee_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Registers a reusable committee specification for `market_id`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "CommitteeRef"
+              }
+            }
+          }
+        ],
+        "name": "register_committee_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_disputable_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "See `register_price_spec` — same commit/reveal rule, signer mode whose proposals can be challenged with a bond (see `dispute`).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "DisputableSignerConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_disputable_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_hybrid_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Registers a hybrid resolution specification (price feed with attested fallback).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "HybridConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_hybrid_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_hybrid_v2_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Registers a hybrid V2 resolution specification (price feed with richer fallback). Unlike `register_hybrid_spec`, the fallback can be a committee or a weighted-key group, not only bare signers (issue #314).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "HybridConfigV2"
+              }
+            }
+          }
+        ],
+        "name": "register_hybrid_v2_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_price_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reveals the resolution rule committed to at market creation. Anyone may call this (there is no admin gate) because the only thing that makes a spec acceptable is that it hashes to `market.resolution_hash` — the commitment, not the caller, is the authority. Fails if a spec was already registered for this market.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "PriceConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_price_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_scaled_price_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reveals a decimal-explicit price rule committed to as `sha256(SCALED_SPEC_DOMAIN || XDR(ScaledPriceConfig))` (issue #26). Same commit/reveal flow as [`register_price_spec`]; `threshold_decimals` above [`MAX_THRESHOLD_DECIMALS`] is `InvalidConfig` (no `i128` scale factor exists that large). The preimage is its own domain-tagged space rather than a `ResolutionSpec` variant because PR #176 moved that enum to `oracledesk-types` (edited only via maintainer follow-up; see ADR 0001) — every existing `Price` / `Signers` / V2 commitment stays byte-for-byte valid either way.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "ScaledPriceConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_scaled_price_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_signer_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "See `register_price_spec` — same commit/reveal rule, signer mode.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "SignerConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_signer_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_spec_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reveals a rule committed to through a [`ResolutionSpecV2`] envelope. The envelope must name this network and this resolver's market-core (`DomainMismatch`), use a non-zero salt and the current `version` (`InvalidConfig`), and hash to the market's commitment (`SpecHashMismatch`). The inner rule is then validated and stored exactly as the legacy entrypoints do.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "ResolutionSpecV2"
+              }
+            }
+          }
+        ],
+        "name": "register_spec_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_twap_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Reveals a time-weighted-average price rule committed to as `sha256(TWAP_SPEC_DOMAIN || XDR(TwapConfig))` (issue #27). Same commit/reveal flow as [`register_scaled_price_spec`], with two differences. First, the static validation ([`validate_twap_rule`]): `window > 0`, `min_samples >= 2`, `max_gap` in `(0, window]`, `threshold >= 0`. Second, feasibility is checked *against the live feed*: the grid period only exists on-chain, so registration calls `resolution()` on the configured reflector and rejects `window / resolution > MAX_TWAP_SAMPLES` or `min_samples > window / resolution` with `InvalidConfig`. This makes the reflector required reachable at registration (a trapping feed gives `PriceUnavailable`) — deliberate: an unresolvable TWAP market is caught at reveal time, not at close.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "TwapConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_twap_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "register_weighted_key_spec": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "See `register_price_spec` — same commit/reveal rule, weighted Ed25519 committee that signs off-chain and is verified by `submit_signatures`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "WeightedKeyConfig"
+              }
+            }
+          }
+        ],
+        "name": "register_weighted_key_spec",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "resolution_deadline": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "When `expire_market` becomes callable for `market_id`: `close_time` plus [`RESOLUTION_GRACE_SECS`]. Needs only market-core's `close_time`, so it is known before (and without) a spec reveal.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "resolution_deadline",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "resolution_role": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Read-only membership view (issue #322): the role `who` (or any of its Ed25519 `keys`, for weighted-key markets) has in resolving `market_id`. Checks `SignerConfig.signers` for Signers, Disputable and the hybrid signer fallback, the bound committee epoch's members for committee markets (the would-be pin before the first attestation), and the weighted key set for weighted markets. Membership wins over the guardian role; the resolver admin is otherwise `Guardian`. At most `MAX_WEIGHTED_SIGNERS` keys are inspected. Writes nothing, including TTL bumps.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "who",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "keys",
+            "type_": {
+              "vec": {
+                "element_type": {
+                  "bytes_n": {
+                    "n": 32
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "name": "resolution_role",
+        "outputs": [
+          {
+            "udt": {
+              "name": "ResolutionRole"
+            }
+          }
+        ]
+      }
+    },
+    "resolve_price": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "resolve_price",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "Outcome"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "resolve_price_for": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#149: [`Resolver::resolve_price`] that pays the market's bounty to `caller`. The payout happens in the same invocation that makes the market final, so a call that fails also pays nothing.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "resolve_price_for",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "Outcome"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "resolve_twap": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Resolves a [`TwapConfig`] market (issue #27). Same lifecycle as `resolve_price` (closed, not terminal), and markets already revealed as TWAP also resolve through `resolve_price`, which dispatches here. Non-TWAP markets are `WrongMode`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "resolve_twap",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "Outcome"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "rule_kind": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "rule_kind",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "RuleKind"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "scaled_snapshot": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The record and decimals pinned for a scaled market by `snapshot_price`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "scaled_snapshot",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "ScaledSnapshot"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "set_bounty_token": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#149: records the token that resolution bounties are escrowed in. It must be market-core's collateral token, so bounties and market collateral share one asset. Because the only accepted value is the collateral address, this setter cannot repoint existing escrow at a different token, and no entrypoint lets an admin withdraw escrow.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "token",
+            "type_": "address"
+          }
+        ],
+        "name": "set_bounty_token",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_evidence_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Configures the reasoning registry contract address and evidence policy (admin only).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "registry",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "EvidencePolicy"
+              }
+            }
+          }
+        ],
+        "name": "set_evidence_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_veto_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Admin (through the timelock, ADR 0008): sets or clears the veto configuration for guardian acts on large markets.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "config",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "VetoConfig"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "name": "set_veto_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "settle_dispute": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Guardian escalation: the admin rules on an open dispute.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "verdict",
+            "type_": {
+              "udt": {
+                "name": "Verdict"
+              }
+            }
+          }
+        ],
+        "name": "settle_dispute",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "settle_dispute_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: `settle_dispute` for a committee guardian.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "verdict",
+            "type_": {
+              "udt": {
+                "name": "Verdict"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "settle_dispute_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "signature_weight": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Accumulated weight for `outcome` in `round` across both message versions (issue #326).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "round",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          }
+        ],
+        "name": "signature_weight",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "snapshot": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The price pinned by `snapshot_price`, if any.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "snapshot",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PriceSnapshot"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "snapshot_price": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pins the committed feed's price for `close_time` in resolver storage, so `resolve_price` still works after the oracle's bounded history has aged that record out (SEP-40 `price(asset, timestamp)` returns `None` outside the retained window). Permissionless: `caller` only authorizes being recorded as `taken_by`. Callable any time after `close_time` while the market is unresolved, but in practice it must run within the oracle's retention window (see `docs/architecture.md`, \"Oracle history retention\"). The first valid snapshot wins (`SnapshotExists` afterwards): for a fixed `(asset, close_time)` the answer is deterministic, and freezing it deliberately prefers determinism over an oracle later rewriting history. A price `resolve_price` would reject is never stored. Issue #321: `PriceScaled` markets are supported too. Their snapshot ([`ScaledSnapshot`], under its own key) pins the grid record *and* the feed's `decimals()` read in the same call, so a later decimals change cannot alter the rescaled comparison. TWAP",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          }
+        ],
+        "name": "snapshot_price",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "PriceData"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "snapshot_twap_samples": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless TWAP sample snapshot (issue #321). Records the answers of up to `min(max_reads, MAX_TWAP_SNAPSHOT_READS)` not-yet-stored grid slots whose timestamp has already passed, so a TWAP market still resolves after the feed's bounded history has aged its oldest records out. `caller` only authorizes being recorded as the snapshotter. - Allowed before close for slots already in the past: their answer is final. - Slots are read oldest first, because the oldest records age out of the feed first. - A record is validated as resolution would (`price > 0` else `InvalidPrice`, `timestamp <= close_time` else `StalePrice`) and must not be newer than its slot query (`StalePrice`); an invalid record aborts the call and is never stored. - \"No record\" is stored as `Missing` only once `slot_ts <= now - res`, so a record that is about to be published is not frozen as absent. - Markets revealed before the grid pin existed freeze the live `resolution()` into `TwapGrid` on the first call. Storing the correct answer early",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "max_reads",
+            "type_": "u32"
+          }
+        ],
+        "name": "snapshot_twap_samples",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "spec_kind": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Which kind of rule `market_id` has revealed (`SpecKind::None` before any reveal). Existence checks only (`has`), so the read footprint stays minimal; a missing or archived entry reads as `None`, it never panics. Needed because `state()` stays `Unconfigured` for a revealed price or signer market (#273).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "spec_kind",
+        "outputs": [
+          {
+            "udt": {
+              "name": "SpecKind"
+            }
+          }
+        ]
+      }
+    },
+    "state": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pure view: no TTL extensions. The instance and the market's entries are kept alive by the mutating entrypoints above, so a view-only simulation stays read-only.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "state",
+        "outputs": [
+          {
+            "udt": {
+              "name": "ResolutionState"
+            }
+          }
+        ]
+      }
+    },
+    "submit_signatures": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Counts Ed25519 signatures from a weighted committee. Permissionless: the signatures, not the submitter, carry the authority. Each signature is over the message built by `attestation_message`; non-members and keys that already signed this round (for either outcome) are skipped, and a single invalid signature aborts the whole batch, so submitters should pre-filter with a verifier. Once the accumulated weight for `outcome` first reaches the threshold a proposal is recorded and the dispute window starts; later calls never move it.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "round",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "sigs",
+            "type_": {
+              "vec": {
+                "element_type": {
+                  "tuple": {
+                    "value_types": [
+                      {
+                        "bytes_n": {
+                          "n": 32
+                        }
+                      },
+                      {
+                        "bytes_n": {
+                          "n": 64
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "name": "submit_signatures",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "submit_signatures_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Version 2 of [`Resolver::submit_signatures`] (issue #326): the signed message is built by `attestation_message_v2`, whose outcome byte can encode [`AttestedOutcome::Invalid`], so a weighted committee can void a market whose question turned out to be unanswerable. Same preconditions as v1. A key signs at most once per round across every outcome *and* both message versions (no equivocation); v1 and v2 signatures for the same Yes/No outcome in one round add up. An `Invalid` weight crossing the threshold displaces a pending Yes/No proposal once, the same rule address-based signers follow. A v1 signature submitted here (or a v2 one to `submit_signatures`) fails verification and aborts the batch, so pre-verify off-chain.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "round",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "sigs",
+            "type_": {
+              "vec": {
+                "element_type": {
+                  "tuple": {
+                    "value_types": [
+                      {
+                        "bytes_n": {
+                          "n": 32
+                        }
+                      },
+                      {
+                        "bytes_n": {
+                          "n": 64
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "name": "submit_signatures_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "trade_status": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The spec kind, resolution state, deadline and proposal flag in one read: one cross-contract call from the treasury instead of four. Reads market-core's `close_time` once. A pure view: it does not extend any TTL (so a simulation stays read-only), unlike `instance_get`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "trade_status",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "TradeStatus"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "twap_grid": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The grid period pinned for a TWAP market, if any.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "twap_grid",
+        "outputs": [
+          {
+            "option": {
+              "value_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "twap_samples": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The TWAP grid samples stored by `snapshot_twap_samples`, keyed by slot timestamp.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "twap_samples",
+        "outputs": [
+          {
+            "map": {
+              "key_type": "u64",
+              "value_type": {
+                "udt": {
+                  "name": "TwapSlot"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "veto_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "veto_config",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "VetoConfig"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "veto_guardian_act": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "A veto-committee member vetoes the market's scheduled guardian act. At the committee threshold the act is cancelled.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "member",
+            "type_": "address"
+          }
+        ],
+        "name": "veto_guardian_act",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "types": {
+    "AttestationEvidence": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Stored link connecting an attestation to a reasoning registry trace. `outcome` was a market-core `Outcome` before `Invalid` attestations; the two enums encode `Yes`/`No` identically, so earlier entries still decode.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "attested_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "AttestationEvidence"
+      }
+    },
+    "AttestedOutcome": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "The question is ambiguous or unanswerable; finalizing voids the market.",
+              "name": "Invalid"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "No"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Yes"
+            }
+          }
+        ],
+        "doc": "What a signer attests to. Resolver-local so market-core's `Outcome` (and the vendored `market_core.wasm`) never gains an `Invalid` variant: an `Invalid` proposal finalizes through market-core's `void_market` instead of `resolve`. Never part of a `ResolutionSpec`, so commitment hashes are unaffected (ADR 0001).",
+        "lib": "",
+        "name": "AttestedOutcome"
+      }
+    },
+    "Committee": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Reusable committee managed by an admin under time-locked rotation rules.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "admin",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "epoch",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "members",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "rotation_delay",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "Committee"
+      }
+    },
+    "CommitteeRef": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Binds a market to a reusable committee registry subject to rotation bounds.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "max_rotation_delta",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "min_epoch",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "CommitteeRef"
+      }
+    },
+    "DisputableSignerConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Attested resolution whose proposal can be challenged with a bond during the dispute window. Hashed as `ResolutionSpec::SignersDisputable`, a separate variant, so existing `Signers` commitments are unaffected.",
+        "fields": [
+          {
+            "doc": "Collateral escrowed by `dispute`; must be positive.",
+            "name": "dispute_bond",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "escalation",
+            "type_": {
+              "udt": {
+                "name": "Escalation"
+              }
+            }
+          },
+          {
+            "doc": "Seconds after a dispute opens before anyone may void it unresolved.",
+            "name": "escalation_timeout",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "DisputableSignerConfig"
+      }
+    },
+    "Escalation": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "`k` of these members, through `escalation_attest`. Must be disjoint from the proposing signers.",
+              "name": "Committee",
+              "type_": [
+                {
+                  "vec": {
+                    "element_type": "address"
+                  }
+                },
+                "u32"
+              ]
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "The resolver admin, through `settle_dispute`.",
+              "name": "Guardian"
+            }
+          }
+        ],
+        "doc": "Who rules on a dispute.",
+        "lib": "",
+        "name": "Escalation"
+      }
+    },
+    "EvidencePolicy": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Disabled"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Optional"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Required"
+            }
+          }
+        ],
+        "doc": "Evidence policy governing whether attestation evidence is required.",
+        "lib": "",
+        "name": "EvidencePolicy"
+      }
+    },
+    "ExpiryMode": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Price"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Signers"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Unrevealed"
+            }
+          }
+        ],
+        "doc": "Which resolution path a market was on when it expired.",
+        "lib": "",
+        "name": "ExpiryMode"
+      }
+    },
+    "FallbackAuthority": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "A committee registered in the resolver's registry.",
+              "name": "Committee",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "CommitteeRef"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "A simple threshold of well-known signers.",
+              "name": "Signers",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "SignerConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "An explicit set of pubkeys with per-key weights.",
+              "name": "WeightedKeys",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "WeightedKeyConfig"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "Richer fallback authority for `HybridV2`: any attested resolution mode that can produce a quorum, not just bare signers. Variants are intentionally additive and appended after `Signers` so that existing discriminant positions are stable (Soroban encodes as positional).",
+        "lib": "",
+        "name": "FallbackAuthority"
+      }
+    },
+    "GuardianActKind": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "CancelProposal"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "SettleDispute"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Void"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "GuardianActKind"
+      }
+    },
+    "GuardianActionKind": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "CancelProposal"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Void"
+            }
+          }
+        ],
+        "doc": "Guardian action type emitted for audit trails.",
+        "lib": "",
+        "name": "GuardianActionKind"
+      }
+    },
+    "GuardianReason": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "Proposal exists and dispute window is currently active.",
+              "name": "DisputeUpheld"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Price mode, past close_time + ORACLE_GRACE_SECS, price feed unavailable or stale.",
+              "name": "OracleUnavailable"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Signer mode, past close_time + SIGNER_GRACE_SECS, no proposal.",
+              "name": "SignersStalled"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Past close_time + REVEAL_GRACE_SECS, no spec revealed.",
+              "name": "UnrevealedSpec"
+            }
+          }
+        ],
+        "doc": "Reason code constraining guardian interventions.",
+        "lib": "",
+        "name": "GuardianReason"
+      }
+    },
+    "GuardianRef": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Address",
+              "type_": [
+                "address"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                "u64"
+              ]
+            }
+          }
+        ],
+        "doc": "#344: who may act as guardian. A committee guardian is a committee of the resolver's own registry and acts with `threshold` of its current members.",
+        "lib": "",
+        "name": "GuardianRef"
+      }
+    },
+    "HybridConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Dual-path resolution mode: price feed first, falling back to signers.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "fallback",
+            "type_": {
+              "udt": {
+                "name": "SignerConfig"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "fallback_after",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "price",
+            "type_": {
+              "udt": {
+                "name": "PriceConfig"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "HybridConfig"
+      }
+    },
+    "HybridConfigV2": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Extended hybrid mode: price feed first, falling back to any attested authority after `fallback_after` seconds past `close_time`. A separate struct (not an in-place update to `HybridConfig`) because `HybridConfig` is consensus-critical — existing commitment hashes must continue to verify.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "fallback",
+            "type_": {
+              "udt": {
+                "name": "FallbackAuthority"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "fallback_after",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "price",
+            "type_": {
+              "udt": {
+                "name": "PriceConfig"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "HybridConfigV2"
+      }
+    },
+    "OracleAsset": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Other",
+              "type_": [
+                "symbol"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Stellar",
+              "type_": [
+                "address"
+              ]
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "OracleAsset"
+      }
+    },
+    "Outcome": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "No"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Yes"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "Outcome"
+      }
+    },
+    "PendingAdmin": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "A proposed admin handover (#62). Absent when no transfer is pending.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "address",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "expires_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingAdmin"
+      }
+    },
+    "PendingGuardian": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: a proposed guardian change, accepted by the guardian-elect.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "expires_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "guardian",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "PendingGuardian"
+      }
+    },
+    "PendingGuardianAct": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: a scheduled guardian act on a large market.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "eta",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "scheduled_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "The ruling of a `SettleDispute` act; `Invalid` (unused) otherwise.",
+            "name": "verdict",
+            "type_": {
+              "udt": {
+                "name": "Verdict"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "vetoes",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "PendingGuardianAct"
+      }
+    },
+    "PriceConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "asset",
+            "type_": {
+              "udt": {
+                "name": "OracleAsset"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "direction",
+            "type_": {
+              "udt": {
+                "name": "PriceDirection"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "max_staleness",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reflector",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "PriceConfig"
+      }
+    },
+    "PriceData": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "price",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "timestamp",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PriceData"
+      }
+    },
+    "PriceDirection": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Above"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "AtOrAbove"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "AtOrBelow"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Below"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "PriceDirection"
+      }
+    },
+    "PriceSnapshot": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "A price read pinned by [`Resolver::snapshot_price`] so resolution survives the oracle aging the `close_time` record out of its history.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "data",
+            "type_": {
+              "udt": {
+                "name": "PriceData"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "taken_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "taken_by",
+            "type_": "address"
+          }
+        ],
+        "lib": "",
+        "name": "PriceSnapshot"
+      }
+    },
+    "ResolutionRole": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "Member of the committee epoch bound to the market.",
+              "name": "CommitteeMember",
+              "type_": [
+                "u32"
+              ]
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "The resolver admin (guardian), for markets where `who` is not a signer.",
+              "name": "Guardian"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "None"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Listed in the market's `SignerConfig` (Signers, Disputable, or a hybrid's signer fallback).",
+              "name": "Signer"
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "One of the supplied keys is in the market's weighted-key set; carries that key's weight.",
+              "name": "WeightedKey",
+              "type_": [
+                "u32"
+              ]
+            }
+          }
+        ],
+        "doc": "What part, if any, an address (or one of its registered Ed25519 keys) plays in resolving a market, as reported by [`Resolver::resolution_role`] (issue #322). The reasoning registry uses it to accept `Resolve` traces only from a market's resolution signers.",
+        "lib": "",
+        "name": "ResolutionRole"
+      }
+    },
+    "ResolutionSpec": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "CommitteeRef"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Hybrid",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "HybridConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "Extended hybrid with richer fallback authority (issue #314). Appended last to preserve discriminant positions of existing variants.",
+              "name": "HybridV2",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "HybridConfigV2"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Price",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "PriceConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Signers",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "SignerConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "SignersDisputable",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "DisputableSignerConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "WeightedKeys",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "WeightedKeyConfig"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "The full resolution rule a market's `resolution_hash` commits to. Hashing this (rather than the bare `PriceConfig`/`SignerConfig`) keeps the two modes in disjoint hash spaces even if their field encodings could otherwise collide. See `docs/adr/0001-resolution-commitment.md`.",
+        "lib": "",
+        "name": "ResolutionSpec"
+      }
+    },
+    "ResolutionSpecV2": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Versioned commitment envelope. Unlike a bare [`ResolutionSpec`] it binds the network and the market-core instance, and carries a creator-chosen `salt` that makes a pre-reveal brute-force of the (low-entropy) rule infeasible.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "market_core",
+            "type_": "address"
+          },
+          {
+            "doc": "`sha256(network passphrase)`, i.e. `env.ledger().network_id()`.",
+            "name": "network_id",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "rule",
+            "type_": {
+              "udt": {
+                "name": "ResolutionSpec"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "salt",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "version",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "ResolutionSpecV2"
+      }
+    },
+    "ResolutionState": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "A bonded dispute is open; finalization is frozen until it settles.",
+              "name": "Disputed"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Voided by [`Resolver::expire_market`] after the resolution deadline.",
+              "name": "Expired"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Finalized"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "HybridFallbackOpen"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "HybridPricePending"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "SignersPending"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Unconfigured"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "ResolutionState"
+      }
+    },
+    "RuleKind": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Committee"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Hybrid"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Price"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "ScaledPrice"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Signers"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "SignersDisputable"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Twap"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "WeightedKeys"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "RuleKind"
+      }
+    },
+    "ScaledPriceConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Decimal-explicit price rule (issue #26, goal 2). Unlike the legacy [`PriceConfig`] — re-exported here from `oracledesk-types`, whose `threshold` is in *feed-native units* and is compared to the raw feed price with no scaling, so every committed legacy hash and meaning is unchanged (ADR 0001) — this struct records `threshold_decimals`, and resolution rescales both the threshold and the feed price to `max(feed_decimals, threshold_decimals)` with checked arithmetic before comparing. A creator who means \"$0.20\" commits `threshold = 20`, `threshold_decimals = 2` instead of guessing the feed's scale. `PriceConfig` and `SignerConfig` deliberately do **not** appear here: PR #176 made `contracts/oracledesk-types` their canonical home and this crate re-exports them (see the `pub use` at the top of this file), so a `resolution_hash` commitment never depends on which crate declared the type. [`ScaledPriceConfig`] stays resolver-local for now for the same reason ADR 0001 can state its append-only rule so precisely",
+        "fields": [
+          {
+            "doc": "",
+            "name": "asset",
+            "type_": {
+              "udt": {
+                "name": "OracleAsset"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "direction",
+            "type_": {
+              "udt": {
+                "name": "PriceDirection"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "max_staleness",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reflector",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "threshold_decimals",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "ScaledPriceConfig"
+      }
+    },
+    "ScaledSnapshot": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "The grid record and feed decimals pinned for a [`ScaledPriceConfig`] market by `snapshot_price` (issue #321). Pinning `feed_decimals` means a feed that later changes `decimals()` cannot alter the rescaled comparison.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "data",
+            "type_": {
+              "udt": {
+                "name": "PriceData"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "feed_decimals",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "taken_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "taken_by",
+            "type_": "address"
+          }
+        ],
+        "lib": "",
+        "name": "ScaledSnapshot"
+      }
+    },
+    "SignerConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "SignerConfig"
+      }
+    },
+    "SpecKind": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Committee"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Disputable"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "A hybrid price-then-signers market, before and after its fallback opens.",
+              "name": "Hybrid"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Extended hybrid with committee or weighted-key fallback (issue #314).",
+              "name": "HybridV2"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "No spec has been revealed for this market.",
+              "name": "None"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Price"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "ScaledPrice"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Signers"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Twap"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "WeightedKeys"
+            }
+          }
+        ],
+        "doc": "Which kind of resolution rule a market has *revealed*, as read by [`Resolver::spec_kind`]. `ResolutionState` cannot tell \"revealed\" from \"not revealed\": a revealed price or signer market still reads `Unconfigured` until it is finalized, disputed or reset, so the kind is derived from which spec entry exists (#273).",
+        "lib": "",
+        "name": "SpecKind"
+      }
+    },
+    "TradeStatus": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Everything the treasury's pre-trade resolvability check needs, in one cross-contract call (#273).",
+        "fields": [
+          {
+            "doc": "market-core `close_time`.",
+            "name": "close_time",
+            "type_": "u64"
+          },
+          {
+            "doc": "`close_time + RESOLUTION_GRACE_SECS`: when `expire_market` becomes callable.",
+            "name": "deadline",
+            "type_": "u64"
+          },
+          {
+            "doc": "A signer proposal is pending (its dispute window may be open).",
+            "name": "open_proposal",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "spec",
+            "type_": {
+              "udt": {
+                "name": "SpecKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "state",
+            "type_": {
+              "udt": {
+                "name": "ResolutionState"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "TradeStatus"
+      }
+    },
+    "TwapConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Time-weighted-average price rule (issue #27). The market settles on the average of the feed's records over a window ending at `close_time` instead of a single print: a manipulated or anomalous close record can no longer decide the market on its own. Like the legacy [`PriceConfig`] (and unlike [`ScaledPriceConfig`], issue #26) the `threshold` is in feed-native units — the TWAP is a raw-price average — and the committed comparison applies to the floored average (see `twap_outcome` and ADR 0001). `min_samples`/`max_gap` encode how much of the window the feed must actually have filled: resolution is rejected (`StalePrice`) below `min_samples` present records or when any gap — window start to first sample, consecutive samples, or last sample to `close_time` — exceeds `max_gap`. Same canonical-home note as [`ScaledPriceConfig`]: this is a resolver-local type committing through a domain-tagged preimage ([`twap_spec_hash`]) because PR #176 froze `oracledesk-types`' `ResolutionSpec` as the shared enum router",
+        "fields": [
+          {
+            "doc": "",
+            "name": "asset",
+            "type_": {
+              "udt": {
+                "name": "OracleAsset"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "direction",
+            "type_": {
+              "udt": {
+                "name": "PriceDirection"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "max_gap",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "min_samples",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "reflector",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "window",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "TwapConfig"
+      }
+    },
+    "TwapSlot": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Missing"
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Record",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "PriceData"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "One TWAP grid slot's answer (issue #321): the record the feed returned for the slot query, or `Missing` when it returned none. Stored by `snapshot_twap_samples` and replayed by `twap_outcome` in place of a live read, so stored and live slots are interchangeable.",
+        "lib": "",
+        "name": "TwapSlot"
+      }
+    },
+    "Verdict": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Invalid"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "No"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Yes"
+            }
+          }
+        ],
+        "doc": "The escalation authority's ruling. `Invalid` voids the market.",
+        "lib": "",
+        "name": "Verdict"
+      }
+    },
+    "VetoConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: guardian acts on markets with `sets_minted >= threshold_sets` are delayed by `delay_secs` and can be vetoed by `committee_id`'s threshold.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "delay_secs",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "threshold_sets",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "VetoConfig"
+      }
+    },
+    "WeightedKey": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "Raw Ed25519 public key. For a `G...` account address this is `StrKey.decodeEd25519PublicKey(address)`; `C...` addresses have none.",
+            "name": "pubkey",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "weight",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "WeightedKey"
+      }
+    },
+    "WeightedKeyConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": {
+                  "udt": {
+                    "name": "WeightedKey"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "Total weight that must sign one outcome. Choose it above half the total weight so two outcomes can never both reach it.",
+            "name": "weight_threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "WeightedKeyConfig"
+      }
+    }
+  },
+  "errors": {
+    "Error": {
+      "kind": "udt_error_enum_v0",
+      "spec": {
+        "cases": [
+          {
+            "doc": "",
+            "name": "AlreadyAttested",
+            "value": 12
+          },
+          {
+            "doc": "",
+            "name": "AlreadyFinalized",
+            "value": 17
+          },
+          {
+            "doc": "#344: this member already vetoed the scheduled act.",
+            "name": "AlreadyVetoed",
+            "value": 56
+          },
+          {
+            "doc": "#149: a market's escrow has one funder; any other address can neither top it up nor reclaim it.",
+            "name": "BountyFunderMismatch",
+            "value": 47
+          },
+          {
+            "doc": "#149: bounties are funded only before the market's `close_time`.",
+            "name": "BountyFundingClosed",
+            "value": 46
+          },
+          {
+            "doc": "#149: a bounty can be reclaimed only once the market is final.",
+            "name": "BountyNotFinal",
+            "value": 49
+          },
+          {
+            "doc": "#149: a bounty operation ran before `set_bounty_token`.",
+            "name": "BountyTokenNotSet",
+            "value": 44
+          },
+          {
+            "doc": "",
+            "name": "CommitteeNotFound",
+            "value": 26
+          },
+          {
+            "doc": "",
+            "name": "CommitteeTooLarge",
+            "value": 31
+          },
+          {
+            "doc": "",
+            "name": "DeadlineNotReached",
+            "value": 19
+          },
+          {
+            "doc": "",
+            "name": "DisputeActive",
+            "value": 14
+          },
+          {
+            "doc": "",
+            "name": "DisputeWindowClosed",
+            "value": 24
+          },
+          {
+            "doc": "",
+            "name": "DisputeWindowOpen",
+            "value": 15
+          },
+          {
+            "doc": "",
+            "name": "DomainMismatch",
+            "value": 21
+          },
+          {
+            "doc": "",
+            "name": "DuplicateMember",
+            "value": 30
+          },
+          {
+            "doc": "",
+            "name": "EvidenceAlreadyUsed",
+            "value": 38
+          },
+          {
+            "doc": "",
+            "name": "EvidenceAuthorMismatch",
+            "value": 35
+          },
+          {
+            "doc": "",
+            "name": "EvidenceDisabled",
+            "value": 32
+          },
+          {
+            "doc": "",
+            "name": "EvidenceMarketMismatch",
+            "value": 36
+          },
+          {
+            "doc": "",
+            "name": "EvidenceNotFound",
+            "value": 34
+          },
+          {
+            "doc": "",
+            "name": "EvidenceRequired",
+            "value": 33
+          },
+          {
+            "doc": "",
+            "name": "EvidenceTooEarly",
+            "value": 37
+          },
+          {
+            "doc": "#344: the scheduled act's `eta` has not been reached.",
+            "name": "GuardianActNotReady",
+            "value": 52
+          },
+          {
+            "doc": "#344: a guardian act is already scheduled for this market.",
+            "name": "GuardianActPending",
+            "value": 50
+          },
+          {
+            "doc": "",
+            "name": "GuardianNotAllowed",
+            "value": 39
+          },
+          {
+            "doc": "#149: bounty amounts must be positive.",
+            "name": "InvalidBounty",
+            "value": 45
+          },
+          {
+            "doc": "",
+            "name": "InvalidConfig",
+            "value": 3
+          },
+          {
+            "doc": "",
+            "name": "InvalidPrice",
+            "value": 10
+          },
+          {
+            "doc": "",
+            "name": "MarketAlreadyConfigured",
+            "value": 4
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreAlreadyClaimed",
+            "value": 1050
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreCallFailed",
+            "value": 1055
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInsufficientLiquidity",
+            "value": 1048
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInsufficientShares",
+            "value": 1049
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInvalidAmount",
+            "value": 1052
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketClosed",
+            "value": 1047
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketNotFound",
+            "value": 1044
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketNotOpen",
+            "value": 1046
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreNotFinal",
+            "value": 1045
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreNothingToRedeem",
+            "value": 1051
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreOverflow",
+            "value": 1053
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreSlippageExceeded",
+            "value": 1054
+          },
+          {
+            "doc": "",
+            "name": "MarketNotClosed",
+            "value": 7
+          },
+          {
+            "doc": "",
+            "name": "MarketNotConfigured",
+            "value": 5
+          },
+          {
+            "doc": "#149: no bounty was funded for this market.",
+            "name": "NoBounty",
+            "value": 48
+          },
+          {
+            "doc": "",
+            "name": "NoDispute",
+            "value": 25
+          },
+          {
+            "doc": "`accept_admin`/`cancel_admin_transfer` called with nothing proposed.",
+            "name": "NoPendingAdmin",
+            "value": 42
+          },
+          {
+            "doc": "#344: `accept_guardian`/`cancel_guardian_transfer` with nothing proposed.",
+            "name": "NoPendingGuardian",
+            "value": 53
+          },
+          {
+            "doc": "#344: no guardian act is scheduled for this market.",
+            "name": "NoPendingGuardianAct",
+            "value": 51
+          },
+          {
+            "doc": "",
+            "name": "NoProposal",
+            "value": 16
+          },
+          {
+            "doc": "",
+            "name": "NotInitialized",
+            "value": 1
+          },
+          {
+            "doc": "",
+            "name": "NotSigner",
+            "value": 11
+          },
+          {
+            "doc": "#344: the caller is not a member of the veto committee.",
+            "name": "NotVetoMember",
+            "value": 55
+          },
+          {
+            "doc": "A proposed admin handover was not accepted within its `expires_at`.",
+            "name": "PendingAdminExpired",
+            "value": 43
+          },
+          {
+            "doc": "#344: the guardian proposal expired.",
+            "name": "PendingGuardianExpired",
+            "value": 54
+          },
+          {
+            "doc": "",
+            "name": "PriceUnavailable",
+            "value": 8
+          },
+          {
+            "doc": "",
+            "name": "RegistryCallFailed",
+            "value": 1056
+          },
+          {
+            "doc": "",
+            "name": "ResolutionAvailable",
+            "value": 20
+          },
+          {
+            "doc": "",
+            "name": "RotationBoundExceeded",
+            "value": 29
+          },
+          {
+            "doc": "",
+            "name": "RotationNotReady",
+            "value": 28
+          },
+          {
+            "doc": "",
+            "name": "RotationPending",
+            "value": 27
+          },
+          {
+            "doc": "",
+            "name": "SnapshotExists",
+            "value": 41
+          },
+          {
+            "doc": "",
+            "name": "SpecHashMismatch",
+            "value": 18
+          },
+          {
+            "doc": "",
+            "name": "StalePrice",
+            "value": 9
+          },
+          {
+            "doc": "",
+            "name": "StaleRound",
+            "value": 22
+          },
+          {
+            "doc": "",
+            "name": "ThresholdNotReached",
+            "value": 13
+          },
+          {
+            "doc": "",
+            "name": "TooManyCancels",
+            "value": 40
+          },
+          {
+            "doc": "",
+            "name": "TooManySignatures",
+            "value": 23
+          },
+          {
+            "doc": "",
+            "name": "Unauthorized",
+            "value": 2
+          },
+          {
+            "doc": "",
+            "name": "WrongMode",
+            "value": 6
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "Error"
+      }
+    }
+  },
+  "events": {
+    "AdminTransferCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferCancelled",
+        "params": [],
+        "prefix_topics": [
+          "admin_transfer_cancelled"
+        ]
+      }
+    },
+    "AdminTransferProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_admin",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_transfer_proposed"
+        ]
+      }
+    },
+    "AdminTransferred": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferred",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_transferred"
+        ]
+      }
+    },
+    "Attested": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "Attested",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "signer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "trace_id",
+            "type_": {
+              "option": {
+                "value_type": "u64"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "count",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "attested"
+        ]
+      }
+    },
+    "BountyFunded": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#149: a market's bounty was escrowed (`total` is the escrow after top-up).",
+        "lib": "",
+        "name": "BountyFunded",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "funder",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "total",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "bounty_funded"
+        ]
+      }
+    },
+    "BountyPaid": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#149: a market's bounty was paid to the caller that finalized it.",
+        "lib": "",
+        "name": "BountyPaid",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "caller",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "bounty_paid"
+        ]
+      }
+    },
+    "BountyRefunded": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#149: an unpaid bounty went back to its funder.",
+        "lib": "",
+        "name": "BountyRefunded",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "funder",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "bounty_refunded"
+        ]
+      }
+    },
+    "CommitteeCreated": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "CommitteeCreated",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "admin",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "threshold",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "members",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "committee_created"
+        ]
+      }
+    },
+    "CommitteeEpochPinned": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#297: Emitted when a committee market's epoch is pinned to the epoch in force at close_time, either through the first attestation or through `pin_committee_epoch`.",
+        "lib": "",
+        "name": "CommitteeEpochPinned",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "committee_epoch_pinned"
+        ]
+      }
+    },
+    "CommitteeVoided": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "A signer committee finalized an `Invalid` proposal and voided the market. Distinguishes committee voids from `GuardianAction { action: Void }`.",
+        "lib": "",
+        "name": "CommitteeVoided",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "finalized_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "invalid_count",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "committee_voided"
+        ]
+      }
+    },
+    "DisputeSettled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`disputer_won` is true when the bond returns to the disputer because the ruling overturned the proposal. A timeout (`expire_dispute`) also refunds the bond but is reported as `verdict: Invalid, disputer_won: false`. That pair also describes a ruling of `Invalid` that upholds an `Invalid` proposal; the two differ in the bond's payee (disputer on timeout, market-core treasury when upheld), readable from the `Dispute` entry until `claim_dispute_bond` runs. `payout` is the escrowed bond, claimable by its payee.",
+        "lib": "",
+        "name": "DisputeSettled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "verdict",
+            "type_": {
+              "udt": {
+                "name": "Verdict"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "disputer_won",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "payout",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "dispute_settled"
+        ]
+      }
+    },
+    "Disputed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "Disputed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "disputer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "bond",
+            "type_": "i128"
+          },
+          {
+            "doc": "What the disputer claims is correct; `None` claims the market is invalid.",
+            "location": "data",
+            "name": "alternative",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "Outcome"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "disputed"
+        ]
+      }
+    },
+    "FallbackOpened": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "FallbackOpened",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "opened_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "last_error",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "fallback_opened"
+        ]
+      }
+    },
+    "FallbackSuperseded": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`proposal_outcome` (like `Attested::outcome`) was a market-core `Outcome`; `Yes`/`No` encode identically, so only `Invalid` is new to decoders.",
+        "lib": "",
+        "name": "FallbackSuperseded",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "proposal_outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "fallback_superseded"
+        ]
+      }
+    },
+    "GuardianActExecuted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a scheduled act ran (`executed`), or was dropped because its reason no longer held at `eta`.",
+        "lib": "",
+        "name": "GuardianActExecuted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executed",
+            "type_": "bool"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_executed"
+        ]
+      }
+    },
+    "GuardianActScheduled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "GuardianActScheduled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "eta",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_scheduled"
+        ]
+      }
+    },
+    "GuardianActVetoed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: one veto vote; `cancelled` once the committee threshold is met.",
+        "lib": "",
+        "name": "GuardianActVetoed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "member",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "vetoes",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "cancelled",
+            "type_": "bool"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_vetoed"
+        ]
+      }
+    },
+    "GuardianAction": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "GuardianAction",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "GuardianActionKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_action"
+        ]
+      }
+    },
+    "GuardianChanged": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: the guardian-elect accepted. `old` is `None` when the admin was acting as guardian.",
+        "lib": "",
+        "name": "GuardianChanged",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "GuardianRef"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "guardian_changed"
+        ]
+      }
+    },
+    "GuardianTransferCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "GuardianTransferCancelled",
+        "params": [],
+        "prefix_topics": [
+          "guardian_transfer_cancelled"
+        ]
+      }
+    },
+    "GuardianTransferProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a guardian change was proposed by the admin.",
+        "lib": "",
+        "name": "GuardianTransferProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "guardian",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "expires_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_transfer_proposed"
+        ]
+      }
+    },
+    "MarketExpired": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MarketExpired",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "close_time",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "deadline",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "mode",
+            "type_": {
+              "udt": {
+                "name": "ExpiryMode"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "market_expired"
+        ]
+      }
+    },
+    "PriceResolution": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PriceResolution",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "price",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "price_timestamp",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "price_resolution"
+        ]
+      }
+    },
+    "PriceResolutionScaled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "Emitted alongside the unchanged [`PriceResolution`]/[`PriceResolutionV2`] for a [`ScaledPriceConfig`] settlement (issue #26): the raw feed price, the feed's `decimals()`, the threshold rescaled to the comparison scale, and the grid-aligned lookup timestamp. New event type, so existing indexer decoders are untouched.",
+        "lib": "",
+        "name": "PriceResolutionScaled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "raw_price",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "feed_decimals",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "threshold_scaled",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "lookup_timestamp",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "price_resolution_scaled"
+        ]
+      }
+    },
+    "PriceResolutionSource": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#321: where a scaled or TWAP resolution got its feed data. Emitted next to the unchanged `PriceResolutionScaled` / `TwapResolution` events.",
+        "lib": "",
+        "name": "PriceResolutionSource",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from_snapshot",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "stored_slots",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "live_slots",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "price_resolution_source"
+        ]
+      }
+    },
+    "PriceResolutionV2": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`PriceResolution` plus whether the price came from a stored [`PriceSnapshot`]. Both are emitted for one release so indexers decoding `PriceResolution` keep working while they move to this event.",
+        "lib": "",
+        "name": "PriceResolutionV2",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "price",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "price_timestamp",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from_snapshot",
+            "type_": "bool"
+          }
+        ],
+        "prefix_topics": [
+          "price_resolution_v2"
+        ]
+      }
+    },
+    "PriceSnapshotted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PriceSnapshotted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "price",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "price_timestamp",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "taken_by",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "price_snapshotted"
+        ]
+      }
+    },
+    "ResolutionFinalizedV2": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ResolutionFinalizedV2",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "finalized_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "resolution_finalized_v2"
+        ]
+      }
+    },
+    "ResolutionProposedV2": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ResolutionProposedV2",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "proposed_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "resolution_proposed_v2"
+        ]
+      }
+    },
+    "RotationCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RotationCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "committee_id",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "rotation_cancelled"
+        ]
+      }
+    },
+    "RotationExecuted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RotationExecuted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "rotation_executed"
+        ]
+      }
+    },
+    "RotationProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RotationProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executable_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "rotation_proposed"
+        ]
+      }
+    },
+    "SignaturesSubmitted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#326: a batch of weighted-key signatures added weight to `outcome` in `round`. `version` is the signed-message version (1 or 2).",
+        "lib": "",
+        "name": "SignaturesSubmitted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "round",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "AttestedOutcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "added_weight",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "version",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "signatures_submitted"
+        ]
+      }
+    },
+    "TwapResolution": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "Emitted alongside the [`PriceResolution`]/[`PriceResolutionV2`] pair for a [`TwapConfig`] settlement (issue #27): the floored time-weighted average, how many grid records answered, and the oldest/newest sample timestamps. New event type, so existing indexer decoders are untouched.",
+        "lib": "",
+        "name": "TwapResolution",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "twap",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "samples",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "first_ts",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "last_ts",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "twap_resolution"
+        ]
+      }
+    },
+    "TwapSamplesSnapshotted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#321: `snapshot_twap_samples` stored `stored` new slots; `total` slots of the market's grid are now stored.",
+        "lib": "",
+        "name": "TwapSamplesSnapshotted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "stored",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "total",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "taken_by",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "twap_samples_snapshotted"
+        ]
+      }
+    },
+    "VetoConfigChanged": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "VetoConfigChanged",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "config",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "VetoConfig"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "veto_config_changed"
+        ]
+      }
+    }
+  },
+  "type_origins": {
+    "Outcome": "market-core"
+  },
+  "hash_critical": [
+    "CommitteeRef",
+    "DisputableSignerConfig",
+    "Escalation",
+    "FallbackAuthority",
+    "HybridConfig",
+    "HybridConfigV2",
+    "OracleAsset",
+    "PriceConfig",
+    "PriceDirection",
+    "ResolutionSpec",
+    "ResolutionSpecV2",
+    "SignerConfig",
+    "WeightedKey",
+    "WeightedKeyConfig"
+  ]
+}

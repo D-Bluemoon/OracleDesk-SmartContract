@@ -1,0 +1,6981 @@
+{
+  "schema": 1,
+  "contract": "treasury",
+  "functions": {
+    "__constructor": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Registers `agent` as the first agent with every role and the global caps as its own. `max_net_exposure` caps capital deployed in open positions across all markets at once (see `net_exposure`); it must be at least `max_trade`. `config_delay` (seconds, at least `MIN_CONFIG_DELAY`) is the timelock on every loosening change. Any collateral the treasury already holds is minted as shares to `admin`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "admin",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "collateral",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "max_trade",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_market",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_net_exposure",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "config_delay",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "max_drawdown",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "window_days",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "creation_policy",
+            "type_": {
+              "udt": {
+                "name": "CreationPolicy"
+              }
+            }
+          }
+        ],
+        "name": "__constructor",
+        "outputs": []
+      }
+    },
+    "accept_predecessor": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The successor admin records the old vault before the old vault can announce. This prevents a successor from accepting arbitrary packets.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "predecessor",
+            "type_": "address"
+          }
+        ],
+        "name": "accept_predecessor",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "acknowledge_drawdown": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "acknowledge_drawdown",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "agent_at": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "i",
+            "type_": "u32"
+          }
+        ],
+        "name": "agent_at",
+        "outputs": [
+          {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        ]
+      }
+    },
+    "agent_buy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Buys `outcome` shares in an existing market using treasury capital (`ROLE_TRADE`). Price-checked, see `do_agent_buy`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "collateral_in",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "min_shares_out",
+            "type_": "i128"
+          }
+        ],
+        "name": "agent_buy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "agent_buy_traced": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Buys with a prior decision-bearing trace consumed atomically.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "collateral_in",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "min_shares_out",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "limit_price_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "deadline",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "agent_buy_traced",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "agent_buy_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`agent_buy` with a per-share limit price (`limit_price_bps`, 0 = none) and a deadline (unix seconds, network time). market-core's `buy_v2` enforces both; an expired or out-of-limit trade reverts the whole invocation, so the treasury's caps are never consumed by a reverted trade.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "collateral_in",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "min_shares_out",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "limit_price_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "deadline",
+            "type_": "u64"
+          }
+        ],
+        "name": "agent_buy_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "agent_claim_lp_fees": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Claims the market's LP fee share for a market the treasury created (`ROLE_SETTLE`). The LP portion accrues separately on market-core (see its `claim_lp_fees`).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "agent_claim_lp_fees",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "agent_count": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Agents ever registered (removed ones included).",
+        "inputs": [],
+        "name": "agent_count",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "agent_create_market": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Creates and seeds a market using treasury capital (`ROLE_CREATE`). The treasury becomes the market's creator/LP. `initial_yes_bps` must lie within the price policy's `[min_sell, max_buy]` band, so the treasury never seeds a market whose creator side is near worthless.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "question_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "resolution_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "meta_uri",
+            "type_": "string"
+          },
+          {
+            "doc": "",
+            "name": "category",
+            "type_": {
+              "udt": {
+                "name": "Category"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "close_time",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "seed_amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "initial_yes_bps",
+            "type_": "u32"
+          }
+        ],
+        "name": "agent_create_market",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "agent_create_market_and_reveal": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Like [`Treasury::agent_create_market`], but reveals the resolution rule in the same transaction (#64). The market is created with the commitment derived from `spec_v2` itself, so the follow-up reveal necessarily matches and the market can never be left unresolvable. `resolver` is the deployed resolver contract; it must be configured for this treasury's market-core. The router cannot serve this path: seeding pulls collateral from the treasury contract (not the end user) via a contract self-authorization, which only this contract can perform — a stateless router between the agent and market-core would not be authorized on the token.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "resolver",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "question_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "meta_uri",
+            "type_": "string"
+          },
+          {
+            "doc": "",
+            "name": "category",
+            "type_": {
+              "udt": {
+                "name": "Category"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "close_time",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "seed_amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "initial_yes_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "spec_v2",
+            "type_": {
+              "udt": {
+                "name": "ResolutionSpecV2"
+              }
+            }
+          }
+        ],
+        "name": "agent_create_market_and_reveal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "agent_create_market_reveal_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "question_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "meta_uri",
+            "type_": "string"
+          },
+          {
+            "doc": "",
+            "name": "category",
+            "type_": {
+              "udt": {
+                "name": "Category"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "close_time",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "seed_amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "initial_yes_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "spec_v2",
+            "type_": {
+              "udt": {
+                "name": "ResolutionSpecV2"
+              }
+            }
+          }
+        ],
+        "name": "agent_create_market_reveal_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "agent_daily_usage": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`agent`'s own sliding-window usage, counted against its `max_daily`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "agent_daily_usage",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "DailyUsage"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "agent_halt": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": "u32"
+          }
+        ],
+        "name": "agent_halt",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "agent_sell": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Sells `outcome` shares back into the pool for exactly `collateral_out` (`ROLE_TRADE`). This returns capital to the treasury (market-core pays out of its own balance), so it is not capped and does not need the nested-transfer pre-authorization that buying does. It frees net headroom (`collateral_out` is recorded) but never lifetime headroom. Price-checked, see `do_agent_sell`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "collateral_out",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_shares_in",
+            "type_": "i128"
+          }
+        ],
+        "name": "agent_sell",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "agent_sell_traced": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Sells with a prior decision-bearing trace consumed atomically.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "collateral_out",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_shares_in",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "limit_price_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "deadline",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "agent_sell_traced",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "agent_sell_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`agent_sell` with a per-share limit price (`limit_price_bps`, 0 = no limit) and a deadline (unix seconds, network time), both enforced by market-core's `sell_v2`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "collateral_out",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_shares_in",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "limit_price_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "deadline",
+            "type_": "u64"
+          }
+        ],
+        "name": "agent_sell_v2",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "allocate_to_yield": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "allocate_to_yield",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "assets_of": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "assets_of",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "audit_mark": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "audit_mark",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "MarkRecord"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "available_capital": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Total capital deployable: liquid collateral balance plus supplied yield value.",
+        "inputs": [],
+        "name": "available_capital",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "begin_migration": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "successor",
+            "type_": "address"
+          }
+        ],
+        "name": "begin_migration",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_agent": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "cancel_agent",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_data_budget": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Cancels a pending `DataBudget` proposal. Admin only.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "cancel_data_budget",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_max_mark_age": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_max_mark_age",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_migration": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_migration",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_price_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_price_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_trace_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_trace_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_withdraw": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Cancels `ticket_id` and re-mints shares for what it is still owed. Shares minted = `min(shares_for_deposit(remaining, nav, supply), floor(shares_burned * remaining / assets_at_request))`: after a NAV loss the owner cannot get back more shares than were burned for the same assets; after a gain they get fewer shares at the higher NAV. Either way request-then-cancel never profits at the expense of other shareholders. The reservation is released *before* NAV is read, because NAV subtracts `QueueReserved`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "cancel_withdraw",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "capital_breakdown": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Breakdown of treasury capital across liquid, yield principal, and yield value.",
+        "inputs": [],
+        "name": "capital_breakdown",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "CapitalBreakdown"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "claim_pool_remainder": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Claims the LP pool remainder for a market the treasury created (`ROLE_SETTLE`).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "claim_pool_remainder",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "claim_pool_remainders": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Claims the LP pool remainders of up to `MAX_BATCH` treasury-created markets in one call, delegating to market-core's `claim_pool_remainders` (skips, never aborts on, markets the treasury did not create, markets not settled, or markets already claimed — see `redeem_many` for the batching rationale). (`ROLE_SETTLE`.)",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_ids",
+            "type_": {
+              "vec": {
+                "element_type": "u64"
+              }
+            }
+          }
+        ],
+        "name": "claim_pool_remainders",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "BatchResult"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "claim_withdraw": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pays the ticket at the head of the queue as far as idle collateral allows. Permissionless: the money always goes to the ticket's owner. Only the head ticket can be paid (`NothingToPay` for later ones). Permissionless wrapper around the queue drain (`drain_queue`): pays queued tickets from idle collateral, pro rata across the `QUEUE_WINDOW` head window, reading at most `MAX_QUEUE_STEPS` ids. The money always goes to each ticket's owner. `ticket_id` must name a live ticket (`TicketNotFound`); returns the total paid across all tickets, or `NothingToPay` when the drain made no progress. A call that only moved the head past a run of holes pays nothing but returns `Ok(0)`: failing would revert the head move and let a long run of cancelled tickets stall `claim_withdraw` forever.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "claim_withdraw",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "close_epoch": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Closes the current epoch at the permissionless boundary and opens the next epoch. The NAV is snapshotted once and reused for every request in the epoch.",
+        "inputs": [],
+        "name": "close_epoch",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "close_trade": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Marks a market's exposure as exited (`ROLE_SETTLE`). Pure bookkeeping (see `MarketExposure`) for the future exposure dashboard; it does not move funds or free either the cumulative per-market cap or net headroom.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "close_trade",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "collect_market_fees": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pulls accrued **protocol** fees from a configured market-core contract. Only the protocol's share of each market's fees: the LP portion accrues separately on market-core and belongs to the market's creator — for agent-created markets that is the treasury itself, via `agent_claim_lp_fees`. Fees raise NAV for every shareholder at the moment they arrive.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "collect_market_fees",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "config_delay": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "config_delay",
+        "outputs": [
+          "u64"
+        ]
+      }
+    },
+    "core_accounting_initialized": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Whether the per-core counters are maintained.",
+        "inputs": [],
+        "name": "core_accounting_initialized",
+        "outputs": [
+          "bool"
+        ]
+      }
+    },
+    "core_status": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Per-core counters (issue #320).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          }
+        ],
+        "name": "core_status",
+        "outputs": [
+          {
+            "udt": {
+              "name": "CoreAccounting"
+            }
+          }
+        ]
+      }
+    },
+    "creation_usage": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "creation_usage",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "daily_headroom": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "How much more the agents together may deploy right now before `max_daily` (`max_daily - window sum`, floored at 0).",
+        "inputs": [],
+        "name": "daily_headroom",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "daily_usage": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Usage over the sliding window as of now: `amount` sums every bucket still counted against `max_daily`, `day_start` is the start of the oldest of them. Side-effect free (it advances a copy), so repeated reads without trades in between return the same value.",
+        "inputs": [],
+        "name": "daily_usage",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "DailyUsage"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "daily_usage_detail": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The hourly buckets behind `daily_usage`, advanced to now (not stored).",
+        "inputs": [],
+        "name": "daily_usage_detail",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "UsageWindow"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "deposit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Deposits `amount` of collateral and mints shares to `from` at the NAV as it was before the deposit. Returns the shares minted.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "from",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "deposit",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "disable_yield": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "disable_yield",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "drawdown_status": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "drawdown_status",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "DrawdownStatus"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "emergency_withdraw": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "While paused only: burns `shares` for their pro-rata part of the free idle collateral, without reading market-core (for when it is the thing that broke). The owner forfeits their part of open positions, which stays with the remaining shareholders.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "name": "emergency_withdraw",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "epoch": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "id",
+            "type_": "u64"
+          }
+        ],
+        "name": "epoch",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "Epoch"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "estimated_unlock": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Rough unlock time for `ticket_id`: now if the collateral already held for the queue covers it; otherwise the close time of the open market whose settlement (floor value, in close-time order) first covers `owed_ahead + remaining`. `None` if the ticket is not live or the open markets cannot cover it. An estimate only: it ignores new deposits, trading and market resolution delays.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "estimated_unlock",
+        "outputs": [
+          {
+            "option": {
+              "value_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "execute_agent": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Applies `agent`'s pending policy once its delay has passed. Permissionless: the delay is the protection.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "execute_agent",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "execute_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Applies the pending config once its delay has passed. Permissionless, so execution never depends on the admin being available. A `market_core` change records the old core as legacy: its positions stay where they are (recover them with `legacy_redeem` / `legacy_claim_pool_remainder`), and exposure for the new core is kept under keys namespaced by core so market ids cannot collide. The new core must be pointed at this treasury with its own `set_treasury`.",
+        "inputs": [],
+        "name": "execute_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "execute_data_budget": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Executes a proposed `DataBudget` once the timelock has elapsed.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "execute_data_budget",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "execute_max_mark_age": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "execute_max_mark_age",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "execute_price_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Applies the pending price policy once its delay has passed. Permissionless.",
+        "inputs": [],
+        "name": "execute_price_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "execute_trace_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "execute_trace_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "exit_to_successor": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "name": "exit_to_successor",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "fund_data_spend": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Records a data-spend of `amount` stroops for `agent`. The agent must be active, its `DataBudget` must be active, and the deduction must not exceed the per-agent daily cap. Only the budget's registered `account` may call this.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "fund_data_spend",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "get_agent": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "get_agent",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "AgentPolicy"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "get_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Deprecated compatibility view in the pre-registry `RiskConfig` shape: `agent` is the first registered agent (whatever its current policy). Use `get_global` and `get_agent` instead.",
+        "inputs": [],
+        "name": "get_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "RiskConfig"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "get_creation_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "get_creation_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "CreationPolicy"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "get_global": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "get_global",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "GlobalConfig"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "get_net_cap": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`max_net_exposure`.",
+        "inputs": [],
+        "name": "get_net_cap",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "get_price_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "get_price_policy",
+        "outputs": [
+          {
+            "udt": {
+              "name": "PricePolicy"
+            }
+          }
+        ]
+      }
+    },
+    "init_core_accounting": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "One-shot, permissionless backfill of the per-core counters for a treasury deployed before issue #320. Walks the open-market index (at most `MAX_OPEN_MARKETS` entries) and attributes each entry, its open exposure and its net cost basis to its core. Whatever part of `NetTotal` is not attributable to an indexed market goes into `UnattributedNet`, which stays counted in the caps (conservative). Returns the unattributed net.",
+        "inputs": [],
+        "name": "init_core_accounting",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "known_cores": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Live (not retired) market-cores this treasury knows.",
+        "inputs": [],
+        "name": "known_cores",
+        "outputs": [
+          {
+            "vec": {
+              "element_type": "address"
+            }
+          }
+        ]
+      }
+    },
+    "legacy_claim_pool_remainder": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`claim_pool_remainder` against a legacy market-core.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "legacy_claim_pool_remainder",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "legacy_redeem": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`redeem` against a market-core this treasury was switched away from (see `execute_config`), so positions there are never stranded.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "legacy_redeem",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "liquid_capital": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Liquid collateral balance held directly in the treasury.",
+        "inputs": [],
+        "name": "liquid_capital",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "market_pnl": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Cost/proceeds of `market_id` on the current core; see `market_pnl_on`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "market_pnl",
+        "outputs": [
+          {
+            "udt": {
+              "name": "MarketPnl"
+            }
+          }
+        ]
+      }
+    },
+    "market_pnl_on": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "[`Treasury::market_pnl`] for a market on `core`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "market_pnl_on",
+        "outputs": [
+          {
+            "udt": {
+              "name": "MarketPnl"
+            }
+          }
+        ]
+      }
+    },
+    "market_valuation": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Conservative valuation of the treasury's holdings in `market_id` (see [`Valuation`]). Two cross-contract reads (`get_market`, `get_position`); a view only, never on the trading path.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "market_valuation",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "Valuation"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "max_mark_age_ledgers": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "max_mark_age_ledgers",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "migrate_idle": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "migrate_idle",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "migrate_markets": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_ids",
+            "type_": {
+              "vec": {
+                "element_type": "u64"
+              }
+            }
+          }
+        ],
+        "name": "migrate_markets",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "migrate_marks": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "start",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "limit",
+            "type_": "u32"
+          }
+        ],
+        "name": "migrate_marks",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "migration_state": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "migration_state",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "MigrationState"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "migration_version": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "migration_version",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "nav": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Net asset value: idle collateral plus, for every market in the open- market index, what the holdings are worth whatever the outcome (complete sets and the LP's `min` reserve while open, the exact settlement value once final), minus what queued withdrawals are owed. Directional exposure is valued at zero, so no trade against a pool can raise NAV.",
+        "inputs": [],
+        "name": "nav",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "nav_detail": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "nav_detail",
+        "outputs": [
+          {
+            "udt": {
+              "name": "NavDetail"
+            }
+          }
+        ]
+      }
+    },
+    "net_exposure": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Capital currently deployed across all markets: `sum(max(0, collateral_in - collateral_out))`, the figure `max_net_exposure` is enforced against.",
+        "inputs": [],
+        "name": "net_exposure",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "net_position": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Net position in `market_id` of the current market-core.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "net_position",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "NetPosition"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "open_market_at": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "i",
+            "type_": "u32"
+          }
+        ],
+        "name": "open_market_at",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "OpenMarket"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "open_market_count": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "open_market_count",
+        "outputs": [
+          "u32"
+        ]
+      }
+    },
+    "pending_agent": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "pending_agent",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingAgent"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "pending_config",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingConfig"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_deposit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "pending_deposit",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingDeposit"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_max_mark_age": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "pending_max_mark_age",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingMarkAge"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_price_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "pending_price_policy",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingPricePolicy"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_redeem": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "pending_redeem",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingRedeem"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "predecessor": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "predecessor",
+        "outputs": [
+          {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        ]
+      }
+    },
+    "propose_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Proposes `config` as the global config (admin). Tighten-only proposals apply at once and leave any pending proposal and its timer as they are; anything else is queued.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "config",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          }
+        ],
+        "name": "propose_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "propose_trace_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "TracePolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "max_trace_age_ledgers",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "registry",
+            "type_": {
+              "option": {
+                "value_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "propose_trace_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "protocol_windfall": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Total finalize-sweep proceeds that were not this treasury's own share.",
+        "inputs": [],
+        "name": "protocol_windfall",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "queue_bounds": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The ticket `claim_withdraw` pays next, and the id the next one gets.",
+        "inputs": [],
+        "name": "queue_bounds",
+        "outputs": [
+          {
+            "tuple": {
+              "value_types": [
+                "u64",
+                "u64"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "queue_page": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Live tickets with ids in `[start, start + limit)` (`limit` capped at `MAX_QUEUE_PAGE`), in queue order. Holes are skipped, so a page can hold fewer than `limit` rows; continue from `start + limit`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "start",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "limit",
+            "type_": "u32"
+          }
+        ],
+        "name": "queue_page",
+        "outputs": [
+          {
+            "vec": {
+              "element_type": {
+                "udt": {
+                  "name": "QueueEntry"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "queue_position": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Position of `ticket_id` in the queue, or `None` if it is not live. Walks at most `MAX_POSITION_SCAN` ids ahead of it (`truncated` otherwise).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "queue_position",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "QueuePosition"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "queue_reserved": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Collateral owed to queued withdrawals; agents cannot spend it.",
+        "inputs": [],
+        "name": "queue_reserved",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "realize": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "realize",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "realized": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Settlement state of `market_id` on the current core; see `realized_on`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "realized",
+        "outputs": [
+          {
+            "udt": {
+              "name": "Realized"
+            }
+          }
+        ]
+      }
+    },
+    "realized_on": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "[`Treasury::realized`] for a market on `core`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "realized_on",
+        "outputs": [
+          {
+            "udt": {
+              "name": "Realized"
+            }
+          }
+        ]
+      }
+    },
+    "recall_from_yield": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "recall_from_yield",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "receive_collateral": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "predecessor",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "receive_collateral",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "receive_migration": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "predecessor",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "packet",
+            "type_": {
+              "udt": {
+                "name": "MigrationPacket"
+              }
+            }
+          }
+        ],
+        "name": "receive_migration",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "redeem": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Redeems the treasury's position in a resolved/voided market (`ROLE_SETTLE`).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "redeem",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "redeem_many": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Redeems the treasury's positions in up to `MAX_BATCH` markets in one call (market-core issue #15), delegating to market-core's `redeem_many`. `market_ids` must be strictly ascending; markets that cannot be paid out right now are reported as skipped rather than aborting the batch. The single aggregated token transfer at the end amortizes fixed per-call costs, keeping the treasury inside the per-transaction resource limits even when it holds positions in many markets. (`ROLE_SETTLE`.)",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_ids",
+            "type_": {
+              "vec": {
+                "element_type": "u64"
+              }
+            }
+          }
+        ],
+        "name": "redeem_many",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "BatchResult"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "refresh_mark": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_ids",
+            "type_": {
+              "vec": {
+                "element_type": "u64"
+              }
+            }
+          }
+        ],
+        "name": "refresh_mark",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "remove_agent": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Deactivates `agent` at once, keeping its usage history. At least one active agent with `ROLE_SETTLE` must remain, so open positions can always be settled.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "remove_agent",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "request_withdraw": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Burns `shares` of `owner` at the current NAV, pays what free idle collateral allows now and queues the rest as a ticket. Queued tickets are paid automatically by every transaction that brings collateral in (`drain_queue`, #277), pro rata within the `QUEUE_WINDOW` head window. Returns `(paid_now, ticket_id)`, `ticket_id` 0 when nothing was queued.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "name": "request_withdraw",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "tuple": {
+                  "value_types": [
+                    "i128",
+                    "u64"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "reset_pnl_window": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "reset_pnl_window",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "retire_core": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless, irreversible retirement of a drained legacy core (issue #320). Requires the per-core counters (`init_core_accounting`), a legacy core that is not current and not yet retired, and no index entries or open exposures left on it. Releases the core's net from `NetTotal` (so it stops counting against the caps), clears `LegacyCore` so the `legacy_*` entrypoints refuse it, and drops it from `KnownCores`. While the treasury is paused, index entries whose core can no longer be read (a broken wasm that would otherwise fail `nav()` forever) are dropped first, each with an `IndexEntryDropped` event. Returns the net released from `NetTotal`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          }
+        ],
+        "name": "retire_core",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "set_agent": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Adds or updates `agent`. Validation: `roles` non-empty and known, `0 < max_trade <= max_daily`, both within the global caps, `active`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "AgentPolicy"
+              }
+            }
+          }
+        ],
+        "name": "set_agent",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_config_delay": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Lengthens the timelock. Shortening is refused outright: it would itself have to wait out the old delay to be safe, and a lengthening can always be undone by redeploying.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_delay",
+            "type_": "u64"
+          }
+        ],
+        "name": "set_config_delay",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_creation_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_policy",
+            "type_": {
+              "udt": {
+                "name": "CreationPolicy"
+              }
+            }
+          }
+        ],
+        "name": "set_creation_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_data_budget": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Proposes a new `DataBudget` for `agent`, subject to the config timelock. Admin only. The budget takes effect once `execute_data_budget` is called.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "account",
+            "type_": "address"
+          }
+        ],
+        "name": "set_data_budget",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_data_global_cap": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Sets the network-wide global ceiling for all data budgets. Admin only. Setting `cap` to 0 removes the ceiling.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "cap",
+            "type_": "i128"
+          }
+        ],
+        "name": "set_data_global_cap",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_drawdown_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "max_drawdown",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "window_days",
+            "type_": "u32"
+          }
+        ],
+        "name": "set_drawdown_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_max_mark_age": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "ledgers",
+            "type_": "u32"
+          }
+        ],
+        "name": "set_max_mark_age",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_paused": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "paused",
+            "type_": "bool"
+          }
+        ],
+        "name": "set_paused",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_price_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Sets the price limits on agent trades (admin). Like the caps, tightening (lower `max_buy`/`max_impact`/`max_slippage`, higher `min_sell`) applies at once and anything else waits `config_delay`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          }
+        ],
+        "name": "set_price_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "set_yield_venue": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "pool",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "max_allocation",
+            "type_": "i128"
+          }
+        ],
+        "name": "set_yield_venue",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "settle_deposit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "settle_deposit",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "settle_market": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless settlement of a resolved or voided market's position and LP remainder. Operates even when the treasury is paused. Idempotent on retry.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "settle_market",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "SettlementReport"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "settle_market_on": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "[`Treasury::settle_market`] against any known core (issue #320): the current one or a legacy core this treasury was switched away from. Restricted to known cores because it calls into `core`. A market that market-core already finalized (`RedemptionClosed`) has nothing left to collect: the share the sweep already paid this treasury is booked, its exposure is closed and its index entry removed (#351).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "settle_market_on",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "SettlementReport"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "settle_redeem": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "settle_redeem",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "shares_of": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "shares_of",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "sweep_closed_markets": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Settles up to `MAX_SWEEP_BATCH` indexed markets that `finalize_market` closed, freeing their slots (#351). Permissionless; call again while it returns `MAX_SWEEP_BATCH`.",
+        "inputs": [],
+        "name": "sweep_closed_markets",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "sweep_retired": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Redeems a stray position that reached the treasury on a retired core (e.g. through market-core's `transfer_position`) straight into idle. Permissionless. Skips index, net and PnL bookkeeping: the collateral simply lands in idle and is counted from then on.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "sweep_retired",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "total_shares": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "total_shares",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "trace_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "trace_policy",
+        "outputs": [
+          {
+            "udt": {
+              "name": "TracePolicyConfig"
+            }
+          }
+        ]
+      }
+    },
+    "transfer_shares": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "from",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "to",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "transfer_shares",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "transfer_ticket": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Moves `ticket_id` (and its cancellation right) from `from` to `to`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "from",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "to",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "transfer_ticket",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "unattributed_net": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Part of `NetTotal` the backfill could not attribute to a core.",
+        "inputs": [],
+        "name": "unattributed_net",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
+    "window_pnl": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "window_pnl",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "withdraw": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "to",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "withdraw",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "withdraw_ticket": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "withdraw_ticket",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "WithdrawTicket"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "types": {
+    "AgentPolicy": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "One registered agent. `max_trade` / `max_daily` sit under the global caps; both are checked on every spend.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "active",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_trade",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "roles",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "AgentPolicy"
+      }
+    },
+    "BatchItem": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "payout",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "status",
+            "type_": {
+              "udt": {
+                "name": "BatchStatus"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "BatchItem"
+      }
+    },
+    "BatchResult": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "items",
+            "type_": {
+              "vec": {
+                "element_type": {
+                  "udt": {
+                    "name": "BatchItem"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "total",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "BatchResult"
+      }
+    },
+    "BatchStatus": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Settled"
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Skipped",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "SkipReason"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "BatchStatus"
+      }
+    },
+    "CapitalBreakdown": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "liquid",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "yield_principal",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "yield_value",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "CapitalBreakdown"
+      }
+    },
+    "Category": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Crypto"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Culture"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Geopolitics"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Macro"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Other"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Sports"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "Category"
+      }
+    },
+    "CommitteeRef": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "max_rotation_delta",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "min_epoch",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "CommitteeRef"
+      }
+    },
+    "CoreAccounting": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Per-core bookkeeping (issue #320), stored under `DataKey::CoreState`. Maintained on every index, exposure and net write once `init_core_accounting` has run (or from deployment for new treasuries).",
+        "fields": [
+          {
+            "doc": "This core's share of `NetTotal`.",
+            "name": "net",
+            "type_": "i128"
+          },
+          {
+            "doc": "Markets of this core whose `MarketExposure.open` is true.",
+            "name": "open_exposures",
+            "type_": "u32"
+          },
+          {
+            "doc": "`OpenMarketAt` entries that belong to this core.",
+            "name": "open_index",
+            "type_": "u32"
+          },
+          {
+            "doc": "Set once by `retire_core`; never cleared.",
+            "name": "retired",
+            "type_": "bool"
+          }
+        ],
+        "lib": "",
+        "name": "CoreAccounting"
+      }
+    },
+    "CreationPolicy": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "allowed_categories",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "creation_window_secs",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "max_close_horizon",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "max_markets_per_window",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "max_seed",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "min_close_horizon",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "CreationPolicy"
+      }
+    },
+    "DailyUsage": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Summary of the sliding daily window, returned by `daily_usage`. `day_start` is the start of the oldest hour still counted and `amount` the usage summed over the whole window (see [`UsageWindow`]).",
+        "fields": [
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "day_start",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "DailyUsage"
+      }
+    },
+    "DisputableSignerConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "dispute_bond",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "escalation",
+            "type_": {
+              "udt": {
+                "name": "Escalation"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "escalation_timeout",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "DisputableSignerConfig"
+      }
+    },
+    "DrawdownStatus": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "max_drawdown",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "tripped",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "window_pnl",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "DrawdownStatus"
+      }
+    },
+    "Epoch": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "closed",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "nav",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "starts_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "supply",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "Epoch"
+      }
+    },
+    "Escalation": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                {
+                  "vec": {
+                    "element_type": "address"
+                  }
+                },
+                "u32"
+              ]
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Guardian"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "Escalation"
+      }
+    },
+    "FallbackAuthority": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "CommitteeRef"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Signers",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "SignerConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "WeightedKeys",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "WeightedKeyConfig"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "FallbackAuthority"
+      }
+    },
+    "GlobalConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Treasury-wide caps, enforced on top of every agent's own policy.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "collateral",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_market",
+            "type_": "i128"
+          },
+          {
+            "doc": "Cap on capital deployed in open positions across all markets at once (see `net_exposure`).",
+            "name": "max_net_exposure",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_trade",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "GlobalConfig"
+      }
+    },
+    "HybridConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "fallback",
+            "type_": {
+              "udt": {
+                "name": "SignerConfig"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "fallback_after",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "price",
+            "type_": {
+              "udt": {
+                "name": "PriceConfig"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "HybridConfig"
+      }
+    },
+    "HybridConfigV2": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "fallback",
+            "type_": {
+              "udt": {
+                "name": "FallbackAuthority"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "fallback_after",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "price",
+            "type_": {
+              "udt": {
+                "name": "PriceConfig"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "HybridConfigV2"
+      }
+    },
+    "MarkRecord": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "contribution",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "lp",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "lp_floor",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "pos_no",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "pos_yes",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "refreshed_ledger",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "status_final",
+            "type_": "bool"
+          }
+        ],
+        "lib": "",
+        "name": "MarkRecord"
+      }
+    },
+    "MarketPnl": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "cost",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "proceeds",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "realized",
+            "type_": "bool"
+          }
+        ],
+        "lib": "",
+        "name": "MarketPnl"
+      }
+    },
+    "MigrationPacket": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "exposure_amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "floor_value",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "lp",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "net",
+            "type_": {
+              "udt": {
+                "name": "NetPosition"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "no",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "pnl",
+            "type_": {
+              "udt": {
+                "name": "MarketPnl"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "yes",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "MigrationPacket"
+      }
+    },
+    "MigrationPhase": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Announced"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Migrated"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Migrating"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "None"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "MigrationPhase"
+      }
+    },
+    "MigrationState": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "announced_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "markets_left",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "migrate_after",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "phase",
+            "type_": {
+              "udt": {
+                "name": "MigrationPhase"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "successor",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "successor_shares",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "MigrationState"
+      }
+    },
+    "NavDetail": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "holdings",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "oldest_refresh",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "stale_lp_markets",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "NavDetail"
+      }
+    },
+    "NetPosition": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Collateral the treasury has sent into (`collateral_in`) and received back from (`collateral_out`) one market. Accounting starts when this code was deployed: a missing entry reads as zero.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "collateral_in",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "collateral_out",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "NetPosition"
+      }
+    },
+    "OpenMarket": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "An entry of the open-market index `nav()` walks.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "OpenMarket"
+      }
+    },
+    "OracleAsset": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Other",
+              "type_": [
+                "symbol"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Stellar",
+              "type_": [
+                "address"
+              ]
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "OracleAsset"
+      }
+    },
+    "Outcome": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "No"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Yes"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "Outcome"
+      }
+    },
+    "PendingAgent": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "executable_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "AgentPolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "proposed_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingAgent"
+      }
+    },
+    "PendingConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "config",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "executable_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "proposed_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingConfig"
+      }
+    },
+    "PendingDeposit": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "epoch",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "lib": "",
+        "name": "PendingDeposit"
+      }
+    },
+    "PendingMarkAge": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "executable_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "ledgers",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "PendingMarkAge"
+      }
+    },
+    "PendingPricePolicy": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "executable_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "proposed_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingPricePolicy"
+      }
+    },
+    "PendingRedeem": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "epoch",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "PendingRedeem"
+      }
+    },
+    "PriceConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "asset",
+            "type_": {
+              "udt": {
+                "name": "OracleAsset"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "direction",
+            "type_": {
+              "udt": {
+                "name": "PriceDirection"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "max_staleness",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reflector",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "PriceConfig"
+      }
+    },
+    "PriceDirection": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Above"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "AtOrAbove"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "AtOrBelow"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Below"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "PriceDirection"
+      }
+    },
+    "PricePolicy": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Price limits on every agent trade, in bps of the outcome's spot price.",
+        "fields": [
+          {
+            "doc": "Never buy an outcome priced above this.",
+            "name": "max_buy_price_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "Largest `|p_after - p_before|` a single trade may cause.",
+            "name": "max_impact_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "Tolerance applied to the same-transaction quote to derive the effective `min_shares_out` / `max_shares_in`.",
+            "name": "max_slippage_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "Never sell an outcome priced below this.",
+            "name": "min_sell_price_bps",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "PricePolicy"
+      }
+    },
+    "QueueEntry": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "One row of `queue_page`.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "ticket",
+            "type_": {
+              "udt": {
+                "name": "WithdrawTicket"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "QueueEntry"
+      }
+    },
+    "QueuePosition": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Where a ticket stands in the withdrawal queue (`queue_position`).",
+        "fields": [
+          {
+            "doc": "Inside the pro-rata head window (`QUEUE_WINDOW` ids from the head).",
+            "name": "in_window",
+            "type_": "bool"
+          },
+          {
+            "doc": "Live tickets ahead of this one (holes are not counted).",
+            "name": "index",
+            "type_": "u32"
+          },
+          {
+            "doc": "Sum of `remaining` over those tickets.",
+            "name": "owed_ahead",
+            "type_": "i128"
+          },
+          {
+            "doc": "The walk stopped after `MAX_POSITION_SCAN` ids, so `index` and `owed_ahead` are lower bounds.",
+            "name": "truncated",
+            "type_": "bool"
+          }
+        ],
+        "lib": "",
+        "name": "QueuePosition"
+      }
+    },
+    "Realized": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "lp_proceeds",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "position_proceeds",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "settled",
+            "type_": "bool"
+          }
+        ],
+        "lib": "",
+        "name": "Realized"
+      }
+    },
+    "ResolutionSpec": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "CommitteeRef"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Hybrid",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "HybridConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "HybridV2",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "HybridConfigV2"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Price",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "PriceConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Signers",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "SignerConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "SignersDisputable",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "DisputableSignerConfig"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "WeightedKeys",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "WeightedKeyConfig"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "ResolutionSpec"
+      }
+    },
+    "ResolutionSpecV2": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "market_core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "network_id",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "rule",
+            "type_": {
+              "udt": {
+                "name": "ResolutionSpec"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "salt",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "version",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "ResolutionSpecV2"
+      }
+    },
+    "RiskConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Legacy single-agent configuration. Still the shape returned by the deprecated `get_config` view; live state is [`GlobalConfig`] plus the agent registry.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "collateral",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_market",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "max_trade",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "RiskConfig"
+      }
+    },
+    "SettlementReport": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "already_settled",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "lp_claimed",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "redeemed",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "SettlementReport"
+      }
+    },
+    "SignerConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "SignerConfig"
+      }
+    },
+    "SkipReason": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "AlreadyClaimed"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Closed"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Duplicate"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "NotCreator"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "NotFinal"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "NotFound"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "NothingToRedeem"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "SkipReason"
+      }
+    },
+    "TracePolicy": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Off"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Optional"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Required"
+            }
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "TracePolicy"
+      }
+    },
+    "TracePolicyConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "max_trace_age_ledgers",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "TracePolicy"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "TracePolicyConfig"
+      }
+    },
+    "UsageWindow": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Hourly ring buffer behind `max_daily`. Kept in instance storage: ~400 bytes that every call loads anyway, so it costs no extra ledger-entry read (a persistent entry would add one per trade). Per-agent windows have the same shape but live in persistent storage.",
+        "fields": [
+          {
+            "doc": "Always `BUCKETS` long. `amounts[i]` is the usage of hour `head_hour - ((head_idx - i) mod BUCKETS)`.",
+            "name": "amounts",
+            "type_": {
+              "vec": {
+                "element_type": "i128"
+              }
+            }
+          },
+          {
+            "doc": "Hour index (`timestamp / BUCKET_SECONDS`) of the newest bucket.",
+            "name": "head_hour",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "head_idx",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "UsageWindow"
+      }
+    },
+    "Valuation": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "`market_valuation` result. Only `cost_basis` is enforced (by `max_net_exposure`); the others are informational.",
+        "fields": [
+          {
+            "doc": "`max(0, cost_basis - floor_value)`.",
+            "name": "at_risk",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "cost_basis",
+            "type_": "i128"
+          },
+          {
+            "doc": "What the treasury gets back whatever the outcome, from state a price move cannot raise: complete sets `min(yes, no)` plus, as the unclaimed LP, `min(reserve_yes, reserve_no)`. After finality, the settlement value.",
+            "name": "floor_value",
+            "type_": "i128"
+          },
+          {
+            "doc": "Holdings at the pool's spot price. Manipulable by any trader, so it is never used for enforcement.",
+            "name": "spot_value",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "Valuation"
+      }
+    },
+    "WeightedKey": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "pubkey",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "weight",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "WeightedKey"
+      }
+    },
+    "WeightedKeyConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "dispute_window",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": {
+                  "udt": {
+                    "name": "WeightedKey"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "weight_threshold",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "WeightedKeyConfig"
+      }
+    },
+    "WithdrawTicket": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Collateral still owed to `owner` for shares already burned. Layout frozen: tickets queued before the drain/cancel upgrade (#277) must still decode. Everything new lives in [`TicketMeta`].",
+        "fields": [
+          {
+            "doc": "",
+            "name": "created_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "remaining",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "WithdrawTicket"
+      }
+    }
+  },
+  "errors": {
+    "Error": {
+      "kind": "udt_error_enum_v0",
+      "spec": {
+        "cases": [
+          {
+            "doc": "`retire_core` before `init_core_accounting` has run.",
+            "name": "AccountingNotInitialized",
+            "value": 80
+          },
+          {
+            "doc": "",
+            "name": "AgentDailyCapExceeded",
+            "value": 13
+          },
+          {
+            "doc": "",
+            "name": "AlreadyMigrated",
+            "value": 86
+          },
+          {
+            "doc": "",
+            "name": "BelowExitFloor",
+            "value": 96
+          },
+          {
+            "doc": "Close-date bucket exposure would exceed its cap (#49).",
+            "name": "BucketCapExceeded",
+            "value": 60
+          },
+          {
+            "doc": "`cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.",
+            "name": "CancelTooEarly",
+            "value": 78
+          },
+          {
+            "doc": "",
+            "name": "CapitalReserved",
+            "value": 19
+          },
+          {
+            "doc": "Category exposure would exceed its correlation cap (#49).",
+            "name": "CategoryCapExceeded",
+            "value": 59
+          },
+          {
+            "doc": "",
+            "name": "CategoryNotAllowed",
+            "value": 53
+          },
+          {
+            "doc": "",
+            "name": "CloseTimeTooFar",
+            "value": 52
+          },
+          {
+            "doc": "",
+            "name": "CloseTimeTooSoon",
+            "value": 51
+          },
+          {
+            "doc": "",
+            "name": "CollateralNotAllowed",
+            "value": 98
+          },
+          {
+            "doc": "The current market-core cannot be retired.",
+            "name": "CoreIsCurrent",
+            "value": 82
+          },
+          {
+            "doc": "`retire_core` while the core still has index entries or open exposure.",
+            "name": "CoreNotDrained",
+            "value": 81
+          },
+          {
+            "doc": "`sweep_retired` on a core that is not retired.",
+            "name": "CoreNotRetired",
+            "value": 88
+          },
+          {
+            "doc": "The core was retired; it can never be current or legacy again.",
+            "name": "CoreRetired",
+            "value": 79
+          },
+          {
+            "doc": "",
+            "name": "CreationRateExceeded",
+            "value": 50
+          },
+          {
+            "doc": "",
+            "name": "DailyCapExceeded",
+            "value": 7
+          },
+          {
+            "doc": "",
+            "name": "DepositTooSmall",
+            "value": 20
+          },
+          {
+            "doc": "",
+            "name": "DrawdownTripped",
+            "value": 46
+          },
+          {
+            "doc": "The treasury is in `Mode::Emergency`: only settlement, claiming existing withdrawal tickets and `emergency_withdraw` are open (#272).",
+            "name": "EmergencyMode",
+            "value": 99
+          },
+          {
+            "doc": "",
+            "name": "EpochNotClosed",
+            "value": 106
+          },
+          {
+            "doc": "",
+            "name": "EpochNotReady",
+            "value": 105
+          },
+          {
+            "doc": "",
+            "name": "HoldingPeriod",
+            "value": 104
+          },
+          {
+            "doc": "",
+            "name": "IncompatibleSuccessor",
+            "value": 85
+          },
+          {
+            "doc": "",
+            "name": "InsufficientBalance",
+            "value": 9
+          },
+          {
+            "doc": "",
+            "name": "InsufficientShares",
+            "value": 21
+          },
+          {
+            "doc": "",
+            "name": "InvalidAmount",
+            "value": 4
+          },
+          {
+            "doc": "",
+            "name": "InvalidConfig",
+            "value": 3
+          },
+          {
+            "doc": "",
+            "name": "InvalidDrawdownConfig",
+            "value": 47
+          },
+          {
+            "doc": "",
+            "name": "InvalidExitFloor",
+            "value": 97
+          },
+          {
+            "doc": "",
+            "name": "InvalidPricePolicy",
+            "value": 26
+          },
+          {
+            "doc": "",
+            "name": "InvalidResolution",
+            "value": 63
+          },
+          {
+            "doc": "",
+            "name": "LegacyCoreUnknown",
+            "value": 17
+          },
+          {
+            "doc": "",
+            "name": "MarkBatchTooLarge",
+            "value": 76
+          },
+          {
+            "doc": "",
+            "name": "MarketCapExceeded",
+            "value": 6
+          },
+          {
+            "doc": "`redeem` / `claim_pool_remainder` on a market that `finalize_market` closed (#351); `settle_market` or `sweep_closed_markets` books it.",
+            "name": "MarketClosedOut",
+            "value": 107
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreAlreadyClaimed",
+            "value": 35
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreCallFailed",
+            "value": 40
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreError",
+            "value": 45
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInsufficientLiquidity",
+            "value": 33
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInsufficientShares",
+            "value": 34
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInvalidAmount",
+            "value": 37
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketClosed",
+            "value": 32
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketNotFound",
+            "value": 29
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketNotOpen",
+            "value": 31
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreNotFinal",
+            "value": 30
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreNothingToRedeem",
+            "value": 36
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreOverflow",
+            "value": 38
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreSlippageExceeded",
+            "value": 39
+          },
+          {
+            "doc": "The market is `Disputed`: finalization is frozen (#273).",
+            "name": "MarketDisputed",
+            "value": 103
+          },
+          {
+            "doc": "",
+            "name": "MarketNotFinal",
+            "value": 44
+          },
+          {
+            "doc": "",
+            "name": "MarketNotOpen",
+            "value": 8
+          },
+          {
+            "doc": "",
+            "name": "MigrationInProgress",
+            "value": 83
+          },
+          {
+            "doc": "",
+            "name": "MigrationNotReady",
+            "value": 84
+          },
+          {
+            "doc": "",
+            "name": "NetExposureExceeded",
+            "value": 12
+          },
+          {
+            "doc": "`accept_admin`/`cancel_admin_transfer` called with nothing proposed.",
+            "name": "NoPendingAdmin",
+            "value": 61
+          },
+          {
+            "doc": "",
+            "name": "NoPendingConfig",
+            "value": 16
+          },
+          {
+            "doc": "",
+            "name": "NoPendingOp",
+            "value": 95
+          },
+          {
+            "doc": "",
+            "name": "NoSuccessor",
+            "value": 11
+          },
+          {
+            "doc": "",
+            "name": "NotAcknowledged",
+            "value": 48
+          },
+          {
+            "doc": "",
+            "name": "NotInitialized",
+            "value": 1
+          },
+          {
+            "doc": "",
+            "name": "NotPaused",
+            "value": 28
+          },
+          {
+            "doc": "`resume_agents`: the realized window PnL has not recovered above `-max_drawdown` (reset the window or wait for old losses to expire) (#272).",
+            "name": "NotRecovered",
+            "value": 100
+          },
+          {
+            "doc": "",
+            "name": "NothingToPay",
+            "value": 23
+          },
+          {
+            "doc": "",
+            "name": "OpExpired",
+            "value": 94
+          },
+          {
+            "doc": "",
+            "name": "OpNotReady",
+            "value": 93
+          },
+          {
+            "doc": "Past `close_time + RESOLUTION_GRACE_SECS`: the market can already be voided (#273).",
+            "name": "PastResolutionDeadline",
+            "value": 90
+          },
+          {
+            "doc": "",
+            "name": "Paused",
+            "value": 10
+          },
+          {
+            "doc": "A proposed admin handover was not accepted within its `expires_at`.",
+            "name": "PendingAdminExpired",
+            "value": 62
+          },
+          {
+            "doc": "",
+            "name": "PolicyLoosening",
+            "value": 54
+          },
+          {
+            "doc": "",
+            "name": "PriceImpactExceeded",
+            "value": 25
+          },
+          {
+            "doc": "",
+            "name": "PriceOutOfBand",
+            "value": 24
+          },
+          {
+            "doc": "A signer proposal is pending and the policy blocks buys then (#273).",
+            "name": "ProposalOpen",
+            "value": 89
+          },
+          {
+            "doc": "",
+            "name": "ProposalPending",
+            "value": 14
+          },
+          {
+            "doc": "A call to the resolver failed (#273).",
+            "name": "ResolverCallFailed",
+            "value": 92
+          },
+          {
+            "doc": "",
+            "name": "SeedCapExceeded",
+            "value": 49
+          },
+          {
+            "doc": "",
+            "name": "SlippageExceeded",
+            "value": 27
+          },
+          {
+            "doc": "The market's spec kind is not in `allowed_specs` (#273).",
+            "name": "SpecKindNotAllowed",
+            "value": 102
+          },
+          {
+            "doc": "The market's resolution spec was never revealed to its resolver, or a resolver accepted `register_spec_v2` and stored nothing (#273).",
+            "name": "SpecNotRevealed",
+            "value": 101
+          },
+          {
+            "doc": "",
+            "name": "StaleMarks",
+            "value": 75
+          },
+          {
+            "doc": "The ticket predates #277 (no `TicketMeta`) and cannot be cancelled; it still drains and can be transferred.",
+            "name": "TicketNotCancellable",
+            "value": 77
+          },
+          {
+            "doc": "",
+            "name": "TicketNotFound",
+            "value": 22
+          },
+          {
+            "doc": "",
+            "name": "TimelockActive",
+            "value": 15
+          },
+          {
+            "doc": "Closer to `close_time` than `min_secs_to_close` (#273).",
+            "name": "TooCloseToClose",
+            "value": 91
+          },
+          {
+            "doc": "`KnownCores` is full; retire a drained legacy core first.",
+            "name": "TooManyCores",
+            "value": 87
+          },
+          {
+            "doc": "",
+            "name": "TooManyOpenMarkets",
+            "value": 18
+          },
+          {
+            "doc": "",
+            "name": "TraceAgentMismatch",
+            "value": 67
+          },
+          {
+            "doc": "",
+            "name": "TraceConsumed",
+            "value": 70
+          },
+          {
+            "doc": "",
+            "name": "TraceDecisionMismatch",
+            "value": 65
+          },
+          {
+            "doc": "",
+            "name": "TraceFlagged",
+            "value": 68
+          },
+          {
+            "doc": "",
+            "name": "TraceMismatch",
+            "value": 66
+          },
+          {
+            "doc": "",
+            "name": "TracePolicyNotPending",
+            "value": 73
+          },
+          {
+            "doc": "",
+            "name": "TracePolicyPending",
+            "value": 72
+          },
+          {
+            "doc": "",
+            "name": "TraceRegistryCallFailed",
+            "value": 71
+          },
+          {
+            "doc": "",
+            "name": "TraceRequired",
+            "value": 64
+          },
+          {
+            "doc": "",
+            "name": "TraceStale",
+            "value": 69
+          },
+          {
+            "doc": "",
+            "name": "TraceTimelockActive",
+            "value": 74
+          },
+          {
+            "doc": "",
+            "name": "TradeCapExceeded",
+            "value": 5
+          },
+          {
+            "doc": "",
+            "name": "Unauthorized",
+            "value": 2
+          },
+          {
+            "doc": "",
+            "name": "VenueHasPrincipal",
+            "value": 58
+          },
+          {
+            "doc": "",
+            "name": "YieldCapExceeded",
+            "value": 56
+          },
+          {
+            "doc": "",
+            "name": "YieldDisabled",
+            "value": 55
+          },
+          {
+            "doc": "",
+            "name": "YieldWithdrawFailed",
+            "value": 57
+          }
+        ],
+        "doc": "",
+        "lib": "",
+        "name": "Error"
+      }
+    }
+  },
+  "events": {
+    "AgentHalted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AgentHalted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "roles_after",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "agent_halted"
+        ]
+      }
+    },
+    "AgentPolicyCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AgentPolicyCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "agent_policy_cancelled"
+        ]
+      }
+    },
+    "AgentPolicyProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AgentPolicyProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "roles",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_trade",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executable_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "agent_policy_proposed"
+        ]
+      }
+    },
+    "AgentPolicySet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AgentPolicySet",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "roles",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_trade",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_daily",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "agent_policy_set"
+        ]
+      }
+    },
+    "AgentRemoved": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AgentRemoved",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "agent_removed"
+        ]
+      }
+    },
+    "ClosedMarketsSwept": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ClosedMarketsSwept",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "count",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "closed_markets_swept"
+        ]
+      }
+    },
+    "ConfigCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ConfigCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "config",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "config_cancelled"
+        ]
+      }
+    },
+    "ConfigDelaySet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ConfigDelaySet",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "config_delay_set"
+        ]
+      }
+    },
+    "ConfigExecuted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ConfigExecuted",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          },
+          {
+            "doc": "`true` for a tighten-only change applied at proposal time.",
+            "location": "data",
+            "name": "immediate",
+            "type_": "bool"
+          }
+        ],
+        "prefix_topics": [
+          "config_executed"
+        ]
+      }
+    },
+    "ConfigProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "ConfigProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "GlobalConfig"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executable_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "config_proposed"
+        ]
+      }
+    },
+    "CoreAccountingInitialized": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#320: `init_core_accounting` backfilled the per-core counters.",
+        "lib": "",
+        "name": "CoreAccountingInitialized",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "cores",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "unattributed_net",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "core_accounting_initialized"
+        ]
+      }
+    },
+    "CoreRetired": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#320: a drained legacy core was retired and its net released.",
+        "lib": "",
+        "name": "CoreRetired",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "net_released",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "core_retired"
+        ]
+      }
+    },
+    "CreationPolicyUpdated": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "CreationPolicyUpdated",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "udt": {
+                "name": "CreationPolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "CreationPolicy"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "creation_policy_updated"
+        ]
+      }
+    },
+    "Deposited": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "Deposited",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "NAV before the deposit.",
+            "location": "data",
+            "name": "nav",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "deposited"
+        ]
+      }
+    },
+    "DrawdownPause": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "DrawdownPause",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "realized_loss",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "window_start_day",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "triggered_by_market",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "drawdown_pause"
+        ]
+      }
+    },
+    "EmergencyWithdrawn": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "EmergencyWithdrawn",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "emergency_withdrawn"
+        ]
+      }
+    },
+    "FeesCollected": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "FeesCollected",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "fees_collected"
+        ]
+      }
+    },
+    "FinalizeWindfallBooked": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#351: what a `finalize_market` sweep paid this treasury. `own_share` is booked into the market's PnL; `windfall` (others' forfeits, dust, fees) is not.",
+        "lib": "",
+        "name": "FinalizeWindfallBooked",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "own_share",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "windfall",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "finalize_windfall_booked"
+        ]
+      }
+    },
+    "IndexEntryDropped": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#320: `retire_core`, while paused, dropped an index entry whose core could not be read.",
+        "lib": "",
+        "name": "IndexEntryDropped",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "index_entry_dropped"
+        ]
+      }
+    },
+    "MarketMigratedOut": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MarketMigratedOut",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "packet",
+            "type_": {
+              "udt": {
+                "name": "MigrationPacket"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "market_migrated_out"
+        ]
+      }
+    },
+    "MarketSettled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MarketSettled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "redeemed",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "lp_claimed",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "settled_by",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "market_settled"
+        ]
+      }
+    },
+    "MigrationAnnounced": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MigrationAnnounced",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "successor",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "migrate_after",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "migration_announced"
+        ]
+      }
+    },
+    "MigrationCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MigrationCancelled",
+        "params": [],
+        "prefix_topics": [
+          "migration_cancelled"
+        ]
+      }
+    },
+    "MigrationCompleted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MigrationCompleted",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "successor",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "collateral",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "migration_completed"
+        ]
+      }
+    },
+    "MigrationReceived": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "MigrationReceived",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "predecessor",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "migration_received"
+        ]
+      }
+    },
+    "NetExposureUpdated": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "Net exposure after any treasury money movement in `market_id`.",
+        "lib": "",
+        "name": "NetExposureUpdated",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "net_market",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "net_total",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "net_exposure_updated"
+        ]
+      }
+    },
+    "PnlRealized": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PnlRealized",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "cost",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "proceeds",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "pnl",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "pnl_realized"
+        ]
+      }
+    },
+    "PnlWindowReset": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PnlWindowReset",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "admin",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "pnl_window_reset"
+        ]
+      }
+    },
+    "PositionClosed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PositionClosed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "position_closed"
+        ]
+      }
+    },
+    "PricePolicyCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PricePolicyCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "price_policy_cancelled"
+        ]
+      }
+    },
+    "PricePolicyProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PricePolicyProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executable_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "price_policy_proposed"
+        ]
+      }
+    },
+    "PricePolicySet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "PricePolicySet",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "PricePolicy"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "immediate",
+            "type_": "bool"
+          }
+        ],
+        "prefix_topics": [
+          "price_policy_set"
+        ]
+      }
+    },
+    "QueueDrainSkipped": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "A drain hit an arithmetic overflow and stopped; the entrypoint that brought the proceeds still succeeded (settlement never fails because of the queue). `paid` is what was paid before the stop.",
+        "lib": "",
+        "name": "QueueDrainSkipped",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "paid",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "queue_drain_skipped"
+        ]
+      }
+    },
+    "RetiredSweep": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#320: a stray position on a retired core was redeemed into idle.",
+        "lib": "",
+        "name": "RetiredSweep",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "retired_sweep"
+        ]
+      }
+    },
+    "TicketTransferred": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "TicketTransferred",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "ticket_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "to",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "ticket_transferred"
+        ]
+      }
+    },
+    "TradeAuthorized": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "TradeAuthorized",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "The acting agent.",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "market_total",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "daily_total",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "trade_authorized"
+        ]
+      }
+    },
+    "WithdrawCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`cancel_withdraw`: the ticket's `assets` went back into the vault and `shares` were re-minted to `owner`.",
+        "lib": "",
+        "name": "WithdrawCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "ticket_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "assets",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "withdraw_cancelled"
+        ]
+      }
+    },
+    "WithdrawPaid": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "WithdrawPaid",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "ticket_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "withdraw_paid"
+        ]
+      }
+    },
+    "WithdrawRequested": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "WithdrawRequested",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "assets",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "paid_now",
+            "type_": "i128"
+          },
+          {
+            "doc": "0 when everything was paid at once.",
+            "location": "data",
+            "name": "ticket_id",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "withdraw_requested"
+        ]
+      }
+    },
+    "YieldAllocated": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "YieldAllocated",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "pool",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "principal",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "yield_allocated"
+        ]
+      }
+    },
+    "YieldRecalled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "YieldRecalled",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "pool",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "principal",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": "symbol"
+          }
+        ],
+        "prefix_topics": [
+          "yield_recalled"
+        ]
+      }
+    },
+    "YieldVenueSet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "YieldVenueSet",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "pool",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_allocation",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "yield_venue_set"
+        ]
+      }
+    }
+  },
+  "type_origins": {
+    "Category": "market-core",
+    "CommitteeRef": "resolver",
+    "DisputableSignerConfig": "resolver",
+    "Escalation": "resolver",
+    "HybridConfig": "resolver",
+    "OracleAsset": "resolver",
+    "Outcome": "market-core",
+    "PriceConfig": "resolver",
+    "PriceDirection": "resolver",
+    "ResolutionSpec": "resolver",
+    "ResolutionSpecV2": "resolver",
+    "SignerConfig": "resolver",
+    "WeightedKey": "resolver",
+    "WeightedKeyConfig": "resolver"
+  },
+  "hash_critical": []
+}

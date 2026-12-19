@@ -1,9 +1,54 @@
 # Status
 
-Last updated: 2026-09-21 (contributor addendum 2026-10-16 — see the first
-section after this intro). This is the honest account of what works, what's
-unverified, and what's left. Everything marked "verified" was demonstrated
-with real command output in the session that wrote this file, not asserted.
+Last updated: 2026-09-21 (contributor addenda 2026-10-16 and 2026-10-17 —
+see the first section after this intro). This is the honest account of what
+works, what's unverified, and what's left. Everything marked "verified" was
+demonstrated with real command output in the session that wrote this file,
+not asserted.
+
+## Contributor addendum: 2026-10-20 (verification wave)
+
+Four verification tracks landed together on
+`feat/auth-matrix-kani-system-model-e2e`:
+
+- **Cross-contract auth matrix** (`contracts/integration-tests`): a wasm-based
+  world imports the shipping `market_core`, `resolver`, `treasury` and
+  `reasoning_registry` artifacts, wires them exactly like the deploy scripts,
+  and asserts `env.auths()` against exact signer/sub-invocation trees. Negative
+  cases attempt the same entrypoints with the wrong signer and assert the call
+  fails. `every_entrypoint_has_a_matrix_row` reads each wasm `contractspecv0`
+  and fails if an exported entrypoint has no positive row. The crate never
+  calls `mock_all_auths`; `scripts/check-no-mock-all-auths.sh` enforces that
+  and `make lint` runs it.
+- **Kani proofs** (`contracts/market-core/src/math_proofs.rs`): local proofs
+  for `mul_div_floor`/`ceil` bounds and invalid inputs, `calc_buy`/`calc_sell`
+  positivity and constant-product monotonicity, `seed_reserves` accuracy,
+  round-trip no-profit, and spot-price bounds. See
+  `docs/formal-verification.md`. **Not run in this contributor session** —
+  Kani is not installed on the workstation; `.github/workflows/kani.yml` is
+  the verification path.
+- **Stateful system model** (`model/system_model.py` +
+  `contracts/integration-tests/tests/system_model.rs`): a versioned JSON trace
+  is replayed by a Python model and executed against the real wasm contracts.
+  Every step's success/failure and full snapshot (reserves, positions, token
+  balances, resolver state, registry counters) must agree. The harness uses
+  proptest with shrinking and committed regressions under
+  `model/regressions/`. Verified locally: model selftest, committed traces and
+  a 12-case proptest run.
+- **Local hermetic E2E** (`scripts/e2e-local.sh`,
+  `.github/workflows/e2e.yml`, `contracts/test-oracle`): parameterizes the
+  deploy/seed/demo scripts over `NETWORK=testnet|local`, deploys a local-only
+  Reflector-shaped oracle, resolves markets in both signer and price modes,
+  runs the TypeScript trader live against the quickstart network, and fetches
+  a trace through x402 with on-chain hash verification. Also **not executed
+  end-to-end in this contributor session**; the workflow is the CI path. The
+  fake oracle is refused outside `NETWORK=local`.
+
+Commands that were run locally for this addendum: `cargo test -p
+integration-tests --test auth_matrix`, `cargo test -p integration-tests
+--test system_model`, `python3 model/system_model.py --selftest`, and
+`python3 model/fpmm_model.py`. The full workspace run is recorded below in
+the wave's final validation notes.
 
 ## Contributor addendum: 2026-10-16
 
@@ -21,6 +66,113 @@ intended diffs. **Not** (re)verified: no testnet redeploy — the deployed
 contracts and `deployments/testnet.json` predate these changes, so the new
 entrypoints have contract-level and off-chain tests only, not a real-ledger
 transaction.
+
+### Storage Migration: Reasoning Registry Agent Records (#56)
+
+Existing deployments store `true` under `Agent(addr)`. The registry reads both `AgentRecord` and legacy `bool` seamlessly (treating legacy bool records as `AgentStatus::Active` with `registered_at: 0`); newly registered agents write full `AgentRecord` structs.
+
+### Cross-Contract Market Reference Validation (#55)
+
+Traces published via reasoning registry now validate market references and actions:
+- `TraceAction` enum replaces free-form strings (`CreateMarket`, `ProposeMarket`, `Buy`, `Sell`, `Skip`, `Redeem`, `ClaimRemainder`, `Resolve`, `Other(Symbol)`).
+- Cross-contract read of `market-core`'s `market_count()` verifies `market_id < count`.
+- `ProposeMarket` requires `NO_MARKET` (`u64::MAX`) sentinel for proposals made before market creation.
+- Vendored `contracts/reasoning-registry/market_core.wasm` via `contractimport!` to support cross-contract calls without cyclic cargo dependencies.
+
+### Merkle-Batched Trace Anchoring (#54)
+
+High-frequency decision anchoring via Merkle roots:
+- `publish_trace_batch`, `get_batch`, `batch_count`, `agent_batch_count`, `agent_batch_at`, `verify_trace_inclusion`, `compute_merkle_root`.
+- Strict domain separation (0x00 leaf prefix, 0x01 node prefix), odd node promotion without hashing, capped at 4096 leaves (max proof length 12).
+- Golden test vectors in `docs/vectors/merkle-v1.json` verified across Rust contract, TypeScript agents, and x402 verifier.
+
+### Ed25519-Signed Trace Attestations (#53)
+
+Zero-trust trace authentication via agent-held signing keys:
+- `add_signing_key`, `retire_signing_key`, `get_signing_keys`, `get_key_agent`, `signing_key_history_count`, `signing_key_history`, `publish_trace_signed`, `publish_chained_trace_signed`, `get_trace_signature`, `verify_trace_signature`.
+- Cryptographic proof of possession over domain-separated bind message (`oracledesk-agent-key-v1`), at most 4 active keys per agent, immutable rotation history.
+- On-chain and off-chain (x402 verifier, agents) verification of domain-separated trace attestations (`oracledesk-trace-v1`) without trusting registry admin or RPC.
+
+### Merge follow-up: 2026-10-17
+
+The work above landed on `develop` as merge commit `581a3ec` (PR #153,
+merged 2026-10-16), so the feature-branch reference above is historical and
+`develop` is the source of truth for #8, #10, #12 and #13.
+
+## Contributor addendum: 2026-10-18
+
+Signer-key rotation via committee registry (#35), hybrid price feed with attested
+fallback (#36), attestation evidence linking to reasoning-registry (#34), and
+constrained guardian powers with time windows and audit logs (#33) are implemented
+on `feat/resolver-committee-hybrid-evidence-guardian`.
+Key additions:
+- Resolver contract: `create_committee`, `propose_rotation`, `execute_rotation`,
+  `cancel_rotation`, `register_committee_spec`, `register_hybrid_spec`, `open_fallback`,
+  `attest_with_evidence`, `set_evidence_config`, and constrained `cancel_proposal`
+  and `guardian_void_market` with `GuardianReason`.
+- Spec-hash CLI: Added `committee` and `hybrid` spec hashing commands.
+- Reasoning registry wasm vendored into `contracts/resolver/reasoning_registry.wasm`
+## Contributor addendum: 2026-10-19
+
+Permissionless treasury settlement (#45), realized PnL tracking and auto-pause on drawdown (#46),
+market-creation risk controls (#47), and Blend lending integration with JIT liquidity (#48)
+are implemented on `feat/issues-45-46-47-48`.
+Key additions:
+- **Permissionless settlement (#45)**: `settle_market(caller, market_id)` allows anyone to settle resolved markets, recovering positions and LP remainders without hot agent keys. Graceful error handling for `market_core` errors (`NothingToRedeem`, `AlreadyClaimed`, `NotFinal`). Emits `MarketSettled`.
+- **Realized PnL & Drawdown Guard (#46)**: Full ledger tracking of cost and proceeds (`MarketPnl`), daily rolling window (`window_pnl`), and an automatic drawdown halt when losses exceed `max_drawdown`. Protects open positions by allowing reduce-only `agent_sell` in drawdown mode. Since #272 a halt (`Mode::AgentsHalted`) stops agent openings only and is cleared by `resume_agents()`; see the operating-mode state machine below.
+- **Creation Policy (#47)**: `CreationPolicy` bounding `max_seed` independently of `max_trade`, rolling window creation rate limits, horizon constraints (`min_close_horizon`, `max_close_horizon`), and allowed categories bitmask. Tighten-only admin configuration updates.
+- **Blend Lending & JIT Liquidity (#48)**: Idle capital deployment to Blend pool, atomic shortfall withdrawal in `agent_buy` and `agent_create_market` via `ensure_liquid`, fail-closed error handling with `YieldWithdrawFailed`, and comprehensive capital views (`available_capital`, `liquid_capital`, `capital_breakdown`). Documented in `docs/adr/0006-blend-integration.md`.
+
+## Contributor addendum: 2026-10-20
+
+Verification tooling, no behaviour change in any contract: a TLA+ model of the
+resolution lifecycle (#73), proofs and executable checks for the FPMM economics
+(#74), coverage instrumentation with a gated CI report (#75), and a
+bounded-exhaustive search of the treasury's spending caps (#76). Implemented on
+`feat/issues-73-74-75-76-verification-coverage`.
+
+- **#73** `docs/formal/` (`make formal`): `resolver.tla` plus seven TLC configs.
+  Safety and liveness hold on the default configs; four documented
+  counterexamples (a cancelled proposal can strand a quorum, an Invalid quorum
+  displaces a pending proposal, the admin resolver swap bypasses the threshold,
+  a dishonest Invalid quorum defeats liveness). Two of the issue's suspected
+  findings are refuted by the current code (a guardian void before close; later
+  attestations resetting `proposed_at`). Nine `model_trace_*` resolver tests
+  replay the traces. Not modelled: bonded disputes, weighted keys, committee
+  rotation, hybrid fallback.
+- **#74** `docs/fpmm-economics.md`, `model/fpmm_bounds.py`: LP loss under YES, NO
+  and Void, rounding conservativeness, a no-risk-free-profit theorem and path
+  splitting, all checked exhaustively on small reserves and randomly up to
+  `MAX_SETS`; wired into `make test` (`--quick`).
+- **#75** `make coverage` / `make coverage-gate`, `coverage/`: Rust via
+  `cargo llvm-cov` with market-core registered as wasm *and* natively (resolver
+  and treasury tests, `MARKET_CORE_IMPL`, `both_modes!`), TypeScript via c8.
+  Measured line coverage: market-core 94.3%, resolver 68.8%, treasury 91.5%,
+  reasoning-registry 96.8%, router 94.1%, timelock 84.6%, x402 38.7%, agents 82.8%.
+- **#76** `contracts/integration-tests`, `docs/architecture.md` ("Treasury cap
+  guarantees"): the daily window is already a sliding window on `develop`, so the
+  expected 2x violation (I4) does not occur; the explorer reports I1-I9 and
+  atomicity holding to depth 6.
+
+Fixed along the way because nothing else could build or lint: the treasury's
+`Error` enum assigned codes 29-33 twice (PRs #173 and #179 merged independently),
+so `treasury` did not compile; the five later variants are now 44-48 (the
+committed treasury bindings were patched by hand for those five codes only).
+`cargo fmt --check` and `cargo clippy -D warnings` now pass.
+
+Verified in the contributor session: `cargo fmt --check`, `cargo clippy
+--workspace --all-targets -- -D warnings`, `cargo test --workspace` (all pass
+**except 11 treasury tests that already fail on `develop`**, listed in the PR:
+`allocate_rejects_leaving_less_than_daily_cap_liquid`, the `settle_market_*`
+group, the realized-PnL group, `creation_rate_limit_blocks_n_plus_one_*`,
+`seed_still_counts_toward_daily_and_market_caps`, `partial_sells_*`,
+`drawdown_breach_*`, `lp_remainder_*`, `third_party_realize_*`; they fail
+identically with market-core native and with freshly rebuilt wasm), `make formal`,
+`python3 model/fpmm_bounds.py --full`, `make coverage`, and the treasury search
+at depth 6. **Not** verified: the committed bindings were not regenerated with the
+pinned Stellar CLI (a different version is installed locally), the vendored wasm
+was not refreshed, no testnet redeploy, and the nightly/coverage/formal GitHub
+workflows were not run on GitHub.
 
 ## Phase 0: recon and safety
 
@@ -141,18 +293,23 @@ anywhere under `oracledesk-stellar/`.
 
 ## Blocked / not attempted
 
-- **Reflector (SEP-40) price-mode resolution on live testnet**: `resolver`'s
-  `PriceThreshold` mode is implemented and unit-tested (with a mock
-  reflector), but no real testnet Reflector contract address was used
-  anywhere — there was no way to look one up and verify it against
-  Reflector's own current docs in this session (no browsing tool was
-  used for this). The demo uses **signer mode** instead, which needs no
-  external oracle. See `docs/wave-issues/05-reflector-feed-discovery.md`.
-- **A real testnet USDC issuer** (e.g. Circle's): not used. `scripts/
-  deploy-testnet.sh` deploys a **self-issued** test "USDC" (a real SEP-41
-  Stellar Asset Contract, 7 decimals, matching the design doc) rather than
-  guessing at a real issuer's address. This is called out as a
-  `TODO(maintainer)` in `scripts/deploy-testnet.sh` and `.env.example`.
+- **Reflector (SEP-40) price-mode resolution on live testnet**: `contracts/test-oracle`
+  is now a workspace member implementing the full SEP-40 read interface with
+  resolution-slot alignment and retention pruning (see `docs/test-oracle.md`).
+  `resolver` price-mode tests execute against the real `test-oracle` contract,
+  `deploy-testnet.sh` deploys `test-oracle` on testnet/local only, and
+  `MODE=price ./scripts/demo.sh` exercises the full commit -> reveal -> aligned
+  `set_price` -> `resolve_price` -> trace flow. Production Reflector testnet
+  feed discovery remains tracked in `docs/wave-issues/05-reflector-feed-discovery.md`.
+- **A real testnet USDC issuer** (Circle's): `scripts/deploy-testnet.sh` now
+  supports `COLLATERAL_MODE=existing` with
+  `COLLATERAL_ASSET=USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`
+  (verified against Circle's official testnet docs — see `docs/collateral.md`),
+  including pre-deploy SAC verification (`decimals == 7`), Horizon issuer flag
+  checks, idempotent G-account trustlines, `deposit`-based treasury funding and
+  `FORCE_REDEPLOY=1` switch protection. Default remains `COLLATERAL_MODE=self-issued`
+  so zero-faucet local/demo runs still work; live Circle faucet `make demo`
+  execution requires interactive faucet funding.
 - **Actually buying a trace through x402** (payment settlement via a real
   facilitator): not attempted. No x402-on-Stellar facilitator URL is known
   or hardcoded anywhere in this repo; finding and verifying one needs
@@ -207,9 +364,11 @@ markers in the files themselves:
 - `CODE_OF_CONDUCT.md` — a direct contact channel alongside GitHub's
   security-advisory reporting path, if wanted.
 - `CONTRIBUTING.md` — an expected PR review turnaround.
-- `scripts/deploy-testnet.sh` / `.env.example` — whether to switch the
-  testnet collateral token from the self-issued test USDC to Circle's real
-  testnet USDC issuer (needs verifying their current testnet address).
+- `scripts/deploy-testnet.sh` / `.env.example` — Circle's official Stellar
+  testnet USDC issuer (`GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`,
+  verified 2026-11-19) is now supported via `COLLATERAL_MODE=existing` (see
+  `docs/collateral.md`); switching the default testnet deployment remains a
+  maintainer decision (requires faucet funding and `FORCE_REDEPLOY=1`).
 - `.env.example` — the x402-on-Stellar facilitator URL to use for real
   payment settlement (none is hardcoded or guessed anywhere in this repo).
 
@@ -223,16 +382,97 @@ markers in the files themselves:
 - **Agent-vs-agent liquidity** is unbounded: nothing stops multiple
   independent agent deployments from trading against the same
   `market-core` markets. The treasury's caps bound one deployment's own
-  risk, not systemic market behavior.
-- **Single admin key per contract**, no multisig/timelock. A compromised
-  admin key has a large blast radius per contract (see
-  `docs/wave-issues/12-architecture-deep-dive-and-threat-model.md`, which
-  proposes writing this up formally — not yet done).
+  risk, not systemic market behavior. `agents/sim` now quantifies this
+  (see `docs/simulation.md`, experiment B): with k identical deployments,
+  capital at risk grows linearly in k while total profit does not.
+- **Unredeemed shares expire after the redemption window.** Each market
+  snapshots a redemption horizon at creation (default 365 days; the admin
+  default is bounded to 180–1825 days). Once `finalized_at + horizon_secs`
+  has passed, anyone can call `finalize_market`, which sweeps the market's
+  **entire** remaining balance — expired user claims, void rounding dust,
+  any unclaimed LP remainder and accrued fees — to the treasury and closes
+  redemption (`redeem`/`claim_pool_remainder` then revert with
+  `RedemptionClosed`). Redeeming before the deadline always pays the exact
+  `settle_value`; expired claims go to the treasury, not the LP. Markets
+  created before this `SettleState` bookkeeping (issue #14) have no deadline
+  and cannot be finalized (`NotSupported`), and stay redeemable through the
+  old paths. A market waiting on a multi-year deadline can be
+  TTL-archived before it is finalized and needs a restore (or the keeper,
+  `docs/wave-issues/14-storage-ttl-keeper.md`) first; the deadline itself is
+  on-chain state, so a late finalization is still exact.
+- **The TWAP ring keeps only the most recent 16 observations.** Each
+  observation is written per trade timestamp, so 16 distinct-timestamp trades
+  supersede the creation point: `observe`/`twap` windows that reach further
+  back than the surviving ring revert with `ObservationTooOld` rather than
+  returning a value. Windows that extend past the newest observation keep
+  averaging the last traded price (the accumulator extends
+  counterfactually), including past `close_time` until a resolver action.
+  `twap` divides with floor rounding; off-chain mirroring code must floor
+  identically. Markets created before the accumulator (issue #11) return
+  `NotSupported` from `observe`/`twap`/`price_cumulative`, and an archived
+  `Oracle`/`Obs` entry needs a restore like any other entry.
+- **Expiry cannot help an oracle the creator controls.** `expire_market`
+  voids unresolvable markets 30 days after close, but a creator who commits
+  to a feed they control can still decide the outcome of a *resolvable*
+  price market; the commitment does not bind oracle identity (ADR 0001,
+  "Liveness fallback").
+- **Admin keys are rotatable and can be a multisig or the governance
+  timelock** (ADR 0007, ADR 0008). Every contract now has
+  `propose_admin`/`accept_admin`/`cancel_admin_transfer` with a seven-day
+  expiry; `new_admin` may be a classic multisig account, a smart-account
+  multisig (`CustomAccountInterface::__check_auth`), or the timelock.
+  `scripts/deploy-testnet.sh` can point the four core contracts at the
+  timelock from birth (`USE_TIMELOCK=1`), and `scripts/wire-timelock.sh`
+  migrates an existing deployment through the two-step handover.
+  - Residual: the deploy still defaults to the deployer EOA as admin
+    (`USE_TIMELOCK=0`), because the timelock makes the deploy script's own
+    admin setup calls wait out the delay and CI cannot fast-forward it.
+    Turning the flag on, or running `wire-timelock.sh`, is the operator's
+    step. See
+    `docs/adr/0006-authenticated-wiring-and-deterministic-deploy.md` for the
+    resolver/treasury wiring handshake.
+- **Resolver/treasury wiring is authenticated** (ADR 0006). `market-core`
+  proposes, the receiving contract proves it is configured for this
+  market-core, and change events are emitted; the old unauthenticated
+  `set_resolver`/`set_treasury` are gone. Deploys are deterministic
+  (`--salt`), and `scripts/migrate-market-core-wiring.sh` upgrades a
+  pre-handshake deployment.
+- **Multi-step flows are atomic through the router** (ADR 0009):
+  `create_and_reveal_{signers,price}`, `reveal_spec`,
+  `trade_and_publish_trace` and `agent_trade_and_publish_trace`, so a market
+  cannot exist without its rule and a trade cannot drop its reasoning trace.
+  Trades use `buy_v2`/`sell_v2` bounds, a typed `TraceAction`, and optional
+  chaining/signature; the treasury path verifies the supplied treasury is
+  wired to the configured market-core. `buy_and_publish_trace` is a deprecated
+  wrapper with a breaking `action: string` → `TraceAction` change (bindings
+  0.2.0). The router's vendored wasm is pinned, but its registry wasm is stale
+  (pre-#53), so dynamic publish calls need a current deployed registry.
+- **Residual admin blast radius.** The treasury's config, price policy and
+  agent registry are timelocked (loosening waits `config_delay`, tightening
+  is immediate), which bounds what a compromised admin can unlock for the
+  *agents*; it does not cover `set_paused`, `set_successor` +
+  `migrate_markets` (which moves positions out of the vault), or any other
+  contract's admin. Under the deferred timelock default (above) that
+  exposure is still live on testnet.
+- **Treasury vault NAV is conservative, not mark-to-market.** Directional
+  exposure in open markets counts as zero, so deposits are slightly cheap
+  and withdrawals slightly expensive while positions are open; positions
+  opened before a lazy migration from the pre-vault layout, or received by
+  a successor treasury via `migrate_markets`, are not in the open-market
+  index and count as zero until redeemed. See
+  `docs/adr/0005-treasury-vault.md` for the residual risks (LP floor moved by
+  rebalancing trades, fees swept just after a deposit).
 - **`treasury`'s per-market cap is cumulative and never decreases** (even
   after `close_trade`) — this is the existing, intentional design (a
   lifetime cap on capital ever committed to one market), documented in
   `contracts/treasury/src/lib.rs`'s comments, but worth stating here since
-  it's easy to misread as a bug.
+  it's easy to misread as a bug. The separate **net** cap
+  (`max_net_exposure`, see `docs/architecture.md` "Caps") is what bounds
+  capital currently deployed; sells and redemptions free it.
+- **Price snapshots must be taken within oracle retention.** `snapshot_price`
+  lets resolution outlive the oracle's bounded history, but only if someone
+  calls it while the `close_time` record is still retained; there is no
+  keeper doing so automatically yet.
 
 ## Reproducing this
 
@@ -243,3 +483,65 @@ make demo             # full create -> trade -> resolve -> trace -> verify loop
 ```
 
 See `README.md` for prerequisites.
+
+## Contributor addendum: interfaces and x402 (#77–#80)
+
+All six contracts now have deterministic WASM-derived interface manifests,
+initial 0.1.0 bindings versions and changelogs. The standalone interface-manifest
+tool classifies semantic changes, flags resolver commitment types, and enforces
+version/changelog policy against the PR base. Golden tests decode committed
+cross-contract WASMs and all six freshly built artifacts. The root CI workflow
+now runs the formerly nested checks and the new interface policy.
+
+x402 multi-network routing and the authorization-only prepare → verify → settle
+→ deliver order are covered with a protocol-faithful recording HTTP facilitator.
+Tests cover both networks/API keys, stock-SDK 402 compatibility, trace failures
+and bounded timeouts, tampered requirements, durable-before-settle failures,
+concurrent duplicates, SQLite and memory ledger contracts, free replay and
+indeterminate settlement. These replace the earlier statement that payment
+ordering depends solely on untested SDK middleware. Real facilitator settlement
+and mainnet payment round-trips remain unverified; tests make no real payments.
+
+The upstream baseline had duplicate treasury error discriminants and stale
+fixtures after merges. Newly introduced conflicting errors were moved to unused
+44–58, preserving committed 1–33 codes. Treasury fixtures now respect market-core's
+100 USDC seed minimum, explicit sell slippage bounds, final settlement before
+PnL realization, and per-invocation event lifetimes; production financial logic
+was not changed by those fixture updates.
+
+The pinned x402 Stellar package declares Node >=22, so CI and the documented
+minimum now use Node 22. An additional isolated Node 20 smoke run passed the
+HTTP/SQLite tests but emitted dependency engine warnings and is not a supported
+runtime target.
+
+## Treasury operating modes (#272)
+
+The treasury's four pause/drawdown booleans are replaced by an explicit state
+machine (`ModeState`, derived `Mode`: `Normal`, `AgentsHalted`, `Paused`,
+`Emergency`, plus the admin-set `Unwinding` from #150) and one gate table (`mode::allowed`), documented cell by cell in
+[ADR 0005](adr/0005-treasury-vault.md). What changed for operators:
+
+- A drawdown halt no longer opens `emergency_withdraw`. That exit needs an
+  explicit `declare_emergency`, which only works from an admin pause.
+- Admin pause and drawdown halt are independent: `unpause()` never clears a
+  halt, `resume_agents()` never clears a pause.
+- `resume_agents()` replaces `acknowledge_drawdown()` (now a no-op) plus the
+  unpause, and requires the window PnL to have recovered.
+- `close_trade` is refused while admin-paused (it is an agent reduction).
+- New events: `ModeChanged`. New views: `mode`, `mode_state`, `allowed`. New
+  errors: `EmergencyMode` (83), `NotRecovered` (84). `set_mode` and
+  `set_paused` stay as compatibility entrypoints over the same state.
+- The mode x entrypoint matrix is an in-crate test (`mode_by_entrypoint_matrix`)
+  that fails when a new entrypoint has no row.
+
+## Contributor addendum: declarative testnet deployer (#128)
+
+Added `scripts/deployer/` and `deployments/testnet.manifest.json` providing
+declarative `plan`, `apply`, `verify`, and `migrate-record` workflows against
+live Stellar testnet state, with atomic v2 record checkpointing (preserving all
+v1 top-level keys for `loadDeployments()`, `seed-market.sh`, and `demo.sh`),
+drift and testnet-reset detection, archived-instance restoration, and a hard
+testnet passphrase interlock. `scripts/deploy-testnet.sh` delegates testnet
+runs to the deployer while keeping `NETWORK=local` intact for local E2E runs.
+Verified locally via `scripts/deployer` unit tests (`plan.test.ts` and
+`record.test.ts`). Live testnet apply was not re-run in this session.

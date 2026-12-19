@@ -9,20 +9,309 @@
  * way regardless of how it was constructed or serialized upstream.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 export type AgentRole = "market-maker" | "trader";
 
+export const NO_MARKET = 18446744073709551615n; // u64::MAX (#55)
+
+export type TraceActionType =
+  | { tag: "CreateMarket"; values?: void }
+  | { tag: "ProposeMarket"; values?: void }
+  | { tag: "Buy"; values?: void }
+  | { tag: "Sell"; values?: void }
+  | { tag: "Skip"; values?: void }
+  | { tag: "Redeem"; values?: void }
+  | { tag: "ClaimRemainder"; values?: void }
+  | { tag: "Resolve"; values?: void }
+  | { tag: "Other"; values: readonly [string] };
+
+export type TraceActionString =
+  | "create_market"
+  | "propose_market"
+  | "buy"
+  | "sell"
+  | "skip"
+  | "redeem"
+  | "claim_remainder"
+  | "resolve"
+  | `other:${string}`
+  | (string & {});
+
+export function toTraceAction(action: string): TraceActionType {
+  switch (action) {
+    case "create_market":
+      return { tag: "CreateMarket" };
+    case "propose_market":
+      return { tag: "ProposeMarket" };
+    case "buy":
+      return { tag: "Buy" };
+    case "sell":
+      return { tag: "Sell" };
+    case "skip":
+      return { tag: "Skip" };
+    case "redeem":
+      return { tag: "Redeem" };
+    case "claim_remainder":
+      return { tag: "ClaimRemainder" };
+    case "resolve":
+      return { tag: "Resolve" };
+    default:
+      if (action.startsWith("other:")) {
+        return { tag: "Other", values: [action.slice(6)] };
+      }
+      return { tag: "Other", values: [action] };
+  }
+}
+
+export function fromTraceAction(action: TraceActionType): TraceActionString {
+  switch (action.tag) {
+    case "CreateMarket":
+      return "create_market";
+    case "ProposeMarket":
+      return "propose_market";
+    case "Buy":
+      return "buy";
+    case "Sell":
+      return "sell";
+    case "Skip":
+      return "skip";
+    case "Redeem":
+      return "redeem";
+    case "ClaimRemainder":
+      return "claim_remainder";
+    case "Resolve":
+      return "resolve";
+    case "Other":
+      return `other:${action.values[0]}` as TraceActionString;
+  }
+}
+
+// ── #322 action/state validation ──────────────────────────────────────────
+
+/** Default post-close grace the registry applies to Buy/Sell traces. */
+export const DEFAULT_ACTION_GRACE_SECS = 3_600n;
+
+/**
+ * Registry errors that mean the trace can never be accepted as recorded
+ * (retrying the same trace is pointless). Mirrors the registry `Error` enum.
+ */
+export const TERMINAL_TRACE_ERRORS = {
+  3004: "AgentNotRegistered",
+  3006: "EmptyAction",
+  3007: "EmptyCid",
+  3016: "UnknownMarket",
+  3017: "MarketRequired",
+  3018: "ProposalMustUseNoMarket",
+  3019: "UseCanonicalAction",
+  3028: "AgentNotActive",
+  3029: "ActionTooLong",
+  3030: "CidTooLong",
+  3050: "MarketClosed",
+  3051: "MarketNotFinal",
+  3052: "NotMarketCreator",
+  3053: "NotResolutionSigner",
+  3054: "MarketNotClosed",
+  3055: "UnknownOtherAction",
+} as const;
+
+/** Terminal errors that mean the *agent* itself is unusable, not just this trace. */
+export const AGENT_LEVEL_TRACE_ERRORS: ReadonlySet<TraceRejection> = new Set(["AgentNotRegistered", "AgentNotActive"]);
+
+export type TraceRejection = (typeof TERMINAL_TRACE_ERRORS)[keyof typeof TERMINAL_TRACE_ERRORS];
+
+/** The registry error a failed publish carries, when it is terminal. */
+export function terminalTraceError(err: unknown): TraceRejection | undefined {
+  return registryErrorName(err, TERMINAL_TRACE_ERRORS);
+}
+
+/** The first `table` entry whose code or name appears in `err`. */
+export function registryErrorName<N extends string>(err: unknown, table: Record<number, N>): N | undefined {
+  const text = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
+  for (const [code, name] of Object.entries(table) as [string, N][]) {
+    if (new RegExp(`Error\\(Contract, #${code}\\)|#${code}\\b|\\b${name}\\b`).test(text)) {
+      return name;
+    }
+  }
+  return undefined;
+}
+
+/** What the runtime knows about a market when it validates a trace. */
+export interface MarketStateView {
+  status: "Open" | "Resolved" | "Void";
+  closeTime: bigint;
+  creator?: string;
+}
+
+export type ActionStateResult =
+  | { ok: true; late: boolean }
+  | { ok: false; error: TraceRejection };
+
+/**
+ * Off-chain mirror of the registry's `validate_action_state` table, so the
+ * runtime refuses to queue a trace the registry would reject. Signer
+ * membership for `resolve`, the consumer check for `create_market` and the
+ * `other:` allow-list need chain reads and are left to the registry; pass
+ * `agent`/`consumers` to also check the creator rule.
+ *
+ * | action | requirement |
+ * | --- | --- |
+ * | propose_market | NO_MARKET |
+ * | create_market | creator is the agent or a registered consumer, now <= close |
+ * | buy / sell | Open and now < close + grace (late when now >= close) |
+ * | skip | any state |
+ * | redeem / claim_remainder | not Open |
+ * | resolve | now >= close |
+ */
+export function validateActionState(
+  action: TraceActionString,
+  marketId: bigint,
+  market: MarketStateView | undefined,
+  now: bigint,
+  graceSecs: bigint = DEFAULT_ACTION_GRACE_SECS,
+  opts: { agent?: string; consumers?: readonly string[] } = {},
+): ActionStateResult {
+  const isOther = action.startsWith("other:");
+  if (marketId === NO_MARKET) {
+    return action === "propose_market" || isOther
+      ? { ok: true, late: false }
+      : { ok: false, error: "MarketRequired" };
+  }
+  if (action === "propose_market") return { ok: false, error: "ProposalMustUseNoMarket" };
+  if (!market) return { ok: false, error: "UnknownMarket" };
+  const open = market.status === "Open";
+  switch (action) {
+    case "create_market": {
+      const { agent, consumers } = opts;
+      if (agent && market.creator && market.creator !== agent && !(consumers ?? []).includes(market.creator)) {
+        return { ok: false, error: "NotMarketCreator" };
+      }
+      return now > market.closeTime ? { ok: false, error: "MarketClosed" } : { ok: true, late: false };
+    }
+    case "buy":
+    case "sell":
+      if (!open || now >= market.closeTime + graceSecs) return { ok: false, error: "MarketClosed" };
+      return { ok: true, late: now >= market.closeTime };
+    case "redeem":
+    case "claim_remainder":
+      return open ? { ok: false, error: "MarketNotFinal" } : { ok: true, late: false };
+    case "resolve":
+      return now < market.closeTime ? { ok: false, error: "MarketNotClosed" } : { ok: true, late: false };
+    default:
+      return { ok: true, late: false };
+  }
+}
+
+/** @deprecated Use ReasoningTraceV2 for new traces. V1 traces have no schemaVersion. */
 export interface ReasoningTrace {
   agent: AgentRole;
   marketId: number | null; // null for a not-yet-created market (agent proposals)
-  action: string;
+  action: TraceActionString;
   reasoning: string;
   /** Whatever signals/estimates informed the decision — kept as plain
    * JSON-serializable data so it survives the canonicalization below. */
   inputs: Record<string, unknown>;
   timestamp: number; // unix seconds
 }
+
+// ─── V2 trace types ───────────────────────────────────────────────────────────
+
+/**
+ * V2 traces carry schemaVersion: 2, use string-encoded u64 marketId to avoid
+ * JS number precision loss, and require action-specific inputs validated against
+ * trace.schema.json before the trace is hashed. canonicalize is unchanged, so
+ * existing v1 hashes remain valid.
+ */
+
+export type TraceActionV2 =
+  | "buy"
+  | "sell"
+  | "create_market"
+  | "inventory_rebalance"
+  | "risk_reject"
+  | "skip"
+  | "redeem"
+  | "claim_remainder"
+  | "resolve";
+
+export interface FairValueEstimate {
+  bps: number;
+  source: string;
+  observedAt: number;
+  /**
+   * #331: every input of a model-based estimate (e.g. the volatility
+   * model's `PriceModel`), so `replayFairValue` can recompute `bps`.
+   */
+  model?: Record<string, unknown>;
+}
+
+export interface TradeContracts {
+  marketCore: string;
+  treasury: string;
+}
+
+export interface BuyInputs {
+  marketId: string;
+  ledgerSequence: number;
+  ledgerCloseTime: number;
+  reserveYes: string;
+  reserveNo: string;
+  feeBps: number;
+  /** floor(reserveNo * 10000 / (reserveYes + reserveNo)) — must match reserves */
+  priceYesBps: number;
+  fairValue: FairValueEstimate;
+  order: { outcome: "yes" | "no"; collateralIn: string; minSharesOut: string };
+  contracts: TradeContracts;
+  extensions?: Record<string, unknown>;
+}
+
+export interface SellInputs {
+  marketId: string;
+  ledgerSequence: number;
+  ledgerCloseTime: number;
+  reserveYes: string;
+  reserveNo: string;
+  feeBps: number;
+  priceYesBps: number;
+  fairValue: FairValueEstimate;
+  order: { outcome: "yes" | "no"; sharesIn: string; minCollateralOut: string };
+  contracts: TradeContracts;
+  extensions?: Record<string, unknown>;
+}
+
+export interface CreateMarketInputs {
+  questionHash: string;
+  resolutionCommitment: string;
+  initialYesBps: number;
+  seedAmount: string;
+  closeTime: number;
+  category: string;
+  extensions?: Record<string, unknown>;
+}
+
+export interface InventoryRebalanceInputs {
+  marketId: string;
+  ledgerSequence: number;
+  currentExposure: { yes: string; no: string };
+  targetExposure: { yes: string; no: string };
+  action: "buy_yes" | "buy_no" | "sell_yes" | "sell_no" | "none";
+  extensions?: Record<string, unknown>;
+}
+
+export interface RiskRejectInputs {
+  marketId: string;
+  reason: string;
+  checkedAt?: number;
+  extensions?: Record<string, unknown>;
+}
+
+export type ReasoningTraceV2 =
+  | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: "buy"; reasoning: string; inputs: BuyInputs; timestamp: number }
+  | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: "sell"; reasoning: string; inputs: SellInputs; timestamp: number }
+  | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: "create_market"; reasoning: string; inputs: CreateMarketInputs; timestamp: number }
+  | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: "inventory_rebalance"; reasoning: string; inputs: InventoryRebalanceInputs; timestamp: number }
+  | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: "risk_reject"; reasoning: string; inputs: RiskRejectInputs; timestamp: number }
+  | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: Exclude<TraceActionV2, "buy" | "sell" | "create_market" | "inventory_rebalance" | "risk_reject">; reasoning: string; inputs: Record<string, unknown>; timestamp: number };
 
 /**
  * Deterministic JSON encoding: object keys sorted recursively, no
@@ -66,6 +355,57 @@ export function buildTrace(input: Omit<ReasoningTrace, "timestamp"> & { timestam
   return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
 }
 
+export interface BuiltTraceV2 {
+  trace: ReasoningTraceV2;
+  json: string;
+  hash: string;
+}
+
+/**
+ * Build and hash a v2 trace. Injects schemaVersion: 2 and timestamp, then
+ * canonicalizes with the same unchanged canonicalize function so v2 hashes use
+ * the same algorithm as v1.
+ *
+ * Cross-field semantic checks are applied before hashing:
+ *   - buy/sell: priceYesBps must equal floor(reserveNo*10000/(reserveYes+reserveNo))
+ *   - buy/sell: marketId in inputs must match the trace-level marketId
+ *
+ * Throws if either check fails, so an invalid trace is never hashed.
+ */
+export function buildTraceV2(
+  input: Omit<ReasoningTraceV2, "timestamp" | "schemaVersion"> & { timestamp?: number }
+): BuiltTraceV2 {
+  const trace = {
+    ...input,
+    schemaVersion: 2 as const,
+    timestamp: input.timestamp ?? Math.floor(Date.now() / 1000),
+  } as ReasoningTraceV2;
+
+  // Cross-field checks for trade actions
+  if (trace.action === "buy" || trace.action === "sell") {
+    const inp = trace.inputs as BuyInputs | SellInputs;
+    const reserveYes = BigInt(inp.reserveYes);
+    const reserveNo = BigInt(inp.reserveNo);
+    const total = reserveYes + reserveNo;
+    if (total > 0n) {
+      const expectedPriceYesBps = Number((reserveNo * 10000n) / total);
+      if (inp.priceYesBps !== expectedPriceYesBps) {
+        throw new Error(
+          `priceYesBps mismatch: trace has ${inp.priceYesBps}, reserves imply ${expectedPriceYesBps}`
+        );
+      }
+    }
+    if (trace.marketId !== null && inp.marketId !== trace.marketId) {
+      throw new Error(
+        `marketId mismatch: trace-level ${trace.marketId}, inputs.marketId ${inp.marketId}`
+      );
+    }
+  }
+
+  const json = canonicalize(trace);
+  return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
+}
+
 /**
  * Where a built trace's JSON is persisted before its CID goes on-chain.
  * `LocalTraceStore` is the dry-run/dev default (writes under a local
@@ -90,3 +430,133 @@ export class LocalTraceStore implements TraceStore {
     return { cid: `local://${path}` };
   }
 }
+
+// ─── Commit-reveal (#51) ─────────────────────────────────────────────────────
+
+/**
+ * Domain tag for trace commitments. Must match `COMMIT_DOMAIN_TAG` in
+ * contracts/reasoning-registry/src/lib.rs byte-for-byte; the shared golden
+ * vector in trace.test.ts and the Rust tests keeps the two from drifting.
+ */
+export const COMMIT_DOMAIN_TAG = "oracledesk.trace.commit.v1";
+
+function hex32(value: string, name: string): Buffer {
+  const normalized = value.toLowerCase().replace(/^0x/, "");
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error(`${name} must be 32 bytes of hex`);
+  }
+  return Buffer.from(normalized, "hex");
+}
+
+/**
+ * Commitment the agent records before acting:
+ * `sha256(COMMIT_DOMAIN_TAG || trace_hash || salt)`, as lowercase hex. It
+ * fixes the trace content without revealing it until `reveal_trace`.
+ */
+export function commitmentFor(hashHex: string, saltHex: string): string {
+  return createHash("sha256")
+    .update(Buffer.from(COMMIT_DOMAIN_TAG, "utf8"))
+    .update(hex32(hashHex, "trace hash"))
+    .update(hex32(saltHex, "salt"))
+    .digest("hex");
+}
+
+/**
+ * A fresh 32-byte random salt (hex). It must be random and full-length: a
+ * short or predictable salt lets anyone brute-force the trace hash from
+ * known trace templates. Keep it — losing it makes the reveal impossible.
+ */
+export function newSalt(): string {
+  return randomBytes(32).toString("hex");
+}
+
+export const DECISION_DOMAIN = "oracledesk.decision.v1";
+
+export type DecisionAction = "buy" | "sell" | "create_market";
+
+export interface DecisionHashArgs {
+  marketId: bigint;
+  action: DecisionAction;
+  outcomeTag?: number;
+  amount: bigint;
+  bound: bigint;
+  limitPriceBps: number;
+  deadline: bigint;
+}
+
+function u64be(value: bigint): Buffer {
+  if (value < 0n || value > 0xffff_ffff_ffff_ffffn) throw new Error("u64 out of range");
+  const out = Buffer.alloc(8);
+  out.writeBigUInt64BE(value);
+  return out;
+}
+
+function u32be(value: number): Buffer {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw new Error("u32 out of range");
+  const out = Buffer.alloc(4);
+  out.writeUInt32BE(value);
+  return out;
+}
+
+function i128be(value: bigint): Buffer {
+  const max = (1n << 128n) - 1n;
+  if (value < -(1n << 127n) || value > max) throw new Error("i128 out of range");
+  const unsigned = value < 0n ? value + (1n << 128n) : value;
+  const out = Buffer.alloc(16);
+  out.writeBigUInt64BE(unsigned >> 64n, 0);
+  out.writeBigUInt64BE(unsigned & 0xffff_ffff_ffff_ffffn, 8);
+  return out;
+}
+
+export function decisionHash(args: DecisionHashArgs): string {
+  const actionTags: Record<DecisionAction, number> = { buy: 2, sell: 3, create_market: 4 };
+  return createHash("sha256")
+    .update(Buffer.from(DECISION_DOMAIN, "utf8"))
+    .update(u64be(args.marketId))
+    .update(u32be(actionTags[args.action]))
+    .update(u32be(args.outcomeTag ?? 0))
+    .update(i128be(args.amount))
+    .update(i128be(args.bound))
+    .update(u32be(args.limitPriceBps))
+    .update(u64be(args.deadline))
+    .digest("hex");
+}
+
+export function decisionHashBuy(args: {
+  marketId: bigint;
+  outcome: "Yes" | "No";
+  collateralIn: bigint;
+  minSharesOut: bigint;
+  limitPriceBps: number;
+  deadline: bigint;
+}): string {
+  return decisionHash({
+    marketId: args.marketId,
+    action: "buy",
+    outcomeTag: args.outcome === "Yes" ? 0 : 1,
+    amount: args.collateralIn,
+    bound: args.minSharesOut,
+    limitPriceBps: args.limitPriceBps,
+    deadline: args.deadline,
+  });
+}
+
+export function decisionHashSell(args: {
+  marketId: bigint;
+  outcome: "Yes" | "No";
+  collateralOut: bigint;
+  maxSharesIn: bigint;
+  limitPriceBps: number;
+  deadline: bigint;
+}): string {
+  return decisionHash({
+    marketId: args.marketId,
+    action: "sell",
+    outcomeTag: args.outcome === "Yes" ? 0 : 1,
+    amount: args.collateralOut,
+    bound: args.maxSharesIn,
+    limitPriceBps: args.limitPriceBps,
+    deadline: args.deadline,
+  });
+}
+
