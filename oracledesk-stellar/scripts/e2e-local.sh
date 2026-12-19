@@ -172,6 +172,85 @@ echo "$BODY" | jq -e --arg h "$TRACE_HASH" '.traceHash == $h' >/dev/null \
   || fail "x402 traceHash mismatch (expected $TRACE_HASH): $BODY"
 pass "x402 registry fetch + trace hash ($TRACE_ID)"
 
+# --- 6b. x402 paid flow over stellar:local (#481) ----------------------------
+log "x402 paid flow (stellar:local)"
+X402_PAID_PORT=${X402_PAID_PORT:-3002}
+FACILITATOR_PORT=${FACILITATOR_PORT:-4021}
+USDC=$(jq -r .contracts.usdc "$DEPLOYMENTS")
+[ -n "$USDC" ] && [ "$USDC" != "null" ] || fail "missing contracts.usdc in $DEPLOYMENTS"
+
+X402_SERVER_KEY=${IDENTITY_PREFIX}-x402-server
+BUYER_KEY=${IDENTITY_PREFIX}-x402-buyer
+for k in "$X402_SERVER_KEY" "$BUYER_KEY"; do
+  stellar keys generate "$k" --network local --fund >/dev/null 2>&1 || true
+done
+X402_SERVER_ADDR=$(stellar keys address "$X402_SERVER_KEY")
+BUYER_ADDR=$(stellar keys address "$BUYER_KEY")
+# 2 USDC (7-decimal stroops) is plenty for the 0.01 trace price.
+stellar contract invoke --id "$USDC" --source-account "$DEPLOYER_KEY" \
+  --network local -- mint --to "$BUYER_ADDR" --amount 20000000 >/dev/null
+
+DEPLOYER_SECRET=$(stellar keys secret "$DEPLOYER_KEY" | grep -o 'S[A-Z2-7]\{50,\}' | head -1)
+(
+  cd x402
+  LOCAL_FACILITATOR_SECRET="$DEPLOYER_SECRET" \
+  STELLAR_LOCAL_RPC_URL="$RPC_URL" \
+  npx tsx test/local-facilitator.ts --port "$FACILITATOR_PORT" \
+    >/tmp/oracledesk-facilitator.log 2>&1
+) &
+FACILITATOR_PID=$!
+(
+  cd x402
+  REASONING_REGISTRY_CONTRACT_ID="$REGISTRY" \
+  STELLAR_RPC_URL="$RPC_URL" \
+  STELLAR_NETWORK_PASSPHRASE="$PASSPHRASE" \
+  IPFS_GATEWAY_URL="http://127.0.0.1:$TRACE_PORT" \
+  X402_LOCAL_NETWORK=1 \
+  LOCAL_SERVER_STELLAR_ADDRESS="$X402_SERVER_ADDR" \
+  LOCAL_FACILITATOR_URL="http://127.0.0.1:$FACILITATOR_PORT" \
+  X402_PRICE_ASSET="$USDC" \
+  X402_ADMIN_TOKEN="e2e-admin-token" \
+  X402_REFUNDS_ENABLED=1 \
+  X402_REFUND_SECRET="$DEPLOYER_SECRET" \
+  X402_REFUND_SWEEP_MS=2000 \
+  X402_REFUND_AUTO_APPROVE_MAX=100000000 \
+  PORT="$X402_PAID_PORT" \
+  npm start >/tmp/oracledesk-x402-paid.log 2>&1
+) &
+X402_PAID_PID=$!
+trap 'kill $TRACE_PID $X402_PID $FACILITATOR_PID $X402_PAID_PID >/dev/null 2>&1 || true; cleanup' EXIT
+for _ in $(seq 1 60); do
+  curl -sf "http://127.0.0.1:$FACILITATOR_PORT/supported" >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -sf "http://127.0.0.1:$FACILITATOR_PORT/supported" >/dev/null \
+  || { cat /tmp/oracledesk-facilitator.log >&2; fail "local facilitator did not start"; }
+for _ in $(seq 1 60); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$X402_PAID_PORT/traces/$TRACE_ID" || true)
+  [ "$code" = "402" ] && break
+  sleep 1
+done
+[ "$code" = "402" ] || { cat /tmp/oracledesk-x402-paid.log >&2; fail "paid x402 server did not challenge (got $code)"; }
+
+BUY_RESULT=$(X402_ADMIN_TOKEN="e2e-admin-token" npx tsx scripts/e2e/x402-buy.ts \
+  --url "http://127.0.0.1:$X402_PAID_PORT" \
+  --trace "$TRACE_ID" \
+  --buyer "$BUYER_KEY" \
+  --usdc "$USDC" \
+  --rpc "$RPC_URL" \
+  --refund) || { cat /tmp/oracledesk-x402-paid.log >&2; fail "x402 paid flow failed"; }
+echo "$BUY_RESULT" | jq .
+echo "$BUY_RESULT" | jq -e --arg h "$TRACE_HASH" '.traceHash == $h' >/dev/null \
+  || fail "paid trace hash mismatch: $BUY_RESULT"
+echo "$BUY_RESULT" | jq -e '.settlementTx != null and (.buyerDelta | tonumber) < 0 and (.payToDelta | tonumber) > 0' >/dev/null \
+  || fail "payment did not move funds: $BUY_RESULT"
+echo "$BUY_RESULT" | jq -e '.refund.state == "refunded" and .refund.refundTx != null' >/dev/null \
+  || fail "refund did not complete: $BUY_RESULT"
+CALLS=$(curl -sf "http://127.0.0.1:$FACILITATOR_PORT/calls")
+echo "$CALLS" | jq -e '[.calls[] | select(.kind == "settle")] | length == 1' >/dev/null \
+  || fail "expected exactly one settlement: $CALLS"
+pass "x402 paid flow + receipt + refund ($TRACE_ID)"
+
 IFS=',' read -ra STAGE_LIST <<<"$STAGES"
 for stage in "${STAGE_LIST[@]}"; do
   stage="$(echo "$stage" | xargs)"

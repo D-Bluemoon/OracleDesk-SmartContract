@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "node --test test/plan.test.ts test/record.test.ts",
+    "test": "node --test test/plan.test.ts test/record.test.ts test/spec.test.ts test/graph.test.ts",
     "plan": "tsx src/cli.ts plan",
     "apply": "tsx src/cli.ts apply",
     "verify": "tsx src/cli.ts verify",

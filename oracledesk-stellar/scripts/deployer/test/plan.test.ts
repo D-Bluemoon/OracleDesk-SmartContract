@@ -12,6 +12,7 @@ const MC = "CMARKETCORE000000000000000000000000000000000000000000002";
 const RESOLVER = "CRESOLVER00000000000000000000000000000000000000000000003";
 const TREASURY = "CTREASURY00000000000000000000000000000000000000000000004";
 const REGISTRY = "CREGISTRY00000000000000000000000000000000000000000000005";
+const TIMELOCK = "CTIMELOCK0000000000000000000000000000000000000000000006";
 
 const MANIFEST: DeploymentManifest = parseManifest({
   network: "testnet",
@@ -42,6 +43,15 @@ const MANIFEST: DeploymentManifest = parseManifest({
       wasm: "target/wasm32v1-none/release/reasoning_registry.wasm",
       args: { admin: "${identities.deployer}" },
     },
+    timelock: {
+      wasm: "target/wasm32v1-none/release/timelock.wasm",
+      args: {
+        admin: "${identities.deployer}",
+        default_delay: "86400",
+        min_delay: "60",
+        max_delay: "2592000",
+      },
+    },
   },
   wiring: {
     market_core: {
@@ -54,6 +64,72 @@ const MANIFEST: DeploymentManifest = parseManifest({
   registry: { agents: ["${identities.agent}"] },
   funding: { treasury_min_balance: "10000000000000" },
 });
+
+const HANDOVER_MANIFEST: DeploymentManifest = parseManifest({
+  network: "testnet",
+  identities: { deployer: "oracledesk-deployer", agent: "oracledesk-agent" },
+  collateral: { kind: "self-issued", code: "USDC" },
+  admin: { handover: true, to: "${contracts.timelock}" },
+  contracts: {
+    market_core: {
+      wasm: "target/wasm32v1-none/release/market_core.wasm",
+      args: { admin: "${identities.deployer}", collateral: "${contracts.usdc}", default_fee_bps: 100 },
+    },
+    resolver: {
+      wasm: "target/wasm32v1-none/release/resolver.wasm",
+      args: { admin: "${identities.deployer}", market_core: "${contracts.market_core}" },
+    },
+    treasury: {
+      wasm: "target/wasm32v1-none/release/treasury.wasm",
+      args: {
+        admin: "${identities.deployer}",
+        agent: "${identities.agent}",
+        collateral: "${contracts.usdc}",
+        market_core: "${contracts.market_core}",
+        max_trade: "2000000000",
+        max_market: "5000000000",
+        max_daily: "10000000000",
+      },
+    },
+    reasoning_registry: {
+      wasm: "target/wasm32v1-none/release/reasoning_registry.wasm",
+      args: { admin: "${identities.deployer}" },
+    },
+    timelock: {
+      wasm: "target/wasm32v1-none/release/timelock.wasm",
+      args: {
+        admin: "${identities.deployer}",
+        default_delay: "86400",
+        min_delay: "60",
+        max_delay: "2592000",
+      },
+    },
+  },
+  wiring: {
+    market_core: {
+      resolver: "${contracts.resolver}",
+      treasury: "${contracts.treasury}",
+      default_fee_bps: 100,
+      paused: false,
+    },
+  },
+  registry: { agents: ["${identities.agent}"] },
+  funding: { treasury_min_balance: "10000000000000" },
+});
+
+/** Healthy state where only market_core still has the deployer as admin. */
+function handoverState(overrides: Partial<LiveChainState> = {}): LiveChainState {
+  return healthyState({
+    resolverInstance: { admin: TIMELOCK, market_core: MC },
+    admins: {
+      reasoning_registry: { admin: TIMELOCK },
+      resolver: { admin: TIMELOCK },
+      timelock: { admin: DEPLOYER },
+      treasury: { admin: DEPLOYER },
+    },
+    ...overrides,
+  });
+}
 
 function healthyState(overrides: Partial<LiveChainState> = {}): LiveChainState {
   return {
@@ -68,12 +144,14 @@ function healthyState(overrides: Partial<LiveChainState> = {}): LiveChainState {
       resolver: { id: RESOLVER, status: "present", wasmHash: "bbbb" },
       treasury: { id: TREASURY, status: "present", wasmHash: "cccc" },
       reasoning_registry: { id: REGISTRY, status: "present", wasmHash: "dddd" },
+      timelock: { id: TIMELOCK, status: "present", wasmHash: "eeee" },
     },
     localWasmHashes: {
       market_core: "aaaa",
       resolver: "bbbb",
       treasury: "cccc",
       reasoning_registry: "dddd",
+      timelock: "eeee",
     },
     marketCoreConfig: {
       admin: DEPLOYER,
@@ -235,5 +313,69 @@ describe("deployer planner", () => {
     const plan = computePlan(MANIFEST, state);
     assert.ok(plan.steps.some((s) => s.kind === "restore" && s.id === "restore-market_core"));
     assert.ok(!plan.steps.some((s) => s.id === "deploy-market_core"));
+  });
+});
+
+describe("admin handover to timelock (#477)", () => {
+  it("fresh handover plans schedule then propose", () => {
+    const plan = computePlan(HANDOVER_MANIFEST, handoverState());
+    assert.equal(plan.blocked, false);
+    const ids = plan.steps.map((s) => s.id);
+    assert.ok(ids.includes("schedule-accept-market_core"));
+    assert.ok(ids.includes("propose-admin-market_core"));
+    // The propose step must come after the schedule step.
+    assert.ok(ids.indexOf("schedule-accept-market_core") < ids.indexOf("propose-admin-market_core"));
+    // Treasury has no admin handover entrypoint on this build.
+    const treasuryStep = plan.steps.find((s) => s.id === "manual-handover-treasury");
+    assert.ok(treasuryStep);
+    assert.equal(treasuryStep.kind, "manual");
+    assert.match(treasuryStep.reason, /no admin handover entrypoint/);
+  });
+
+  it("pending handover within the delay emits a manual wait step", () => {
+    const now = 1_800_000_000;
+    const plan = computePlan(
+      HANDOVER_MANIFEST,
+      handoverState({
+        nowUnix: now,
+        handover: { market_core: { opId: "42", eta: now + 3600, proposed: true } },
+      })
+    );
+    const ids = plan.steps.map((s) => s.id);
+    assert.ok(ids.includes("manual-handover-market_core"));
+    assert.ok(!ids.includes("execute-accept-market_core"));
+  });
+
+  it("handover past eta emits re-propose and execute", () => {
+    const now = 1_800_000_000;
+    const plan = computePlan(
+      HANDOVER_MANIFEST,
+      handoverState({
+        nowUnix: now,
+        handover: { market_core: { opId: "42", eta: now - 10, proposed: true } },
+      })
+    );
+    const ids = plan.steps.map((s) => s.id);
+    assert.ok(ids.includes("propose-admin-market_core"));
+    assert.ok(ids.includes("execute-accept-market_core"));
+    const exec = plan.steps.find((s) => s.id === "execute-accept-market_core")!;
+    assert.equal(exec.details?.["opId"], "42");
+  });
+
+  it("contracts already administered by the timelock are skipped", () => {
+    const plan = computePlan(
+      HANDOVER_MANIFEST,
+      handoverState({
+        marketCoreConfig: {
+          admin: TIMELOCK,
+          collateral: USDC,
+          treasury: TREASURY,
+          resolver: RESOLVER,
+          default_fee_bps: 100,
+          paused: false,
+        },
+      })
+    );
+    assert.ok(!plan.steps.some((s) => s.id.startsWith("schedule-accept") || s.id.startsWith("propose-admin")));
   });
 });

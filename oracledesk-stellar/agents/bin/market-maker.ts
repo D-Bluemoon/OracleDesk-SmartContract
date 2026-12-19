@@ -34,7 +34,7 @@ async function main() {
   const runtime = new Runtime({
     tasks: [makerTask(makerDeps(cfg, adapter, cfg.deployments), { intervalMs: 0 })],
     state: await createStateStore(cfg.mode, cfg.env, cfg.deployments.contracts.treasury),
-    lease: createLease(cfg.env),
+    lease: createLease(cfg.env, cfg.agentAddress),
     ...runtimeOptions(cfg.env),
   });
   await runtime.runOnce();

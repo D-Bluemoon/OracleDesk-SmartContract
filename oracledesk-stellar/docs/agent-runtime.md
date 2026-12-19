@@ -53,8 +53,10 @@ npm run agentd -- rearm --operator alice
 `kill` writes an fsynced marker file (`AGENT_KILL_FILE`, default
 `.agent-state/KILLED`) and signals the PID recorded in `.agent-state/agent.lock`
 with `SIGUSR2`. The daemon also polls the marker every second. Valid reasons are
-`operator`, `risk`, `errors` and `drawdown`. A killed daemon exits **3** and
+`operator`, `risk`, `errors`, `drawdown` and `external` (a Backend
+`agent_controls` pause, see below). A killed daemon exits **3** and
 will not start tasks again until an operator explicitly runs `rearm`.
+`rearm` refuses while the external source still reports a pause.
 
 The default task set includes a 30-second `guard` task that calls
 `drawdown_status()` and trips on `tripped`. The trader calls
@@ -132,7 +134,10 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `AGENT_MODE` | `dry-run` | `dry-run` or `live`; anything else exits 2 |
 | `AGENT_STATE_PATH` | `./.agent-state/state.json` | state file; the lock defaults to `agent.lock` beside it |
 | `AGENT_LEASE_PATH` | (beside the state) | lock file path |
-| `AGENT_LEASE` | | `none` disables the lease; only use it when exclusivity is guaranteed elsewhere |
+| `AGENT_LEASE` | | `none` disables the lease; only use it when exclusivity is guaranteed elsewhere. `pg` keys the row `treasury-agent:<agent address>` (#487) |
+| `AGENT_OWNERSHIP` | `exclusive` | `exclusive` refuses live startup as an address in `deployments.backend_agents`; `shared-db` coordinates through the shared Postgres (see [Ownership and external pause](#ownership-and-external-pause-487)) |
+| `AGENT_CONTROLS_PG_URL` | | Backend database holding `agent_controls`; required by `shared-db`, optional pause channel otherwise |
+| `AGENT_CONTROLS_POLL_MS` | 5000 | minimum interval between `agent_controls` reads |
 | `LEASE_TTL_MS` / `LEASE_HEARTBEAT_MS` | 60000 / 10000 | staleness threshold / heartbeat period |
 | `MAKER_INTERVAL_MS` / `MAKER_JITTER_MS` | 300000 / 15000 | maker schedule |
 | `TRADER_INTERVAL_MS` / `TRADER_JITTER_MS` | 60000 / 5000 | trader schedule |
@@ -421,6 +426,36 @@ would have used.
 chained or not. In chained mode the trader's buy traces are chained and signed
 like any other, and the decision hash stays in local state.
 
+## Pending-trace isolation (#482)
+
+In `legacy` mode `publishPendingTraces` never lets one stuck trace block the
+others: it returns a `{ published, failed, dead, deferred }` report instead of
+throwing, and each trace is handled independently.
+
+- **Terminal errors** (`TERMINAL_TRACE_ERRORS`: `UnknownMarket`,
+  `MarketClosed`, `CidTooLong`, `AgentNotActive`, …) mark the trace
+  `rejected`; it is never retried. `AgentNotRegistered`/`AgentNotActive` also
+  log `TRACE_AGENT_INACTIVE` at error, since every trace will fail the same
+  way until the agent is fixed on-chain.
+- **Transient errors** increment `attempts`, set `nextAttemptAt` to
+  `now + min(TRACE_BACKOFF_BASE_MS * 2^(attempts-1), TRACE_BACKOFF_MAX_MS)`
+  (defaults 30 s / 1 h) and are skipped until then. `TRACE_MAX_ATTEMPTS`
+  (default 8) transient failures move the trace to `dead` with `lastError`
+  logged as `TRACE_DEAD` at error.
+- **Ambiguous failures.** A failure that was not a `NotSubmittedError` may
+  have reached the network; before re-sending, the publisher calls
+  `findTraceByHash` and marks the trace published (recovering the `traceId`
+  decision traces need) when the registry already holds it.
+- **`only`.** The trader and watcher publish their own trace with
+  `{ only: key }`, which bypasses backoff and publishes just that trace, so
+  trace-before-trade stays strict for the action at hand while unrelated
+  stuck traces wait for their backoff. In `chained` mode `only` is ignored:
+  strict enqueue order is a chain invariant.
+- **`agentd traces`.** Lists `dead` and `rejected` traces (key, action,
+  attempts, lastError/rejection). `agentd traces --requeue <key>` resets one
+  to `pending` with `attempts: 0`. The command reads the treasury scope from
+  the deployment record, so it works while the daemon is down.
+
 **Audit.** This walks an agent's chain from genesis and checks every link and
 signature locally. It exits 1 if a link is broken, a signature is invalid or a
 trace is unsigned:
@@ -559,6 +594,35 @@ transaction journal records both hashes plus the offered and charged fees;
 `onFeeCharged` receives the same report for metrics. `txINSUFFICIENT_FEE`,
 `txFEE_BUMP_INNER_FAILED` and `ResourceLimitExceeded` are classified as
 retriable fee errors, while `txBAD_AUTH` and `txBAD_SEQ` remain terminal.
+
+## Ownership and external pause (#487)
+
+The Backend service can own treasury agent addresses listed in
+`deployments.backend_agents`. Coordination has two modes
+(`AGENT_OWNERSHIP`, see [ADR 0010](adr/0010-agent-runtime-ownership.md)):
+
+- **`exclusive`** (default): live config refuses to start as a
+  `backend_agents` address. Use dedicated agent keys.
+- **`shared-db`**: agentd and the Backend share one Postgres. Requires
+  `AGENT_LEASE=pg` and `AGENT_CONTROLS_PG_URL`. The lease row is keyed
+  `treasury-agent:<agent address>`; agentd claims every address its tasks
+  sign as in a `MultiLease` (sorted order, one `onLost`), and file leases use
+  `agent-<address>.lock` beside the state file.
+
+With `AGENT_CONTROLS_PG_URL` set, `BackendControlSource` polls the Backend
+`agent_controls` table every `AGENT_CONTROLS_POLL_MS` and feeds pauses into
+the kill switch before every send: maker answers `MARKET_MAKER`, the
+trader family `TRADER`, the watcher `ALL`. An indefinite pause
+(`pausedUntil` null) trips the switch persistently like an operator kill; a
+timed pause or an unreadable table in live mode only refuses sends while
+active (transient — no marker is written). Dry-run ignores an unreadable
+table. `rearm` refuses while the Backend still reports a pause. The on-chain
+halt uses an unguarded adapter so `agent_halt` still fires while paused.
+
+`TraceKeyManager.registerNewKey` refuses to bind a signing key while the
+agent has on-chain keys this process does not hold
+(`SIGNING_KEY_FOREIGN`), and stops at the registry's
+`MAX_AGENT_SIGNING_KEYS = 4` cap.
 
 ## Multi-host deployment
 

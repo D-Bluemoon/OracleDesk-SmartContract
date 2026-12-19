@@ -1,17 +1,23 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { Logger } from "./log.js";
 import type { StateStore } from "./state.js";
 
-export type KillCode = "operator" | "risk" | "errors" | "drawdown";
+export type KillCode = "operator" | "risk" | "errors" | "drawdown" | "external";
 
 export interface KillReason {
   code: KillCode;
   detail: string;
   at: number;
+  /**
+   * Transient reasons (e.g. a timed Backend pause or an unreadable
+   * agent_controls table) refuse sends while active but are never written
+   * to the kill marker or state (#487).
+   */
+  transient?: boolean;
 }
 
 export const KILL_CODES: Record<KillCode, number> = {
@@ -19,7 +25,15 @@ export const KILL_CODES: Record<KillCode, number> = {
   risk: 2,
   errors: 3,
   drawdown: 4,
+  // The treasury has no dedicated external-pause code; map to operator (#487).
+  external: 1,
 };
+
+/** Consulted by {@link KillSwitch.check} before every send batch (#487). */
+export interface ExternalControlSource {
+  check(): Promise<KillReason | undefined>;
+  close?(): Promise<void> | void;
+}
 
 export class KilledError extends Error {
   constructor(readonly reason: KillReason) {
@@ -33,13 +47,15 @@ export interface KillSwitchOptions {
   file: string;
   log: Logger;
   onTrip?: (reason: KillReason) => void | Promise<void>;
+  /** Backend agent_controls source (#487); consulted only while untripped. */
+  external?: ExternalControlSource;
 }
 
 export const KILL_NS = "killswitch";
 export const KILL_REASON_KEY = "reason";
 export const KILL_ONCHAIN_KEY = "onchain";
 
-const CODES = new Set<string>(["operator", "risk", "errors", "drawdown"]);
+const CODES = new Set<string>(["operator", "risk", "errors", "drawdown", "external"]);
 const TRADE_ROLES = 3;
 const HALT_RETRY_BASE_MS = 1_000;
 const HALT_RETRY_MAX_MS = 60_000;
@@ -77,15 +93,54 @@ export function leaseFilePath(env: NodeJS.ProcessEnv): string {
   return env.AGENT_LEASE_PATH || join(dirname(defaultStatePath(env)), "agent.lock");
 }
 
-export function readLeasePid(env: NodeJS.ProcessEnv): number | undefined {
+function leasePidFromRecord(text: string): number | undefined {
   try {
-    const record = JSON.parse(readFileSync(leaseFilePath(env), "utf8")) as { pid?: unknown; host?: unknown };
+    const record = JSON.parse(text) as { pid?: unknown; host?: unknown };
     if (typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) return undefined;
     if (typeof record.host === "string" && record.host !== hostname()) return undefined;
     return record.pid;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * PID of a running agentd for the `kill` signal. With per-address leases
+ * (#487) there is one `agent-<address>.lock` per agent; an explicit
+ * AGENT_LEASE_PATH or a legacy `agent.lock` wins, otherwise the first live
+ * lock in the state directory is used.
+ */
+export function readLeasePid(env: NodeJS.ProcessEnv): number | undefined {
+  if (env.AGENT_LEASE_PATH) {
+    try {
+      return leasePidFromRecord(readFileSync(env.AGENT_LEASE_PATH, "utf8"));
+    } catch {
+      return undefined;
+    }
+  }
+  const dir = dirname(defaultStatePath(env));
+  const legacy = join(dir, "agent.lock");
+  try {
+    const pid = leasePidFromRecord(readFileSync(legacy, "utf8"));
+    if (pid !== undefined) return pid;
+  } catch {
+    // fall through to per-address locks
+  }
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((n) => /^agent-.+\.lock$/.test(n));
+  } catch {
+    return undefined;
+  }
+  for (const name of names.sort()) {
+    try {
+      const pid = leasePidFromRecord(readFileSync(join(dir, name), "utf8"));
+      if (pid !== undefined) return pid;
+    } catch {
+      // unreadable lock: try the next one
+    }
+  }
+  return undefined;
 }
 
 function validReason(value: unknown): value is KillReason {
@@ -189,6 +244,10 @@ export class KillSwitch {
   }
 
   async rearm(operator: string): Promise<void> {
+    if (this.o.external) {
+      const ext = await this.o.external.check();
+      if (ext) throw new Error(`cannot rearm: external control still paused (${ext.detail})`);
+    }
     this.current = undefined;
     this.notified = false;
     this.o.state.delete(KILL_NS, KILL_REASON_KEY);
@@ -207,8 +266,23 @@ export class KillSwitch {
 
   async check(): Promise<KillReason | undefined> {
     const reason = this.tripped();
-    if (reason) await this.trip(reason);
-    return reason;
+    if (reason) {
+      await this.trip(reason);
+      return reason;
+    }
+    if (this.o.external) {
+      const ext = await this.o.external.check().catch((err) => {
+        this.o.log.error("EXTERNAL_CONTROLS_CHECK_FAILED", { err });
+        return undefined;
+      });
+      if (ext) {
+        // Timed/unavailable pauses only refuse sends; they leave no marker.
+        if (ext.transient) return ext;
+        await this.trip(ext);
+        return this.current;
+      }
+    }
+    return undefined;
   }
 
   private readMarker(): KillReason | undefined {

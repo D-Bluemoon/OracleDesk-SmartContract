@@ -25,6 +25,8 @@ import { dirname } from "node:path";
 export const KEY_BIND_PREFIX = Buffer.from("oracledesk-agent-key-v1", "ascii");
 export const TRACE_ATTESTATION_PREFIX = Buffer.from("oracledesk-trace-v1", "ascii");
 export const MAX_ACTIVE_BEFORE_ROTATE = 3;
+/** Mirrors the registry's MAX_AGENT_SIGNING_KEYS (#487). */
+export const MAX_AGENT_SIGNING_KEYS = 4;
 
 export type TraceKeyStatus =
   | "generated"
@@ -234,6 +236,23 @@ export class TraceKeyManager {
     ).length;
     if (activeCount >= MAX_ACTIVE_BEFORE_ROTATE + 1) {
       throw new Error("Cannot register new key while 4 keys are active; retire an older key first");
+    }
+
+    // #487: never bind a key while the agent has on-chain signing keys this
+    // process does not hold — another runtime owns them and the shared
+    // MAX_AGENT_SIGNING_KEYS=4 cap would be exhausted by both sides.
+    const onChain = await this.registry.getSigningKeys();
+    if (onChain.length >= MAX_AGENT_SIGNING_KEYS) {
+      throw new Error(
+        `SIGNING_KEY_CAP: agent already has ${onChain.length} bound signing keys (max ${MAX_AGENT_SIGNING_KEYS}); retire one first`,
+      );
+    }
+    const known = new Set(this.state.keys.map((k) => k.publicKeyHex));
+    const foreign = onChain.filter((pk) => !known.has(pk));
+    if (foreign.length > 0) {
+      throw new Error(
+        `SIGNING_KEY_FOREIGN: agent already has ${foreign.length} on-chain signing key(s) not held by this process; refusing to register another`,
+      );
     }
 
     const { keyId, publicKey } = await this.backend.generate();

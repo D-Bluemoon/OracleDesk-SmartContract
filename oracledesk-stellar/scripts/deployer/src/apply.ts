@@ -1,10 +1,27 @@
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { assertTestnetPassphrase, type DeploymentManifest } from "./manifest.ts";
+import { StrKey } from "@stellar/stellar-sdk";
+import {
+  assertTestnetPassphrase,
+  resolveArgRefs,
+  type ArgValue,
+  type ContractName,
+  type DeploymentManifest,
+} from "./manifest.ts";
 import { computePlan, formatPlanDiff, resolveRef, type PlanStep } from "./plan.ts";
-import { migrateV1Record, readRecord, writeRecordAtomic, type DeploymentRecordV2 } from "./record.ts";
-import { sha256HexFile, type ContractName, type LiveChainState, type StateProvider } from "./state.ts";
+import {
+  migrateV1Record,
+  readRecord,
+  writeRecordAtomic,
+  type DeploymentRecordV2,
+  type HandoverRecord,
+} from "./record.ts";
+import { constructorArgsSha256, specForContract } from "./spec.ts";
+import { sha256HexFile, type ContractLiveState, type LiveChainState, type StateProvider } from "./state.ts";
 import { formatVerificationReport, verifyDeployment } from "./verify.ts";
+
+/** Placeholder contract id for `${contracts.*}` refs that cannot resolve yet (#477). */
+const PLACEHOLDER_CONTRACT = StrKey.encodeContract(Buffer.alloc(32));
 
 export interface ApplyOptions {
   baseDir: string;
@@ -19,6 +36,10 @@ export interface StepResult {
   contractId?: string;
   txHash?: string;
   ledger?: number;
+  /** Handover bookkeeping written by schedule-accept steps (#477). */
+  handover?: Record<string, HandoverRecord>;
+  /** `record.handover` key whose timelock op just executed successfully. */
+  handoverDone?: string;
 }
 
 export interface StepExecutor {
@@ -62,13 +83,15 @@ export class CliStepExecutor implements StepExecutor {
       deployer: record.deployer || state.deployerAddress,
       agent: record.agent || state.agentAddress,
       usdc: record.contracts.usdc ?? state.usdcId,
-      contracts: {
-        market_core: record.contracts.market_core,
-        resolver: record.contracts.resolver,
-        treasury: record.contracts.treasury,
-        reasoning_registry: record.contracts.reasoning_registry,
-      },
+      contracts: Object.fromEntries(
+        Object.entries(record.contracts).filter(([, v]) => typeof v === "string")
+      ) as Partial<Record<ContractName, string>>,
     };
+    // Fall back to live ids for contracts not yet in the record.
+    for (const [name, live] of Object.entries(state.contracts) as [ContractName, ContractLiveState][]) {
+      if (!refCtx.contracts[name] && live.id) refCtx.contracts[name] = live.id;
+    }
+    const resolveRefVal = (ref: string) => resolveRef(ref, refCtx);
 
     if (step.kind === "fund-identity") {
       this.runStellar(["keys", "fund", deployerKey, "--network", "testnet"]);
@@ -107,6 +130,7 @@ export class CliStepExecutor implements StepExecutor {
     if (step.kind === "deploy") {
       const name = step.target as ContractName;
       const spec = manifest.contracts[name];
+      if (!spec) throw new Error(`No manifest spec for ${name}`);
       const cliArgs = [
         "contract",
         "deploy",
@@ -118,12 +142,140 @@ export class CliStepExecutor implements StepExecutor {
         "testnet",
         "--",
       ];
-      for (const [k, v] of Object.entries(spec.args)) {
-        const resolved = typeof v === "string" ? resolveRef(v, refCtx) : String(v);
-        cliArgs.push(`--${k}`, resolved);
+      for (const [k, v] of Object.entries(spec.args ?? {})) {
+        cliArgs.push(`--${k}`, cliArgValue(resolveArgRefs(v, (r) => {
+          const out = resolveRefVal(r);
+          // Unresolvable ${contracts.*} refs (forward references such as
+          // market_core's treasury/resolver) deploy with a placeholder
+          // address; the wiring steps set the real values afterwards.
+          return out.startsWith("${") ? PLACEHOLDER_CONTRACT : out;
+        })));
       }
       const id = this.runStellar(cliArgs);
       return { contractId: id };
+    }
+
+    // Timelock-routed wiring: schedule(target, fn, args) on the timelock (#477).
+    if (step.kind === "invoke" && step.details?.["method"] === "timelock_schedule") {
+      const target = resolveRefVal(String(step.details["contract"] ?? ""));
+      const fn = String(step.details["fn"] ?? "");
+      const wiringKey = typeof step.details["wiringKey"] === "string" ? step.details["wiringKey"] : undefined;
+      const timelockAddr = resolveRefVal("${contracts.timelock}");
+      const rawArgs = (step.details["args"] ?? {}) as Record<string, unknown>;
+      const scvalArgs = Object.values(rawArgs).map((v) => ({ address: resolveRefVal(String(v)) }));
+      const out = this.runStellar([
+        "contract",
+        "invoke",
+        "--id",
+        timelockAddr,
+        "--source-account",
+        deployerKey,
+        "--network",
+        "testnet",
+        "--",
+        "schedule",
+        "--target",
+        target,
+        "--fn_name",
+        fn,
+        "--args",
+        JSON.stringify(scvalArgs),
+      ]);
+      const opId = extractU64(out);
+      const delay = Number(manifest.contracts.timelock?.args?.["default_delay"] ?? 86_400);
+      const eta = Math.floor(Date.now() / 1000) + delay;
+      return { handover: { [wiringKey ?? `${fn}`]: { opId, eta } } };
+    }
+
+    if (step.kind === "invoke" && step.details?.["method"] === "timelock_execute") {
+      const opId = String(step.details["opId"] ?? "");
+      this.runStellar([
+        "contract",
+        "invoke",
+        "--id",
+        resolveRefVal("${contracts.timelock}"),
+        "--source-account",
+        deployerKey,
+        "--network",
+        "testnet",
+        "--",
+        "execute",
+        "--id",
+        opId,
+      ]);
+      const wiringKey = typeof step.details["wiringKey"] === "string" ? step.details["wiringKey"] : undefined;
+      return wiringKey ? { handoverDone: wiringKey } : {};
+    }
+
+    // Admin handover steps (#477).
+    if (step.kind === "invoke" && typeof step.details?.["handover"] === "string") {
+      const name = String(step.details["handover"]) as ContractName;
+      const op = String(step.details["op"] ?? "");
+      const contractAddr = resolveRefVal(String(step.details["contract"] ?? ""));
+      const timelockId = refCtx.contracts.timelock ?? record.contracts.timelock;
+      if (!timelockId) throw new Error("timelock contract id is required for admin handover");
+
+      if (op === "schedule") {
+        const out = this.runStellar([
+          "contract",
+          "invoke",
+          "--id",
+          timelockId,
+          "--source-account",
+          deployerKey,
+          "--network",
+          "testnet",
+          "--",
+          "schedule",
+          "--target",
+          contractAddr,
+          "--fn_name",
+          "accept_admin",
+          "--args",
+          "[]",
+        ]);
+        const opId = extractU64(out);
+        const delay = Number(manifest.contracts.timelock?.args?.["default_delay"] ?? 86_400);
+        const eta = Math.floor(Date.now() / 1000) + delay;
+        return { handover: { [name]: { opId: String(opId), eta } } };
+      }
+      if (op === "propose") {
+        const newAdmin = resolveRefVal(String(step.details["newAdmin"] ?? ""));
+        this.runStellar([
+          "contract",
+          "invoke",
+          "--id",
+          contractAddr,
+          "--source-account",
+          deployerKey,
+          "--network",
+          "testnet",
+          "--",
+          "propose_admin",
+          "--new_admin",
+          newAdmin,
+        ]);
+        return {};
+      }
+      if (op === "execute") {
+        const opId = String(step.details["opId"] ?? "");
+        this.runStellar([
+          "contract",
+          "invoke",
+          "--id",
+          timelockId,
+          "--source-account",
+          deployerKey,
+          "--network",
+          "testnet",
+          "--",
+          "execute",
+          "--id",
+          opId,
+        ]);
+        return {};
+      }
+      throw new Error(`Unknown handover op '${op}' for ${name}`);
     }
 
     if (step.kind === "invoke" && step.id === "set-resolver") {
@@ -250,6 +402,21 @@ export class CliStepExecutor implements StepExecutor {
   }
 }
 
+/** Serializes an ArgValue for stellar-cli flags (#477). */
+function cliArgValue(v: ArgValue): string {
+  if (v === null) return "null";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return JSON.stringify(v);
+}
+
+/** Extracts a u64 result (op id) from `stellar contract invoke` output (#477). */
+function extractU64(output: string): string {
+  const match = output.match(/"result"\s*:\s*("?)(\d+)\1/) ?? output.match(/(\d+)/);
+  if (!match) throw new Error(`Could not parse op id from timelock output: ${output}`);
+  return match[2] ?? match[1];
+}
+
 /**
  * Applies a deployment plan step-by-step, writing progress atomically to the v2
  * deployment record after every step so interrupted runs resume cleanly.
@@ -293,11 +460,16 @@ export async function applyPlan(
     if (step.kind === "deploy" && result.contractId) {
       record.contracts[step.target] = result.contractId;
       if (step.target !== "usdc") {
-        const wasmPath = resolve(options.baseDir, manifest.contracts[step.target as ContractName].wasm);
-        record.contracts_meta[step.target] = {
-          wasm_hash: initialState.localWasmHashes[step.target as ContractName] || sha256HexFile(wasmPath),
+        const contractName = step.target as ContractName;
+        const spec = manifest.contracts[contractName];
+        const wasmPath = resolve(options.baseDir, spec.wasm);
+        record.contracts_meta[contractName] = {
+          wasm_hash: initialState.localWasmHashes[contractName] || sha256HexFile(wasmPath),
           deployed_ledger: result.ledger ?? 0,
           deploy_tx: result.txHash ?? "",
+          constructor_args_sha256: spec
+            ? constructorArgsSha256(specForContract(contractName, spec, options.baseDir), spec.args ?? {})
+            : undefined,
         };
       }
     } else if (step.id === "set-resolver" || step.id === "set-treasury") {
@@ -306,6 +478,19 @@ export async function applyPlan(
       record.agent_registered = true;
     } else if (step.kind === "mint") {
       record.treasury_funded_amount = manifest.funding.treasury_min_balance;
+    }
+
+    // Merge handover bookkeeping returned by schedule steps (#477).
+    if (result.handover) {
+      record.handover = { ...record.handover, ...result.handover };
+    }
+    if (result.handoverDone && record.handover?.[result.handoverDone]) {
+      record.handover[result.handoverDone].done = true;
+    }
+    // Mark propose steps as sent so subsequent runs skip them (#477).
+    const handoverName = step.details?.["handover"];
+    if (typeof handoverName === "string" && step.details?.["op"] === "propose" && record.handover?.[handoverName]) {
+      record.handover[handoverName].proposed = true;
     }
 
     record.last_deployed_at = now;
@@ -323,7 +508,7 @@ export async function applyPlan(
   }
 
   const postState = await options.stateProvider.readState(manifest, record);
-  const verification = verifyDeployment(manifest, postState);
+  const verification = verifyDeployment(manifest, postState, { baseDir: options.baseDir, record });
   console.log(formatVerificationReport(verification));
   if (!verification.ok) {
     throw new Error("Post-apply verification failed.");

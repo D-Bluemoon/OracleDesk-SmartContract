@@ -374,10 +374,13 @@ export function createWatcher(d: WatcherDeps): Watcher {
       const { cid } = await d.traceStore.put(trace.hash, trace.json);
       if (live) {
         recordPendingTrace(ctx, { agent: d.adapter.agent, marketId, action: "other:dispute", traceHash: trace.hash, cid });
-        await publishChain(ctx, d.adapter, d.traceChain); // the trace goes on-chain before the dispute
+        // #482: publish just the dispute trace; unrelated stuck traces must
+        // not block it, but the dispute still waits for its own trace.
+        const disputeKey = traceKey({ marketId, action: "other:dispute", traceHash: trace.hash });
+        await publishChain(ctx, d.adapter, d.traceChain, { only: disputeKey });
         // The chain publisher defers a transient failure instead of throwing;
         // the dispute must still wait for its trace.
-        if (ctx.state.get<PendingTrace>(TRACES, traceKey({ marketId, action: "other:dispute", traceHash: trace.hash }))?.status === "pending") {
+        if (ctx.state.get<PendingTrace>(TRACES, disputeKey)?.status === "pending") {
           throw new Error(`dispute trace for market ${marketId} is not published yet`);
         }
       }

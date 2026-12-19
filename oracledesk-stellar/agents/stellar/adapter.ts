@@ -60,6 +60,8 @@ export interface Deployments {
   /** Per-role agents registered with the treasury's agent registry by
    * scripts/deploy-testnet.sh (`set_agent`, live after `config_delay`). */
   agents?: { maker: string; trader: string };
+  /** Agent addresses owned by the Backend runtime (#487). */
+  backend_agents?: string[];
   contracts: {
     usdc: string;
     market_core: string;
@@ -1765,6 +1767,40 @@ export class StellarAdapter {
       headHash: Buffer.from(head.head_hash),
       ...(head.head_trace_id === undefined || head.head_trace_id === null ? {} : { headTraceId: BigInt(head.head_trace_id) }),
     };
+  }
+
+  /**
+   * #482: pages `agent`'s registry traces (bounded by the registry's
+   * PageTooLarge limit) for one `traceHash` on `marketId`. Returns the trace
+   * id — needed to recover a decision trace whose publish landed but whose
+   * local state write was lost — or undefined when absent.
+   */
+  async findTraceByHash(args: {
+    agent: string;
+    marketId: bigint;
+    traceHash: Buffer;
+  }): Promise<bigint | undefined> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const count = BigInt((await client.agent_trace_count({ agent: args.agent })).result);
+    // agent_trace_at is a per-index persistent read; page in small batches so
+    // a single simulated call never exceeds PageTooLarge.
+    const PAGE = 50n;
+    for (let start = 0n; start < count; start += PAGE) {
+      const end = start + PAGE < count ? start + PAGE : count;
+      for (let index = start; index < end; index++) {
+        const traceId = BigInt(
+          unwrapContractResult("agent_trace_at", (await client.agent_trace_at({ agent: args.agent, index })).result) as unknown as bigint,
+        );
+        const trace = unwrapContractResult("get_trace", (await client.get_trace({ trace_id: traceId })).result) as unknown as {
+          market_id: bigint;
+          trace_hash: Buffer;
+        };
+        if (BigInt(trace.market_id) === args.marketId && Buffer.from(trace.trace_hash).equals(args.traceHash)) {
+          return traceId;
+        }
+      }
+    }
+    return undefined;
   }
 
   /** Raw Ed25519 public keys currently bound to `agent` (#53). */

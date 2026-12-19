@@ -242,6 +242,18 @@ export const EnvSchema = z.object({
   AGENT_SECRET_KEY: secretField,
   AGENT_LEASE: z.enum(["none", "file", "pg"]).default("file"),
   AGENT_LEASE_PG_URL: z.string().url().optional(),
+  /**
+   * #487: `exclusive` (default) refuses to run live as an agent address the
+   * Backend runtime owns (`deployments.backend_agents`). `shared-db` is for
+   * deployments where this runtime and the Backend share one Postgres: the
+   * per-address lease row and the `agent_controls` pause table become the
+   * only coordination channels, so both are required.
+   */
+  AGENT_OWNERSHIP: z.enum(["exclusive", "shared-db"]).default("exclusive"),
+  /** #487: Backend database holding the agent_controls table (shared-db). */
+  AGENT_CONTROLS_PG_URL: z.string().url().optional(),
+  /** #487: minimum milliseconds between agent_controls reads. */
+  AGENT_CONTROLS_POLL_MS: intField(5_000, 1_000, 3_600_000),
   MAKER_SECRET_KEY: secretField,
   TRADER_SECRET_KEY: secretField,
   WATCHER_SECRET_KEY: secretField,
@@ -341,6 +353,11 @@ export const EnvSchema = z.object({
   TRACE_SIGNER_URL: z.string().url().optional(),
   TRACE_SIGNER_PUBKEY: z.string().min(1).optional(),
   TRACE_PUBLISH_BATCH: intField(10, 1, 100),
+  // #482: per-trace publish isolation — transient failures back off
+  // exponentially and the trace is declared dead after maxAttempts.
+  TRACE_MAX_ATTEMPTS: intField(8, 1, 100),
+  TRACE_BACKOFF_BASE_MS: intField(30_000, 1, 86_400_000),
+  TRACE_BACKOFF_MAX_MS: intField(3_600_000, 1, 86_400_000),
   ...FEE_ENV_FIELDS,
   USDC_CONTRACT_ID: contractIdField,
   MARKET_CORE_CONTRACT_ID: contractIdField,
@@ -369,6 +386,8 @@ export const DeploymentsSchema = z.looseObject({
   deployer: publicKey,
   agent: publicKey,
   agents: z.object({ maker: publicKey, trader: publicKey }).optional(),
+  /** #487: agent addresses owned by the Backend runtime; exclusive mode refuses them. */
+  backend_agents: z.array(publicKey).optional(),
     contracts: z.looseObject({
     usdc: contractId,
     market_core: contractId,
@@ -612,6 +631,13 @@ export interface TraceChainSettings {
   batch: number;
 }
 
+/** #482: per-trace publish isolation knobs. */
+export interface TracePublishSettings {
+  maxAttempts: number;
+  backoffBaseMs: number;
+  backoffMaxMs: number;
+}
+
 /** Cross-market arbitrage (#108); off unless ARB_ENABLED. */
 export interface ArbConfig {
   enabled: boolean;
@@ -659,6 +685,8 @@ export interface Tunables {
   arb: ArbConfig;
   restore: RestoreConfig;
   traceChain: TraceChainSettings;
+  /** #482: optional so test-built Tunables need not set it. */
+  tracePublish?: TracePublishSettings;
   /** Runtime knobs (lease, state file, backoff, trace store selection) still
    * read by runtime/wiring.ts. Never printed: it may hold secrets. */
   env: NodeJS.ProcessEnv;
@@ -807,6 +835,11 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
       signerPubkey: e.TRACE_SIGNER_PUBKEY,
       batch: e.TRACE_PUBLISH_BATCH!,
     },
+    tracePublish: {
+      maxAttempts: e.TRACE_MAX_ATTEMPTS!,
+      backoffBaseMs: e.TRACE_BACKOFF_BASE_MS!,
+      backoffMaxMs: e.TRACE_BACKOFF_MAX_MS!,
+    },
     env,
   };
 }
@@ -950,6 +983,21 @@ export async function loadAgentConfig(o: LoadAgentConfigOptions): Promise<AgentC
         issues.push("WATCHER_SECRET_KEY must not be a treasury agent's key: use a dedicated key");
       }
       agentAddress = pub;
+    }
+  }
+
+  // #487 ownership coordination.
+  if (mode === "live" && !watcher && e.AGENT_OWNERSHIP === "exclusive" && agentAddress && deployments?.backend_agents?.includes(agentAddress)) {
+    issues.push(
+      `agent ${agentAddress} is owned by the Backend runtime (deployments.backend_agents); use a dedicated agent key or set AGENT_OWNERSHIP=shared-db`,
+    );
+  }
+  if (e.AGENT_OWNERSHIP === "shared-db") {
+    if (e.AGENT_LEASE !== "pg") {
+      issues.push("AGENT_OWNERSHIP=shared-db requires AGENT_LEASE=pg: the shared lease row is the only exclusivity fence");
+    }
+    if (!e.AGENT_CONTROLS_PG_URL) {
+      issues.push("AGENT_OWNERSHIP=shared-db requires AGENT_CONTROLS_PG_URL: the agent_controls table is the only pause channel");
     }
   }
 
