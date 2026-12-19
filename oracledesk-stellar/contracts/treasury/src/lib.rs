@@ -4754,7 +4754,9 @@ impl Treasury {
         env.storage().instance().remove(&DataKey::Migration);
         // Only `Announced` can be cancelled, before any asset moved, so the
         // carried basis is still zero and needs no reconciliation (#496).
-        env.storage().instance().remove(&DataKey::MigrationCarriedBasis);
+        env.storage()
+            .instance()
+            .remove(&DataKey::MigrationCarriedBasis);
         MigrationCancelled {}.publish(&env);
         Ok(())
     }
