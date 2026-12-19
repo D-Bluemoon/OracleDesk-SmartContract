@@ -56,12 +56,14 @@ const BUCKET_SECONDS: u64 = 3_600;
 const BUCKETS: u32 = 25;
 /// Basis points in 1 (prices from market-core are in bps).
 const BPS: i128 = 10_000;
-/// market-core's `Error::SlippageExceeded` (pinned by a test).
-const CORE_SLIPPAGE_EXCEEDED: u32 = 12;
 
-/// Maps a typed market-core error (from a generated `try_*` call) into the
-/// treasury's own disjoint range. Unmapped conditions collapse to
-/// [`Error::MarketCoreCallFailed`] rather than leaking market-core's code.
+/// Maps a typed market-core error (from a generated `try_*` call or a
+/// `try_invoke_contract` code) into the treasury's own disjoint range.
+///
+/// Exhaustive on purpose: adding a variant to market-core's `Error` fails
+/// here until it is classified, instead of silently collapsing into
+/// [`Error::MarketCoreCallFailed`]. Variants no treasury call site can reach
+/// are listed explicitly with the reason; see ADR 0006 for the full table.
 fn map_market_core_error(error: market_core::Error) -> Error {
     use market_core::Error as Core;
     match error {
@@ -76,40 +78,51 @@ fn map_market_core_error(error: market_core::Error) -> Error {
         Core::InvalidAmount => Error::MarketCoreInvalidAmount,
         Core::Overflow => Error::MarketCoreOverflow,
         Core::SlippageExceeded => Error::MarketCoreSlippageExceeded,
-        _ => Error::MarketCoreCallFailed,
+        Core::Paused => Error::MarketCorePaused,
+        Core::DeadlineExpired => Error::MarketCoreDeadlineExpired,
+        Core::LimitPriceExceeded => Error::MarketCoreLimitPriceExceeded,
+        Core::PriceImpactTooHigh | Core::PriceBandExceeded => Error::MarketCoreBreakerTripped,
+        Core::CollateralShortfall => Error::MarketCoreCollateralShortfall,
+        Core::InvalidCloseTime
+        | Core::InvalidProbability
+        | Core::InvalidFee
+        | Core::MarketTooLarge => Error::MarketCoreInvalidMarketParams,
+        Core::RedemptionClosed => Error::MarketCoreRedemptionClosed,
+        // Raised only by market-core entrypoints the treasury never calls
+        // (`resolve`, `finalize_market`, `observe`, `transfer_position`,
+        // `transfer_lp`, the wiring and admin handshakes): if one of these
+        // ever arrives the invocation itself is wrong, not a condition the
+        // treasury can classify.
+        Core::NotInitialized
+        | Core::NotClosedYet
+        | Core::NoPendingWiring
+        | Core::InvalidWiring
+        | Core::NoPendingAdmin
+        | Core::PendingAdminExpired
+        | Core::ObservationTooOld
+        | Core::RedemptionWindowOpen
+        | Core::NotSupported
+        | Core::BatchTooLarge
+        | Core::InvalidCollateralParams
+        | Core::ResolverMismatch
+        | Core::NoPendingMarketResolver
+        | Core::MarketResolverNotReady
+        | Core::MarketResolverExpired
+        | Core::OldResolverConsentRequired
+        | Core::CollateralNotAllowed
+        | Core::MarketClosedOut => Error::MarketCoreCallFailed,
     }
 }
 
 /// Same mapping as [`map_market_core_error`], but for the numeric
-/// `soroban_sdk::Error` returned by `try_invoke_contract` (which cannot be
-/// decoded into `market_core::Error` without exporting that type).
+/// `soroban_sdk::Error` returned by `try_invoke_contract`. Decodes through
+/// the generated `TryFrom` on the imported enum so there is a single table;
+/// host errors (auth, budget) and codes market-core does not define stay on
+/// [`Error::MarketCoreCallFailed`].
 fn map_market_core_code(error: soroban_sdk::Error) -> Error {
-    let code = |value: u32| soroban_sdk::Error::from_contract_error(value);
-    use market_core::Error as Core;
-    if error == code(Core::MarketNotFound as u32) {
-        Error::MarketCoreMarketNotFound
-    } else if error == code(Core::NotFinal as u32) {
-        Error::MarketCoreNotFinal
-    } else if error == code(Core::MarketNotOpen as u32) {
-        Error::MarketCoreMarketNotOpen
-    } else if error == code(Core::MarketClosed as u32) {
-        Error::MarketCoreMarketClosed
-    } else if error == code(Core::InsufficientLiquidity as u32) {
-        Error::MarketCoreInsufficientLiquidity
-    } else if error == code(Core::InsufficientShares as u32) {
-        Error::MarketCoreInsufficientShares
-    } else if error == code(Core::AlreadyClaimed as u32) {
-        Error::MarketCoreAlreadyClaimed
-    } else if error == code(Core::NothingToRedeem as u32) {
-        Error::MarketCoreNothingToRedeem
-    } else if error == code(Core::InvalidAmount as u32) {
-        Error::MarketCoreInvalidAmount
-    } else if error == code(Core::Overflow as u32) {
-        Error::MarketCoreOverflow
-    } else if error == code(Core::SlippageExceeded as u32) {
-        Error::MarketCoreSlippageExceeded
-    } else {
-        Error::MarketCoreCallFailed
+    match market_core::Error::try_from(error) {
+        Ok(core) => map_market_core_error(core),
+        Err(_) => Error::MarketCoreCallFailed,
     }
 }
 
@@ -1005,6 +1018,9 @@ pub enum Error {
     MarketCoreSlippageExceeded = 39,
     MarketCoreCallFailed = 40,
     MarketNotFinal = 44,
+    // Deprecated legacy collapse code for a typed market-core failure; kept
+    // because it is ABI. New code maps to a specific `MarketCore*` variant
+    // (or `MarketCoreCallFailed`) instead — see ADR 0006.
     MarketCoreError = 45,
     DrawdownTripped = 46,
     InvalidDrawdownConfig = 47,
@@ -1108,6 +1124,30 @@ pub enum Error {
     MarketClosedOut = 107,
     AgentStillActive = 108,
     AgentUsageLive = 109,
+    // ── #490 exhaustive market-core mapping ────────────────────────────
+    // Reachable market-core conditions that used to collapse into
+    // `MarketCoreCallFailed`. The codes continue the enum past 109; #498
+    // will renumber the whole block into 2001..=2999.
+    /// market-core `Paused`: `create_market` / `buy_v2` / `sell_v2` while
+    /// the market-core admin pause is on.
+    MarketCorePaused = 110,
+    /// market-core `DeadlineExpired`: a `_v2` trade whose `deadline` passed.
+    MarketCoreDeadlineExpired = 111,
+    /// market-core `LimitPriceExceeded`: a `_v2` trade worse than its limit.
+    MarketCoreLimitPriceExceeded = 112,
+    /// market-core `PriceImpactTooHigh` / `PriceBandExceeded`: the trade
+    /// tripped the market's breaker (both reject the whole invocation, so
+    /// callers cannot tell them apart and share one variant).
+    MarketCoreBreakerTripped = 113,
+    /// market-core `CollateralShortfall`: inbound collateral delivered fewer
+    /// units than the trade expected.
+    MarketCoreCollateralShortfall = 114,
+    /// market-core `InvalidCloseTime` / `InvalidProbability` / `InvalidFee` /
+    /// `MarketTooLarge`: `create_market` parameters the core rejects.
+    MarketCoreInvalidMarketParams = 115,
+    /// market-core `RedemptionClosed` on a non-settlement redeem path (the
+    /// settlement paths special-case it into `MarketClosedOut` / a sweep).
+    MarketCoreRedemptionClosed = 116,
 }
 
 #[contractevent]
@@ -3925,11 +3965,12 @@ impl Treasury {
                     env, caller, market_id, redeemed, lp_claimed,
                 ));
             }
-            Err(Ok(MarketCoreError::NotFinal)) => {
-                return Err(Error::MarketNotFinal);
-            }
-            Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
-        };
+                Err(Ok(MarketCoreError::NotFinal)) => {
+                    return Err(Error::MarketNotFinal);
+                }
+                Err(Ok(e)) => return Err(map_market_core_error(e)),
+                Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreCallFailed),
+            };
         if redeemed > 0 {
             Self::record_return(env, core, market_id, redeemed)?;
             Self::record_proceeds(env, core, market_id, redeemed)?;
@@ -3946,7 +3987,8 @@ impl Treasury {
                 Err(Ok(MarketCoreError::NotFinal)) => {
                     return Err(Error::MarketNotFinal);
                 }
-                Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
+                Err(Ok(e)) => return Err(map_market_core_error(e)),
+            Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreCallFailed),
             };
             if p > 0 {
                 Self::record_return(env, core, market_id, p)?;
@@ -4190,7 +4232,8 @@ impl Treasury {
             Err(Ok(MarketCoreError::NothingToRedeem))
             | Err(Ok(MarketCoreError::RedemptionClosed)) => 0,
             Err(Ok(MarketCoreError::NotFinal)) => return Err(Error::MarketNotFinal),
-            Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
+            Err(Ok(e)) => return Err(map_market_core_error(e)),
+            Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreCallFailed),
         };
         RetiredSweep {
             core,
@@ -5458,8 +5501,9 @@ impl Treasury {
     /// the treasury ABI.
     ///
     /// Invoked by name rather than through the generated client's `try_`
-    /// methods: those decode into market-core's `Error` type, which would
-    /// then be exported in this contract's spec next to the treasury's own.
+    /// methods so the callee's error type stays out of this contract's spec;
+    /// the numeric code is decoded through the same exhaustive table as the
+    /// generated `try_*` calls.
     fn core_trade(env: &Env, core: &Address, fn_name: &str, args: Vec<Val>) -> Result<i128, Error> {
         match env.try_invoke_contract::<i128, soroban_sdk::Error>(
             core,
@@ -5468,10 +5512,10 @@ impl Treasury {
         ) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(_)) => Err(Error::MarketCoreCallFailed),
-            Err(Ok(e)) if e == soroban_sdk::Error::from_contract_error(CORE_SLIPPAGE_EXCEEDED) => {
-                Err(Error::SlippageExceeded)
-            }
-            Err(Ok(e)) => Err(map_market_core_code(e)),
+            Err(Ok(e)) => match market_core::Error::try_from(e) {
+                Ok(market_core::Error::SlippageExceeded) => Err(Error::SlippageExceeded),
+                _ => Err(map_market_core_code(e)),
+            },
             Err(Err(_)) => Err(Error::MarketCoreCallFailed),
         }
     }
@@ -5558,7 +5602,8 @@ impl Treasury {
                 return Err(Error::MarketNotFinal);
             }
             Err(Ok(MarketCoreError::RedemptionClosed)) => return Err(Error::MarketClosedOut),
-            Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
+            Err(Ok(e)) => return Err(map_market_core_error(e)),
+            Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreCallFailed),
         };
         if payout > 0 {
             Self::record_return(env, core, market_id, payout)?;
@@ -5593,7 +5638,8 @@ impl Treasury {
                 return Err(Error::MarketNotFinal);
             }
             Err(Ok(MarketCoreError::RedemptionClosed)) => return Err(Error::MarketClosedOut),
-            Err(Ok(_)) | Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreError),
+            Err(Ok(e)) => return Err(map_market_core_error(e)),
+            Err(Err(_)) | Ok(Err(_)) => return Err(Error::MarketCoreCallFailed),
         };
         if payout > 0 {
             Self::record_return(env, core, market_id, payout)?;
@@ -11349,10 +11395,6 @@ mod test {
 
     #[test]
     fn market_core_slippage_error_remapped_to_treasury_code() {
-        assert_eq!(
-            market_core::Error::SlippageExceeded as u32,
-            CORE_SLIPPAGE_EXCEEDED
-        );
         let f = fixture();
         let quote = f.market_core.quote_sell(&f.market_id, &Outcome::Yes, &USDC);
         f.treasury
@@ -11378,6 +11420,74 @@ mod test {
             )
             .unwrap_err();
         assert_ne!(err, Ok(Error::SlippageExceeded));
+        // …and the deadline itself surfaces as the typed variant (#490).
+        assert_eq!(err, Ok(Error::MarketCoreDeadlineExpired));
+    }
+
+    /// `map_market_core_code` and `map_market_core_error` are one table:
+    /// every market-core variant decodes to the same treasury code through
+    /// both entry points, and a non-contract host error never decodes at all.
+    #[test]
+    fn market_core_code_mapping_matches_typed_mapping() {
+        let all = [
+            market_core::Error::NotInitialized,
+            market_core::Error::Paused,
+            market_core::Error::InvalidFee,
+            market_core::Error::InvalidAmount,
+            market_core::Error::InvalidProbability,
+            market_core::Error::InvalidCloseTime,
+            market_core::Error::MarketNotFound,
+            market_core::Error::MarketNotOpen,
+            market_core::Error::MarketClosed,
+            market_core::Error::NotClosedYet,
+            market_core::Error::NotFinal,
+            market_core::Error::SlippageExceeded,
+            market_core::Error::InsufficientShares,
+            market_core::Error::InsufficientLiquidity,
+            market_core::Error::MarketTooLarge,
+            market_core::Error::NothingToRedeem,
+            market_core::Error::AlreadyClaimed,
+            market_core::Error::Overflow,
+            market_core::Error::DeadlineExpired,
+            market_core::Error::LimitPriceExceeded,
+            market_core::Error::PriceImpactTooHigh,
+            market_core::Error::PriceBandExceeded,
+            market_core::Error::NoPendingWiring,
+            market_core::Error::InvalidWiring,
+            market_core::Error::NoPendingAdmin,
+            market_core::Error::PendingAdminExpired,
+            market_core::Error::ObservationTooOld,
+            market_core::Error::RedemptionWindowOpen,
+            market_core::Error::RedemptionClosed,
+            market_core::Error::NotSupported,
+            market_core::Error::BatchTooLarge,
+            market_core::Error::CollateralShortfall,
+            market_core::Error::InvalidCollateralParams,
+            market_core::Error::ResolverMismatch,
+            market_core::Error::NoPendingMarketResolver,
+            market_core::Error::MarketResolverNotReady,
+            market_core::Error::MarketResolverExpired,
+            market_core::Error::OldResolverConsentRequired,
+            market_core::Error::CollateralNotAllowed,
+            market_core::Error::MarketClosedOut,
+        ];
+        assert_eq!(all.len(), 40);
+        for m in all {
+            assert_eq!(
+                map_market_core_code(soroban_sdk::Error::from_contract_error(m as u32)),
+                map_market_core_error(m),
+                "{m:?}"
+            );
+        }
+        // Host errors (auth, budget, storage…) are not contract errors and
+        // must never be decoded into a market-core variant.
+        assert_eq!(
+            map_market_core_code(soroban_sdk::Error::from_type_and_code(
+                soroban_sdk::xdr::ScErrorType::Context,
+                soroban_sdk::xdr::ScErrorCode::InvalidInput
+            )),
+            Error::MarketCoreCallFailed
+        );
     }
 
     #[test]

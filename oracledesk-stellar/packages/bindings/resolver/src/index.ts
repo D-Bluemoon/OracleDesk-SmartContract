@@ -179,7 +179,16 @@ export const Errors = {
   1053: {message:"MarketCoreOverflow"},
   1054: {message:"MarketCoreSlippageExceeded"},
   1055: {message:"MarketCoreCallFailed"},
-  1056: {message:"RegistryCallFailed"}
+  1056: {message:"RegistryCallFailed"},
+  /**
+   * market-core `NotClosedYet`: `resolve` before the market's `close_time`.
+   */
+  1057: {message:"MarketCoreNotClosedYet"},
+  /**
+   * market-core `NotInitialized`: `resolve`/`void_market`/`get_config`
+   * on a core with no resolver wired.
+   */
+  1058: {message:"MarketCoreNotInitialized"}
 }
 
 /**

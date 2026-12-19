@@ -64,9 +64,12 @@ invocation reverts and no partial state survives a failed cross-call. The
 panicking generated methods are never used on the production path.
 
 `treasury`'s name-dispatched trade calls (`core_trade`, which invoke
-`buy`/`buy_v2` by symbol) cannot decode into `market_core::Error` without
-exporting that type, so they map the numeric `soroban_sdk::Error` with
-`map_market_core_code` using the same table.
+`buy`/`buy_v2` by symbol) map the numeric `soroban_sdk::Error` through
+`map_market_core_code`, which decodes it with the generated
+`TryFrom<soroban_sdk::Error>` on the imported enum and feeds the same
+exhaustive `map_market_core_error` table — one table, not two. Since #490
+both functions are exhaustive matches with no wildcard arm, so a new
+market-core variant fails to compile until it is classified.
 
 ### Host and auth failures
 
@@ -112,16 +115,82 @@ tests enforce:
 3. `map_market_core_error` and `map_market_core_code` produce the correct
    `MarketCore*` variant for each market-core failure.
 
-The `MarketCore*` remapping variants occupy `29..=40`. They surface a
-market-core failure under a treasury-owned code so callers never observe a
-raw market-core number. The semantic aliasing rules are:
+The `MarketCore*` remapping variants occupy `29..=40`, with the variants
+added by #490 (`MarketCorePaused`, `MarketCoreDeadlineExpired`,
+`MarketCoreLimitPriceExceeded`, `MarketCoreBreakerTripped`,
+`MarketCoreCollateralShortfall`, `MarketCoreInvalidMarketParams`,
+`MarketCoreRedemptionClosed`) continuing at `110..=116` until #498 moves
+the whole block into `2001..=2999`. They surface a market-core failure
+under a treasury-owned code so callers never observe a raw market-core
+number. The semantic aliasing rules are:
 
 - `market_core::SlippageExceeded` → `treasury::SlippageExceeded` (via
-  `core_trade`'s numeric path and `CORE_SLIPPAGE_EXCEEDED = 12`).
+  `core_trade`, which compares against `market_core::Error::SlippageExceeded`
+  directly; the hand-copied `CORE_SLIPPAGE_EXCEEDED` constant is gone).
 - `market_core::NotFinal` → `treasury::MarketNotFinal` (via `settle_market`,
   `do_redeem` and `do_claim`).
 - `market_core::NothingToRedeem` and `market_core::AlreadyClaimed` → `0`
   redeemed/claimed, not an error.
+- `market_core::PriceImpactTooHigh` and `market_core::PriceBandExceeded` →
+  one `MarketCoreBreakerTripped` (no caller treats them differently; the
+  backend already classes both as `BREAKER_TRIPPED`).
 
 Everything else surfaces as the specific `MarketCore*` named variant (allowing
-agents to act on it) or as `MarketCoreCallFailed` for the unmapped long tail.
+agents to act on it) or as `MarketCoreCallFailed` for variants no call site
+can reach.
+
+## Market-core classification table (#490)
+
+Every market-core `Error` variant, exhaustively classified in both
+`map_market_core_error` functions. `CallFailed` rows are explicit match arms
+with a comment in the source; they are not a wildcard.
+
+| market-core | code | treasury | resolver | reachable from |
+|---|---:|---|---|---|
+| `NotInitialized` | 1 | `MarketCoreCallFailed` | `MarketCoreNotInitialized` (1058) | resolver `get_config`, `resolve`/`void_market` wiring lookup |
+| `Paused` | 2 | `MarketCorePaused` (110) | `MarketCoreCallFailed` | treasury `create_market`, `buy_v2`, `sell_v2` |
+| `InvalidFee` | 3 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `InvalidAmount` | 4 | `MarketCoreInvalidAmount` (37) | `MarketCoreInvalidAmount` (1052) | both |
+| `InvalidProbability` | 5 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `InvalidCloseTime` | 6 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `MarketNotFound` | 7 | `MarketCoreMarketNotFound` (29) | `MarketCoreMarketNotFound` (1044) | both |
+| `MarketNotOpen` | 8 | `MarketCoreMarketNotOpen` (31) | `MarketCoreMarketNotOpen` (1046) | both |
+| `MarketClosed` | 9 | `MarketCoreMarketClosed` (32) | `MarketCoreMarketClosed` (1047) | both |
+| `NotClosedYet` | 10 | `MarketCoreCallFailed` | `MarketCoreNotClosedYet` (1057) | resolver `resolve` before `close_time` |
+| `NotFinal` | 11 | `MarketCoreNotFinal` (30) | `MarketCoreNotFinal` (1045) | both |
+| `SlippageExceeded` | 12 | `SlippageExceeded` (27) via `core_trade`, else `MarketCoreSlippageExceeded` (39) | `MarketCoreSlippageExceeded` (1054) | both |
+| `InsufficientShares` | 13 | `MarketCoreInsufficientShares` (34) | `MarketCoreInsufficientShares` (1049) | both |
+| `InsufficientLiquidity` | 14 | `MarketCoreInsufficientLiquidity` (33) | `MarketCoreInsufficientLiquidity` (1048) | both |
+| `MarketTooLarge` | 15 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `NothingToRedeem` | 16 | `MarketCoreNothingToRedeem` (36) → `0` in settlement | `MarketCoreNothingToRedeem` (1051) | both |
+| `AlreadyClaimed` | 17 | `MarketCoreAlreadyClaimed` (35) → `0` in settlement | `MarketCoreAlreadyClaimed` (1050) | both |
+| `Overflow` | 18 | `MarketCoreOverflow` (38) | `MarketCoreOverflow` (1053) | both |
+| `DeadlineExpired` | 19 | `MarketCoreDeadlineExpired` (111) | `MarketCoreCallFailed` | `agent_buy_v2`, `agent_sell_v2` |
+| `LimitPriceExceeded` | 20 | `MarketCoreLimitPriceExceeded` (112) | `MarketCoreCallFailed` | `_v2` trades |
+| `PriceImpactTooHigh` | 21 | `MarketCoreBreakerTripped` (113) | `MarketCoreCallFailed` | all trades |
+| `PriceBandExceeded` | 22 | `MarketCoreBreakerTripped` (113) | `MarketCoreCallFailed` | all trades |
+| `NoPendingWiring` | 23 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `InvalidWiring` | 24 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `NoPendingAdmin` | 25 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (admin entrypoints) |
+| `PendingAdminExpired` | 26 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (admin entrypoints) |
+| `ObservationTooOld` | 27 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (`observe`/`twap`) |
+| `RedemptionWindowOpen` | 28 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (`finalize_market`) |
+| `RedemptionClosed` | 29 | `MarketCoreRedemptionClosed` (116) | `MarketCoreCallFailed` | non-settlement redeem paths |
+| `NotSupported` | 30 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (legacy markets) |
+| `BatchTooLarge` | 31 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (batch entrypoints) |
+| `CollateralShortfall` | 32 | `MarketCoreCollateralShortfall` (114) | `MarketCoreCallFailed` | buy, create |
+| `InvalidCollateralParams` | 33 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (allow-list setup) |
+| `ResolverMismatch` | 34 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `NoPendingMarketResolver` | 35 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `MarketResolverNotReady` | 36 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `MarketResolverExpired` | 37 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `OldResolverConsentRequired` | 38 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `CollateralNotAllowed` | 39 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (allow-list setup) |
+| `MarketClosedOut` | 40 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (`finalize_market`/sweep) |
+
+The settlement paths (`settle_on`, `do_redeem`, `do_claim`,
+`sweep_retired`, `claim_pool_remainder`) keep their special cases —
+`NothingToRedeem`/`AlreadyClaimed` → `0`, `NotFinal` → `MarketNotFinal`,
+`RedemptionClosed` → `MarketClosedOut`/finalised — and route everything
+else through the same table instead of the legacy `MarketCoreError` (45),
+which stays in the enum as deprecated ABI.

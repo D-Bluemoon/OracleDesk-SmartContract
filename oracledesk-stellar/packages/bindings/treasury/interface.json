@@ -5145,6 +5145,16 @@
           },
           {
             "doc": "",
+            "name": "AgentStillActive",
+            "value": 108
+          },
+          {
+            "doc": "",
+            "name": "AgentUsageLive",
+            "value": 109
+          },
+          {
+            "doc": "",
             "name": "AlreadyMigrated",
             "value": 86
           },
@@ -5324,9 +5334,24 @@
             "value": 35
           },
           {
+            "doc": "market-core `PriceImpactTooHigh` / `PriceBandExceeded`: the trade tripped the market's breaker (both reject the whole invocation, so callers cannot tell them apart and share one variant).",
+            "name": "MarketCoreBreakerTripped",
+            "value": 113
+          },
+          {
             "doc": "",
             "name": "MarketCoreCallFailed",
             "value": 40
+          },
+          {
+            "doc": "market-core `CollateralShortfall`: inbound collateral delivered fewer units than the trade expected.",
+            "name": "MarketCoreCollateralShortfall",
+            "value": 114
+          },
+          {
+            "doc": "market-core `DeadlineExpired`: a `_v2` trade whose `deadline` passed.",
+            "name": "MarketCoreDeadlineExpired",
+            "value": 111
           },
           {
             "doc": "",
@@ -5347,6 +5372,16 @@
             "doc": "",
             "name": "MarketCoreInvalidAmount",
             "value": 37
+          },
+          {
+            "doc": "market-core `InvalidCloseTime` / `InvalidProbability` / `InvalidFee` / `MarketTooLarge`: `create_market` parameters the core rejects.",
+            "name": "MarketCoreInvalidMarketParams",
+            "value": 115
+          },
+          {
+            "doc": "market-core `LimitPriceExceeded`: a `_v2` trade worse than its limit.",
+            "name": "MarketCoreLimitPriceExceeded",
+            "value": 112
           },
           {
             "doc": "",
@@ -5377,6 +5412,16 @@
             "doc": "",
             "name": "MarketCoreOverflow",
             "value": 38
+          },
+          {
+            "doc": "market-core `Paused`: `create_market` / `buy_v2` / `sell_v2` while the market-core admin pause is on.",
+            "name": "MarketCorePaused",
+            "value": 110
+          },
+          {
+            "doc": "market-core `RedemptionClosed` on a non-settlement redeem path (the settlement paths special-case it into `MarketClosedOut` / a sweep).",
+            "name": "MarketCoreRedemptionClosed",
+            "value": 116
           },
           {
             "doc": "",

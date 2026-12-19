@@ -33,6 +33,12 @@ use market_core::Client as MarketCoreClient;
 pub const RESOLVER_ERROR_BASE: u32 = 1000;
 
 /// Map a market-core error to the resolver's cross-contract error range.
+///
+/// Exhaustive on purpose (#490): a new market-core variant fails to compile
+/// here until it is classified. The resolver only calls `resolve`,
+/// `void_market`, `get_market` and `get_config`, so their reachable
+/// conditions get named variants and everything else collapses to
+/// [`Error::MarketCoreCallFailed`] with the reason recorded below.
 fn map_market_core_error(e: market_core::Error) -> Error {
     use market_core::Error as M;
     match e {
@@ -47,7 +53,41 @@ fn map_market_core_error(e: market_core::Error) -> Error {
         M::InvalidAmount => Error::MarketCoreInvalidAmount,
         M::Overflow => Error::MarketCoreOverflow,
         M::SlippageExceeded => Error::MarketCoreSlippageExceeded,
-        _ => Error::MarketCoreCallFailed,
+        // Reachable from the resolver's own call sites (#490): `resolve`
+        // before `close_time`, and `resolve`/`void_market`/`get_config` on a
+        // core that has no resolver wired.
+        M::NotClosedYet => Error::MarketCoreNotClosedYet,
+        M::NotInitialized => Error::MarketCoreNotInitialized,
+        // Raised only by market-core entrypoints the resolver never calls
+        // (trading, settlement, creation, and the admin/wiring handshakes
+        // beyond `market_resolver_of`).
+        M::Paused
+        | M::InvalidFee
+        | M::InvalidProbability
+        | M::InvalidCloseTime
+        | M::MarketTooLarge
+        | M::DeadlineExpired
+        | M::LimitPriceExceeded
+        | M::PriceImpactTooHigh
+        | M::PriceBandExceeded
+        | M::NoPendingWiring
+        | M::InvalidWiring
+        | M::NoPendingAdmin
+        | M::PendingAdminExpired
+        | M::ObservationTooOld
+        | M::RedemptionWindowOpen
+        | M::RedemptionClosed
+        | M::NotSupported
+        | M::BatchTooLarge
+        | M::CollateralShortfall
+        | M::InvalidCollateralParams
+        | M::ResolverMismatch
+        | M::NoPendingMarketResolver
+        | M::MarketResolverNotReady
+        | M::MarketResolverExpired
+        | M::OldResolverConsentRequired
+        | M::CollateralNotAllowed
+        | M::MarketClosedOut => Error::MarketCoreCallFailed,
     }
 }
 
@@ -765,6 +805,12 @@ pub enum Error {
     MarketCoreSlippageExceeded    = 1054,
     MarketCoreCallFailed          = 1055,
     RegistryCallFailed            = 1056,
+    // ── #490: market-core conditions the resolver's own calls can hit ─────
+    /// market-core `NotClosedYet`: `resolve` before the market's `close_time`.
+    MarketCoreNotClosedYet        = 1057,
+    /// market-core `NotInitialized`: `resolve`/`void_market`/`get_config`
+    /// on a core with no resolver wired.
+    MarketCoreNotInitialized      = 1058,
 }
 
 #[contracttype]

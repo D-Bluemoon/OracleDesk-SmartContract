@@ -4024,9 +4024,19 @@
             "value": 1046
           },
           {
+            "doc": "market-core `NotClosedYet`: `resolve` before the market's `close_time`.",
+            "name": "MarketCoreNotClosedYet",
+            "value": 1057
+          },
+          {
             "doc": "",
             "name": "MarketCoreNotFinal",
             "value": 1045
+          },
+          {
+            "doc": "market-core `NotInitialized`: `resolve`/`void_market`/`get_config` on a core with no resolver wired.",
+            "name": "MarketCoreNotInitialized",
+            "value": 1058
           },
           {
             "doc": "",
