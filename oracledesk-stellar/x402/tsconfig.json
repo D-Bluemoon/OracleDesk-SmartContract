@@ -6,5 +6,5 @@
     "rootDir": "..",
     "outDir": "./dist"
   },
-  "include": ["*.ts", "test/*.ts", "../agents/core/merkle.ts", "../agents/core/trace.ts"]
+  "include": ["*.ts", "test/*.ts"]
 }

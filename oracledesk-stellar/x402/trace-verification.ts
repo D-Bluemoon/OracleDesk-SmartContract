@@ -1,6 +1,10 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { verifyBatchTraceProof, verifyInclusion, type BatchTraceProof } from "../agents/core/merkle.js";
-export type { BatchTraceProof, TraceLeafV2 } from "../agents/core/merkle.js";
+import {
+  verifyBatchTraceProof,
+  verifyInclusion,
+  type BatchTraceProof,
+} from "@oracledesk/core/merkle";
+export type { BatchTraceProof, TraceLeafV2 } from "@oracledesk/core/merkle";
 
 export type TraceVerdict =
   | { tag: "Valid"; values?: void }

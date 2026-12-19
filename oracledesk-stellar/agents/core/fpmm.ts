@@ -1,3 +1,4 @@
+// Generated from packages/core/src/fpmm.ts; do not edit
 /*
  * TypeScript/BigInt mirror of contracts/market-core/src/math.rs and
  * model/fpmm_model.py. Kept in lockstep with both by the committed

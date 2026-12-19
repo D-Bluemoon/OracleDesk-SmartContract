@@ -4,6 +4,7 @@
   "type": "module",
   "workspaces": [
     "packages/bindings/*",
+    "packages/core",
     "agents",
     "x402",
     "scripts/deployer",

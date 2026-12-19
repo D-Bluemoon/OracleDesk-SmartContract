@@ -1,0 +1,101 @@
+{
+  "note": "Golden vectors for @oracledesk/core canonicalize. For each case, replay `input` through canonicalize and assert the result equals `canonical`; when `bigintInput` (a decimal string) is present instead, pass BigInt(bigintInput). The negative-zero case stores -0 literally (JSON.parse preserves it).",
+  "cases": [
+    {
+      "name": "key-order-top",
+      "input": {
+        "b": 2,
+        "a": 1,
+        "c": 3
+      },
+      "canonical": "{\"a\":1,\"b\":2,\"c\":3}"
+    },
+    {
+      "name": "key-order-nested",
+      "input": {
+        "outer": {
+          "z": 1,
+          "y": 2
+        },
+        "alpha": true
+      },
+      "canonical": "{\"alpha\":true,\"outer\":{\"y\":2,\"z\":1}}"
+    },
+    {
+      "name": "bigint-one",
+      "bigintInput": "1",
+      "canonical": "\"1\""
+    },
+    {
+      "name": "string-one",
+      "input": "1",
+      "canonical": "\"1\""
+    },
+    {
+      "name": "bigint-negative",
+      "bigintInput": "-9223372036854775808",
+      "canonical": "\"-9223372036854775808\""
+    },
+    {
+      "name": "nested-arrays",
+      "input": [
+        1,
+        [
+          2,
+          {
+            "b": [
+              3,
+              {
+                "d": 1,
+                "c": 2
+              }
+            ],
+            "a": 0
+          }
+        ]
+      ],
+      "canonical": "[1,[2,{\"a\":0,\"b\":[3,{\"c\":2,\"d\":1}]}]]"
+    },
+    {
+      "name": "unicode-astral-keys",
+      "input": {
+        "😀": 5,
+        "中": 4,
+        "é": 3,
+        "a": 2,
+        "Z": 1,
+        "𝄞": 6
+      },
+      "canonical": "{\"Z\":1,\"a\":2,\"é\":3,\"中\":4,\"𝄞\":6,\"😀\":5}"
+    },
+    {
+      "name": "negative-zero",
+      "input": -0,
+      "canonical": "0"
+    },
+    {
+      "name": "large-number-1e21",
+      "input": 1e+21,
+      "canonical": "1e+21"
+    },
+    {
+      "name": "null-and-falsy",
+      "input": {
+        "a": null,
+        "b": false,
+        "c": 0
+      },
+      "canonical": "{\"a\":null,\"b\":false,\"c\":0}"
+    },
+    {
+      "name": "empty-object",
+      "input": {},
+      "canonical": "{}"
+    },
+    {
+      "name": "empty-array",
+      "input": [],
+      "canonical": "[]"
+    }
+  ]
+}
