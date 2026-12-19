@@ -148,6 +148,73 @@ test("both networks advertised; each payment verifies/settles once with its own 
     await f.close();
   }
 });
+test("stellar:local advertises the SAC asset and settles through its facilitator", async () => {
+  const prev = process.env.X402_LOCAL_NETWORK;
+  process.env.X402_LOCAL_NETWORK = "1";
+  try {
+    const fake = await fakeFacilitator(["stellar:local"]);
+    const ledger = new MemoryPaymentLedger();
+    const app = createTraceApi({
+      repository: new MapTraceRepository(
+        new Map([["1", { traceId: "1", traceHash: hash, ipfsCid: "bafyfixture" }]]),
+      ),
+      ipfsGateway: "https://fixture.invalid/ipfs",
+      price: "1",
+      priceAsset: StrKey.encodeContract(Buffer.alloc(32, 7)),
+      ledger,
+      networks: [
+        {
+          network: "stellar:local",
+          payTo: destination,
+          facilitatorUrl: fake.url,
+          facilitatorApiKey: "local-key",
+        },
+      ],
+      fetchImpl: async () => new Response(bytes),
+      logger: quietLogger,
+    });
+    await app.locals.ready;
+    try {
+      const unpaid = await request(app).get("/traces/1");
+      assert.equal(unpaid.status, 402);
+      const accepts = requirements(unpaid);
+      assert.equal(accepts.length, 1);
+      assert.equal(accepts[0]!.network, "stellar:local");
+      assert.equal(accepts[0]!.amount, "10000000"); // $1.00 in 7-decimal stroops
+      assert.match(accepts[0]!.asset ?? "", /^C[A-Z2-7]{55}$/);
+
+      const key = Keypair.random();
+      const localTx = new TransactionBuilder(
+        new Account(key.publicKey(), "0"),
+        { fee: "100", networkPassphrase: Networks.STANDALONE },
+      )
+        .addOperation(Operation.manageData({ name: "fixture", value: "1" }))
+        .setTimeout(60)
+        .build()
+        .toXDR();
+      const header = Buffer.from(
+        JSON.stringify({
+          x402Version: 2,
+          accepted: accepts[0],
+          payload: { transaction: localTx },
+        }),
+      ).toString("base64");
+      const paid = await request(app)
+        .get("/traces/1")
+        .set("PAYMENT-SIGNATURE", header);
+      assert.equal(paid.status, 200, JSON.stringify(paid.body));
+      assert.equal(paid.body.traceHash, hash);
+      assert.deepEqual(paid.body.content, { reason: "fixture" });
+      assert.equal(fake.calls.filter((c) => c.kind === "verify").length, 1);
+      assert.equal(fake.calls.filter((c) => c.kind === "settle").length, 1);
+    } finally {
+      await fake.close();
+    }
+  } finally {
+    if (prev === undefined) delete process.env.X402_LOCAL_NETWORK;
+    else process.env.X402_LOCAL_NETWORK = prev;
+  }
+});
 for (const failure of ["missing", "gateway", "hash", "json", "timeout"])
   test(`${failure}: no verify or settlement`, async () => {
     const invalid = Buffer.from("not json");

@@ -5,7 +5,7 @@ import {
   type Transaction,
 } from "@stellar/stellar-sdk";
 
-export type ActionClass = "trade" | "create" | "trace" | "maintenance";
+export type ActionClass = "trade" | "create" | "trace" | "maintenance" | "protective";
 export type FeePercentile = "p50" | "p70" | "p90" | "p95" | "p99";
 
 export interface FeeDistribution {
@@ -87,6 +87,19 @@ export const DEFAULT_FEE_POLICY: Record<ActionClass, FeeRule> = {
     bumpMultiplier: 10,
     maxBumps: 1,
   },
+  // #479: protective operations (dispute, unwind_sell, health-factor
+  // close) bid near the top of the observed distribution and may bump
+  // more — they exist to *prevent* a worse loss, so they must not queue
+  // behind cheap normal-fee transactions.
+  protective: {
+    percentile: "p95",
+    minInclusion: 100n,
+    maxInclusion: 20_000n,
+    resourceMarginBps: 1_000,
+    maxTotalFee: 50_000_000n,
+    bumpMultiplier: 10,
+    maxBumps: 3,
+  },
 };
 
 const TRADE_METHODS = new Set([
@@ -114,11 +127,18 @@ const TRACE_METHODS = new Set([
   "publish_decision_trace",
   "publish_chained_decision_trace",
 ]);
+// #479: deadline-critical calls that protect the treasury. claim_dispute_bond
+// stays "maintenance" — collecting a bond has no deadline.
+const PROTECTIVE_METHODS = new Set(["dispute", "expire_dispute", "unwind_sell"]);
 
-export function feePolicyFor(method: string): ActionClass {
+export function feePolicyFor(method: string, scopeClass?: ActionClass): ActionClass {
+  // #479: a submission explicitly marked protective keeps its class
+  // regardless of which contract method it ends up calling.
+  if (scopeClass === "protective") return "protective";
   if (TRADE_METHODS.has(method)) return "trade";
   if (CREATE_METHODS.has(method)) return "create";
   if (TRACE_METHODS.has(method)) return "trace";
+  if (PROTECTIVE_METHODS.has(method)) return "protective";
   return "maintenance";
 }
 

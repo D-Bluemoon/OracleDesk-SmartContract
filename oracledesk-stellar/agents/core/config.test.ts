@@ -454,3 +454,37 @@ test("volatility estimator defaults", async () => {
     },
   );
 });
+
+test("backend_agents: live exclusive refuses a Backend-owned agent, dry-run passes (#487)", async () => {
+  const record = deployment({ backend_agents: [AGENT.publicKey()] });
+  const issues = await issuesOf(load(LIVE, { record }).run());
+  assert.ok(
+    issues.some((i) => i.includes("backend_agents")),
+    issues.join(" | "),
+  );
+  const cfg = await load({}, { record }).run();
+  assert.equal(cfg.mode, "dry-run");
+});
+
+test("AGENT_OWNERSHIP=shared-db requires the pg lease and the controls URL (#487)", async () => {
+  const issues = await issuesOf(load({ ...LIVE, AGENT_OWNERSHIP: "shared-db" }).run());
+  assert.ok(issues.some((i) => i.includes("AGENT_LEASE=pg")), issues.join(" | "));
+  assert.ok(issues.some((i) => i.includes("AGENT_CONTROLS_PG_URL")), issues.join(" | "));
+
+  const cfg = await load(
+    {
+      ...LIVE,
+      AGENT_OWNERSHIP: "shared-db",
+      AGENT_LEASE: "pg",
+      AGENT_LEASE_PG_URL: "postgres://u:p@lease.example/db",
+      AGENT_CONTROLS_PG_URL: "postgres://u:p@backend.example/db",
+      AGENT_CONTROLS_POLL_MS: "2000",
+    },
+  ).run();
+  assert.equal(cfg.mode, "live");
+});
+
+test("AGENT_CONTROLS_POLL_MS is validated", async () => {
+  const issues = await issuesOf(load({ AGENT_CONTROLS_POLL_MS: "50" }).run());
+  assert.ok(issues.some((i) => i.startsWith("AGENT_CONTROLS_POLL_MS")), issues.join(" | "));
+});

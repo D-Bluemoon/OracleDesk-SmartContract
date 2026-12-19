@@ -21,7 +21,7 @@ import {
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { openingsAllowed } from "./mode.js";
-import { recordPendingTrace } from "./traces.js";
+import { recordPendingTrace, traceKey } from "./traces.js";
 import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 import type { ExitParams, ExitSizingParams } from "../../core/exit.js";
 import { exitPass, inExitCooldown, recordBuyFill } from "./trader-exit.js";
@@ -309,8 +309,12 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
           cid,
           decisionHash,
         });
-        await publishChain(ctx, deps.adapter, deps.traceChain);
-        traceId = ctx.state.get<{ traceId?: bigint }>("traces", `${BigInt(market.marketId)}:buy:${built.hash}`)?.traceId;
+        // #482: publish just this decision trace — an unrelated stuck trace
+        // must not stop the trade, but trace-before-trade stays strict for
+        // the trade at hand.
+        const ownKey = traceKey({ marketId: BigInt(market.marketId), action: "buy", traceHash: built.hash });
+        await publishChain(ctx, deps.adapter, deps.traceChain, { only: ownKey });
+        traceId = ctx.state.get<{ traceId?: bigint }>("traces", ownKey)?.traceId;
         if (traceId === undefined) throw new Error("trace was not published before trade");
       }
       const submission = await ctx.submit(async () => {
@@ -344,7 +348,7 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
               })
             : await deps.adapter.agentBuyV2(args),
         };
-      }, `buy:${key}`);
+      }, `buy:${key}`, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
       if (submission.kind === "rejected") {
         const rejectedTrace = buildTrace({
           agent: "trader",

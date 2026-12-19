@@ -1745,6 +1745,15 @@
     "treasury::exit_floor": [
       "u64"
     ],
+    "treasury::fund_data_spend": [
+      "address",
+      "i128",
+      {
+        "bytes_n": {
+          "n": 32
+        }
+      }
+    ],
     "treasury::get_agent": [
       "address"
     ],

@@ -31,6 +31,8 @@ use market_core::Client as MarketCoreClient;
 
 /// Base discriminant for resolver error codes (ADR 0006: 1001..=1999).
 pub const RESOLVER_ERROR_BASE: u32 = 1000;
+/// Base discriminant for resolver-mapped callee errors (ADR 0006: 1101..=1199).
+pub const RESOLVER_MAPPED_BASE: u32 = 1100;
 
 /// Map a market-core error to the resolver's cross-contract error range.
 fn map_market_core_error(e: market_core::Error) -> Error {
@@ -679,92 +681,92 @@ pub struct BountyEscrow {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
-    Unauthorized = 2,
-    InvalidConfig = 3,
-    MarketAlreadyConfigured = 4,
-    MarketNotConfigured = 5,
-    WrongMode = 6,
-    MarketNotClosed = 7,
-    PriceUnavailable = 8,
-    StalePrice = 9,
-    InvalidPrice = 10,
-    NotSigner = 11,
-    AlreadyAttested = 12,
-    ThresholdNotReached = 13,
-    DisputeActive = 14,
-    DisputeWindowOpen = 15,
-    NoProposal = 16,
-    AlreadyFinalized = 17,
-    SpecHashMismatch = 18,
-    DeadlineNotReached = 19,
-    ResolutionAvailable = 20,
-    DomainMismatch = 21,
-    StaleRound = 22,
-    TooManySignatures = 23,
-    DisputeWindowClosed = 24,
-    NoDispute = 25,
-    CommitteeNotFound = 26,
-    RotationPending = 27,
-    RotationNotReady = 28,
-    RotationBoundExceeded = 29,
-    DuplicateMember = 30,
-    CommitteeTooLarge = 31,
-    EvidenceDisabled = 32,
-    EvidenceRequired = 33,
-    EvidenceNotFound = 34,
-    EvidenceAuthorMismatch = 35,
-    EvidenceMarketMismatch = 36,
-    EvidenceTooEarly = 37,
-    EvidenceAlreadyUsed = 38,
-    GuardianNotAllowed = 39,
-    TooManyCancels = 40,
-    SnapshotExists = 41,
+    NotInitialized = 1001,
+    Unauthorized = 1002,
+    InvalidConfig = 1003,
+    MarketAlreadyConfigured = 1004,
+    MarketNotConfigured = 1005,
+    WrongMode = 1006,
+    MarketNotClosed = 1007,
+    PriceUnavailable = 1008,
+    StalePrice = 1009,
+    InvalidPrice = 1010,
+    NotSigner = 1011,
+    AlreadyAttested = 1012,
+    ThresholdNotReached = 1013,
+    DisputeActive = 1014,
+    DisputeWindowOpen = 1015,
+    NoProposal = 1016,
+    AlreadyFinalized = 1017,
+    SpecHashMismatch = 1018,
+    DeadlineNotReached = 1019,
+    ResolutionAvailable = 1020,
+    DomainMismatch = 1021,
+    StaleRound = 1022,
+    TooManySignatures = 1023,
+    DisputeWindowClosed = 1024,
+    NoDispute = 1025,
+    CommitteeNotFound = 1026,
+    RotationPending = 1027,
+    RotationNotReady = 1028,
+    RotationBoundExceeded = 1029,
+    DuplicateMember = 1030,
+    CommitteeTooLarge = 1031,
+    EvidenceDisabled = 1032,
+    EvidenceRequired = 1033,
+    EvidenceNotFound = 1034,
+    EvidenceAuthorMismatch = 1035,
+    EvidenceMarketMismatch = 1036,
+    EvidenceTooEarly = 1037,
+    EvidenceAlreadyUsed = 1038,
+    GuardianNotAllowed = 1039,
+    TooManyCancels = 1040,
+    SnapshotExists = 1041,
     /// `accept_admin`/`cancel_admin_transfer` called with nothing proposed.
-    NoPendingAdmin = 42,
+    NoPendingAdmin = 1042,
     /// A proposed admin handover was not accepted within its `expires_at`.
-    PendingAdminExpired = 43,
+    PendingAdminExpired = 1043,
     /// #149: a bounty operation ran before `set_bounty_token`.
-    BountyTokenNotSet = 44,
+    BountyTokenNotSet = 1044,
     /// #149: bounty amounts must be positive.
-    InvalidBounty = 45,
+    InvalidBounty = 1045,
     /// #149: bounties are funded only before the market's `close_time`.
-    BountyFundingClosed = 46,
+    BountyFundingClosed = 1046,
     /// #149: a market's escrow has one funder; any other address can neither
     /// top it up nor reclaim it.
-    BountyFunderMismatch = 47,
+    BountyFunderMismatch = 1047,
     /// #149: no bounty was funded for this market.
-    NoBounty = 48,
+    NoBounty = 1048,
     /// #149: a bounty can be reclaimed only once the market is final.
-    BountyNotFinal = 49,
+    BountyNotFinal = 1049,
     /// #344: a guardian act is already scheduled for this market.
-    GuardianActPending = 50,
+    GuardianActPending = 1050,
     /// #344: no guardian act is scheduled for this market.
-    NoPendingGuardianAct = 51,
+    NoPendingGuardianAct = 1051,
     /// #344: the scheduled act's `eta` has not been reached.
-    GuardianActNotReady = 52,
+    GuardianActNotReady = 1052,
     /// #344: `accept_guardian`/`cancel_guardian_transfer` with nothing proposed.
-    NoPendingGuardian = 53,
+    NoPendingGuardian = 1053,
     /// #344: the guardian proposal expired.
-    PendingGuardianExpired = 54,
+    PendingGuardianExpired = 1054,
     /// #344: the caller is not a member of the veto committee.
-    NotVetoMember = 55,
+    NotVetoMember = 1055,
     /// #344: this member already vetoed the scheduled act.
-    AlreadyVetoed = 56,
-    // ── Cross-contract error range (ADR 0006, 1001..=1999) ──────────────────
-    MarketCoreMarketNotFound      = 1044,
-    MarketCoreNotFinal            = 1045,
-    MarketCoreMarketNotOpen       = 1046,
-    MarketCoreMarketClosed        = 1047,
-    MarketCoreInsufficientLiquidity = 1048,
-    MarketCoreInsufficientShares  = 1049,
-    MarketCoreAlreadyClaimed      = 1050,
-    MarketCoreNothingToRedeem     = 1051,
-    MarketCoreInvalidAmount       = 1052,
-    MarketCoreOverflow            = 1053,
-    MarketCoreSlippageExceeded    = 1054,
-    MarketCoreCallFailed          = 1055,
-    RegistryCallFailed            = 1056,
+    AlreadyVetoed = 1056,
+    // ── Cross-contract error range (ADR 0006, 1101..=1199) ──────────────────
+    MarketCoreMarketNotFound    = 1101,
+    MarketCoreNotFinal          = 1102,
+    MarketCoreMarketNotOpen     = 1103,
+    MarketCoreMarketClosed      = 1104,
+    MarketCoreInsufficientLiquidity = 1105,
+    MarketCoreInsufficientShares = 1106,
+    MarketCoreAlreadyClaimed    = 1107,
+    MarketCoreNothingToRedeem   = 1108,
+    MarketCoreInvalidAmount     = 1109,
+    MarketCoreOverflow          = 1110,
+    MarketCoreSlippageExceeded  = 1111,
+    MarketCoreCallFailed        = 1112,
+    RegistryCallFailed          = 1113,
 }
 
 #[contracttype]
@@ -5729,6 +5731,31 @@ mod test {
                 ),
             ),
         }
+    }
+
+    /// #480 / ADR 0006: own codes sit in 1001..=1099, mapped callee codes in
+    /// 1101..=1199; the literals cannot use the base constants
+    /// (`#[contracterror]` requires literals), so pin them here.
+    #[test]
+    fn error_codes_follow_adr_0006() {
+        assert_eq!(Error::NotInitialized as u32, RESOLVER_ERROR_BASE + 1);
+        assert_eq!(Error::AlreadyVetoed as u32, RESOLVER_ERROR_BASE + 56);
+        assert_eq!(Error::MarketCoreMarketNotFound as u32, RESOLVER_MAPPED_BASE + 1);
+        assert_eq!(Error::RegistryCallFailed as u32, RESOLVER_MAPPED_BASE + 13);
+        assert!(Error::RegistryCallFailed as u32 <= 1199);
+    }
+
+    #[test]
+    fn map_market_core_error_uses_mapped_range() {
+        assert_eq!(
+            map_market_core_error(market_core::Error::MarketNotFound) as u32,
+            1101
+        );
+        // Anything outside the named table collapses to MarketCoreCallFailed.
+        assert_eq!(
+            map_market_core_error(market_core::Error::Paused) as u32,
+            1112
+        );
     }
 
     /// Re-runs existing scenario tests (`#[test]` functions are plain functions

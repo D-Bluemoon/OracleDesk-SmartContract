@@ -81,29 +81,32 @@ const SPEC_DOMAIN: &[u8] = b"oracledesk:resolution-spec";
 const SPEC_V2_VERSION: u32 = 2;
 const MAX_CID_LEN: u32 = 128;
 
+/// Base discriminant for router error codes (ADR 0006: 4001..=4999).
+pub const ROUTER_ERROR_BASE: u32 = 4000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
+    NotInitialized = 4001,
     /// A `price`/`signers` config failed the resolver's own validation rules.
-    InvalidConfig = 2,
+    InvalidConfig = 4002,
     /// The envelope named a different network or market-core.
-    DomainMismatch = 3,
+    DomainMismatch = 4003,
     /// Empty or over-long trace content.
-    InvalidTrace = 4,
+    InvalidTrace = 4004,
     /// The router was asked to reveal a rule variant it does not support.
-    UnsupportedRule = 5,
+    UnsupportedRule = 4005,
     /// `TraceArgs.action` does not match the trade side.
-    ActionMismatch = 6,
+    ActionMismatch = 4006,
     /// The downstream trade returned no positive shares.
-    InvalidTradeResult = 7,
+    InvalidTradeResult = 4007,
     /// The supplied treasury is not wired to this router's market-core.
-    TreasuryMismatch = 8,
+    TreasuryMismatch = 4008,
     /// The resolver and market-core point at different contracts.
-    WiringMismatch = 9,
+    WiringMismatch = 4009,
     /// The resolver did not store the rule kind that was revealed.
-    RuleMismatch = 10,
+    RuleMismatch = 4010,
 }
 
 /// Mirrors the resolver's `RuleKind` view. The wasm import is built from the

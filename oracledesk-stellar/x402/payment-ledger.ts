@@ -597,7 +597,11 @@ export function paymentIdentity(
   auths: AuthCredential[];
 } {
   const network = payload.accepted.network;
-  if (network !== "stellar:testnet" && network !== "stellar:pubnet")
+  if (
+    network !== "stellar:testnet" &&
+    network !== "stellar:pubnet" &&
+    !(network === "stellar:local" && process.env.X402_LOCAL_NETWORK === "1")
+  )
     throw new Error("Unsupported payment network");
   if (
     !Number.isFinite(payload.accepted.maxTimeoutSeconds) ||
@@ -607,7 +611,11 @@ export function paymentIdentity(
   if (typeof payload.payload.transaction !== "string")
     throw new Error("Missing Stellar transaction");
   const passphrase =
-    network === "stellar:testnet" ? Networks.TESTNET : Networks.PUBLIC;
+    network === "stellar:testnet"
+      ? Networks.TESTNET
+      : network === "stellar:pubnet"
+        ? Networks.PUBLIC
+        : Networks.STANDALONE;
   const outer = TransactionBuilder.fromXDR(
     payload.payload.transaction.replace(/\s/g, ""),
     passphrase,

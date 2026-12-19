@@ -39,20 +39,23 @@ pub enum DataKey {
     Lock(Address, u64),
 }
 
+/// Base discriminant for signer-stake error codes (ADR 0006: 6001..=6999).
+pub const SIGNER_STAKE_ERROR_BASE: u32 = 6000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Error {
-    InsufficientBond = 1,
-    UnbondingStaked = 2,
-    TooEarlyToWithdraw = 3,
-    UnauthorizedSlash = 4,
-    SlashAmountTooLarge = 5,
-    InsufficientSlashAmount = 6,
-    InvalidConfig = 7,
-    NothingToWithdraw = 8,
-    TransferFailed = 9,
-    AlreadyLocked = 10,
-    NotLocked = 11,
+    InsufficientBond = 6001,
+    UnbondingStaked = 6002,
+    TooEarlyToWithdraw = 6003,
+    UnauthorizedSlash = 6004,
+    SlashAmountTooLarge = 6005,
+    InsufficientSlashAmount = 6006,
+    InvalidConfig = 6007,
+    NothingToWithdraw = 6008,
+    TransferFailed = 6009,
+    AlreadyLocked = 6010,
+    NotLocked = 6011,
 }
 
 #[contractevent]

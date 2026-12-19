@@ -104,6 +104,11 @@ export interface RefundExecutorOptions {
 export function passphraseFor(network: string): string {
   if (network === "stellar:testnet") return Networks.TESTNET;
   if (network === "stellar:pubnet") return Networks.PUBLIC;
+  // #481: the local quickstart network signs with the standalone passphrase.
+  // Only honoured when the local network was explicitly enabled.
+  if (network === "stellar:local" && process.env.X402_LOCAL_NETWORK === "1") {
+    return Networks.STANDALONE;
+  }
   throw new Error(`Unsupported refund network ${network}`);
 }
 

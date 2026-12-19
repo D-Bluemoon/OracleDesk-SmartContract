@@ -228,7 +228,6 @@ test("an unwind below the configured floor defers instead of dumping", async () 
     assert.equal(chain.calls.filter((c) => c.startsWith("sell")).length, 0, "a deferred unwind never dumps");
   }
 });
-});
 
 test("a first leg whose response is lost is reconciled from the position, not repeated", async () => {
   const { plan, chain, deps, limits } = setup();

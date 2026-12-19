@@ -116,7 +116,8 @@ export interface TraceListRepository {
   ): Promise<TraceListPage>;
 }
 export interface TracePaymentNetwork {
-  network: "stellar:testnet" | "stellar:pubnet";
+  /** `stellar:local` exists only for the hermetic quickstart E2E (#481). */
+  network: "stellar:testnet" | "stellar:pubnet" | "stellar:local";
   payTo: string;
   facilitatorUrl: string;
   facilitatorApiKey?: string;
@@ -146,6 +147,12 @@ export interface TraceApiOptions {
   /** Wait before also asking the next gateway (default 300 ms). */
   gatewayHedgeMs?: number;
   price: string;
+  /**
+   * #481: contract id of the asset `price` is denominated in (the local SAC
+   * has a different id than testnet USDC). When set, requirements carry an
+   * asset-amount price `{ amount, asset }` with `amount` in stroops.
+   */
+  priceAsset?: string;
   networks: TracePaymentNetwork[];
   fetchImpl?: typeof fetch;
   requireAllNetworks?: boolean;
@@ -298,6 +305,23 @@ export function facilitatorFor(
     metrics,
   );
 }
+/** USDC has 7 decimals; convert a decimal string to stroops with string arithmetic only. */
+export function usdcToStroops(amount: string): string {
+  const m = /^(\d+)(?:\.(\d{1,7}))?$/.exec(amount.trim());
+  if (!m) throw new Error(`invalid USDC amount ${JSON.stringify(amount)}`);
+  const frac = (m[2] ?? "").padEnd(7, "0");
+  return (BigInt(m[1]!) * 10_000_000n + BigInt(frac || "0")).toString();
+}
+
+/** The `price` a payment requirement carries: decimal string, or asset+stroops (#481). */
+export function priceRequirement(
+  options: Pick<TraceApiOptions, "price" | "priceAsset">,
+): string | { amount: string; asset: string } {
+  return options.priceAsset
+    ? { amount: usdcToStroops(options.price), asset: options.priceAsset }
+    : options.price;
+}
+
 export function buildRoutes(options: TraceApiOptions): RoutesConfig {
   return {
     "GET /traces/:traceId": {
@@ -305,7 +329,7 @@ export function buildRoutes(options: TraceApiOptions): RoutesConfig {
         scheme: "exact",
         network: n.network,
         payTo: n.payTo,
-        price: options.price,
+        price: priceRequirement(options),
         maxTimeoutSeconds: options.maxTimeoutSeconds ?? 60,
         extra: { paymentFlow: "authorization" },
       })),
@@ -588,7 +612,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
             scheme: "exact",
             network: n.network,
             payTo: n.payTo,
-            price: options.price,
+            price: priceRequirement(options),
             maxTimeoutSeconds: options.maxTimeoutSeconds ?? 60,
             extra: { paymentFlow: "authorization" },
           }),
