@@ -1083,20 +1083,20 @@ pub enum Error {
     AlreadyMigrated = 86,
     /// The ticket predates #277 (no `TicketMeta`) and cannot be cancelled;
     /// it still drains and can be transferred.
-    TicketNotCancellable = 100,
+    TicketNotCancellable = 77,
     /// `cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.
-    CancelTooEarly = 101,
+    CancelTooEarly = 78,
     // ── #320 core retirement ────────────────────────────────────────────
     /// The core was retired; it can never be current or legacy again.
-    CoreRetired = 102,
+    CoreRetired = 79,
     /// `retire_core` before `init_core_accounting` has run.
-    AccountingNotInitialized = 103,
+    AccountingNotInitialized = 80,
     /// `retire_core` while the core still has index entries or open exposure.
-    CoreNotDrained = 104,
+    CoreNotDrained = 81,
     /// The current market-core cannot be retired.
-    CoreIsCurrent = 105,
+    CoreIsCurrent = 82,
     /// `KnownCores` is full; retire a drained legacy core first.
-    TooManyCores = 106,
+    TooManyCores = 87,
     /// `sweep_retired` on a core that is not retired.
     CoreNotRetired = 88,
     // Holding-period / epoch gates (renumbered past the published range).
