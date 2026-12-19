@@ -33,29 +33,59 @@ All new events introduced in this issue carry an explicit version topic to enabl
 
 **Contract ID**: Defined in deployment manifest
 
-### Existing v0 Events
+Generated from `packages/bindings/market-core/interface.json` (the
+`contractspecv0` section of the built wasm). The first cell of each row is
+the on-chain prefix topic (the snake_case event symbol); **Topics** lists the
+remaining `#[topic]` fields in order and **Data** lists the data fields.
+`docs/events.md` rows with a backticked prefix are checked against the
+manifest by `scripts/gen-contract-docs/events-doc.test.mjs`.
 
-| Event Name | Topics | Data Fields | Emitted By |
-|---|---|---|---|
-| **MarketCreated** | market_id, creator, category | close_time, seed_amount, initial_yes_bps | create_market |
-| **Trade** | market_id, trader, outcome | is_buy, collateral_in, shares_out, fee_bps, reserve_yes_new, reserve_no_new | buy, sell, agent_buy, agent_sell (from treasury) |
-| **MarketResolved** | market_id, outcome? | (none) | resolve, void_market |
-| **Redeemed** | market_id, holder | payout | redeem, claim_lp_fees, claim_pool_remainder |
-| **FeesSwept** | market_id | amount | sweep_fees |
-| **FeesSweptTo** | market_id | amount, recipient | sweep_fees_to |
-
-### New v1 Events (This Issue)
-
-| Event Name | Topics | Data Fields | Emitted By | Rationale |
+| Prefix topic | Topics | Data | Versioned | Emitted by |
 |---|---|---|---|---|
-| **PoolRemainderClaimed** | version(u32), market_id, creator | payout | claim_pool_remainder | Creator withdraws LP remainder after finality |
-| **PausedSet** | version(u32) | paused: bool | set_paused | Admin pauses/resumes trading |
-| **DefaultFeeSet** | version(u32) | old_fee_bps, new_fee_bps | set_default_fee_bps | Admin updates market creation fee |
+| `admin_transfer_cancelled` | — | — | no | cancel_admin_transfer |
+| `admin_transfer_proposed` | — | new_admin: address | no | propose_admin |
+| `admin_transferred` | — | old: address, new: address | no | accept_admin |
+| `default_breaker_set` | version | max_impact_bps: u32, band_bps: u32 | yes | set_default_breaker |
+| `default_breaker_v2_set` | version | breaker: BreakerConfigV2 | yes | set_default_breaker_v2 |
+| `default_fee_set` | version | old_fee_bps: u32, new_fee_bps: u32 | yes | set_default_fee_bps |
+| `default_lp_expiry_set` | version | policy: LpExpiryPolicy | yes | set_default_lp_expiry |
+| `default_oracle_bucket_set` | version | old_secs: u32, new_secs: u32 | yes | set_default_oracle_bucket |
+| `default_redeem_horizon_set` | version | old_secs: u64, new_secs: u64 | yes | set_default_redeem_horizon |
+| `fees_swept` | market_id | amount: i128 | no | sweep_fees |
+| `fees_swept_to` | market_id | recipient: address, amount: i128 | no | sweep_fees |
+| `lp_fees_claimed` | market_id, creator | amount: i128 | no | claim_lp_fees |
+| `lp_transferred` | market_id | from: address, to: address | no | transfer_lp |
+| `market_created` | market_id | creator: address, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32 | no | create_market |
+| `market_finalized` | market_id | swept: i128, unclaimed_user: i128, dust: i128 | no | finalize_market |
+| `market_finalized_split` | market_id | protocol_fees: i128, protocol_recipient: address, residual: i128, residual_recipient: address, lp_amount: i128, lp_recipient: address | no | finalize_market |
+| `market_resolved` | market_id | outcome: option<{'value_type': {'udt': {'name': 'Outcome'}}}> | no | resolve, void_market |
+| `market_resolver_cancelled` | version, market_id | pending: address | yes | cancel_market_resolver |
+| `market_resolver_changed` | market_id | old: address, new: address | no | accept_market_resolver |
+| `market_resolver_proposed` | market_id | old: address, new: address, eta: u64 | no | propose_market_resolver |
+| `oracle_grown` | market_id | cardinality_next: u32 | no | grow_oracle |
+| `paused_set` | version | paused: bool | yes | set_paused |
+| `pool_remainder_claimed` | market_id, creator | payout: i128 | no | claim_pool_remainder, claim_pool_remainders |
+| `pool_remainder_claimed_v1` | version, market_id, creator | payout: i128 | yes | claim_pool_remainder, claim_pool_remainders |
+| `position_transferred` | market_id, from | to: address, outcome: Outcome, amount: i128 | no | transfer_position |
+| `positions_purged` | market_id | count: u32 | no | purge_closed_positions |
+| `protocol_fee_share_changed` | — | old: u32, new: u32 | no | set_protocol_fee_share_bps |
+| `redeemed` | market_id, holder | payout: i128 | no | redeem, redeem_many |
+| `resolver_changed` | — | old: address, new: address | no | accept_resolver |
+| `resolver_proposal_cancelled` | version | resolver: address | yes | cancel_resolver_proposal |
+| `resolver_proposed` | — | resolver: address | no | propose_resolver |
+| `trade` | market_id, trader | outcome: Outcome, is_buy: bool, collateral: i128, shares: i128, fee: i128, reserve_yes: i128, reserve_no: i128 | no | buy_v2, sell_v2 (via buy, sell) |
+| `treasury_changed` | — | old: address, new: address | no | accept_treasury |
+| `treasury_proposal_cancelled` | version | treasury: address | yes | cancel_treasury_proposal |
+| `treasury_proposed` | — | treasury: address | no | propose_treasury |
 
 **Emission Rules**:
-- `PoolRemainderClaimed`: After `lp_claimed` flag is set and collateral transferred
-- `PausedSet`: After pause state is updated
-- `DefaultFeeSet`: Read old fee **before** overwriting, emit both values
+- Admin setters publish exactly one event, after the storage write and
+  only when the call succeeds; a rejected setter emits nothing.
+- `pool_remainder_claimed_v1` is the versioned twin of
+  `pool_remainder_claimed`: both are published with the same
+  `market_id`/`creator`/`payout` so indexers can migrate at their own pace.
+- Indexers that count events per transaction see two events for a pool
+  remainder claim; they are the same fact.
 
 ---
 

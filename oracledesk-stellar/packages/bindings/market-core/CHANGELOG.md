@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3
+
+- New versioned events: `DefaultBreakerSet`, `DefaultBreakerV2Set`,
+  `DefaultOracleBucketSet`, `DefaultRedeemHorizonSet`, `DefaultLpExpirySet`,
+  `MarketResolverCancelled`, `ResolverProposalCancelled`,
+  `TreasuryProposalCancelled` (issue #494).
+- `PoolRemainderClaimedV1` is now published next to `PoolRemainderClaimed` at
+  both claim sites.
+
 ## 0.1.2
 
 - #351: `finalize_receipt` and `close_deadlines`, and the `FinalizeReceipt` type.
