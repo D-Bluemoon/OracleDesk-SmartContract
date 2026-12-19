@@ -323,6 +323,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `set_successor` | Signer | Admin |
 | `treasury` | `migrate_markets` | Signer | Admin, Agent |
 | `treasury` | `unwind_sell` | Signer | Agent |
+| `treasury` | `migrate_epochs` | Permissionless | moves epoch records between storage types; content unchanged |
+| `treasury` | `epoch_migration_status` | View | spec-verified pure read |
 | `reasoning-registry` | `action_grace` | View | spec-verified pure read |
 | `reasoning-registry` | `agent_chain_trace_at` | View | spec-verified pure read |
 | `reasoning-registry` | `extend_agent` | Permissionless | anyone may pay to extend an agent entry |
