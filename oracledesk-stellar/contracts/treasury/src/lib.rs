@@ -14,11 +14,17 @@ use soroban_sdk::{
 mod market_core {
     soroban_sdk::contractimport!(file = "market_core.wasm");
 }
-use market_core::{Category, Client as MarketCoreClient, Outcome};
+use market_core::{Category, Client as MarketCoreClient, MarketStatus, Outcome};
 
 const DAY_SECONDS: u64 = 86_400;
 const BUMP_THRESHOLD: u32 = 30 * 17_280;
 const BUMP_TO: u32 = 60 * 17_280;
+/// Delay before a *loosening* `TradeBoundPolicy` proposal becomes executable.
+/// Tightening applies instantly; this mirrors the asymmetric-change rule used
+/// for price policy on newer treasuries.
+const TRADE_BOUND_DELAY_SECS: u64 = DAY_SECONDS;
+/// Validation bound for `TradeBoundPolicy::max_deadline_secs`.
+const MAX_DEADLINE_CEILING_SECS: u64 = 7 * DAY_SECONDS;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,6 +51,32 @@ pub struct DailyUsage {
     pub amount: i128,
 }
 
+/// Policy gating the agent trade entrypoints (`agent_buy` / `agent_sell` and
+/// their `_v2` bounded variants). Default is all-false/zero, i.e. today's
+/// behaviour: legacy unbounded calls allowed, `limit_price_bps = 0` and any
+/// deadline accepted.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TradeBoundPolicy {
+    /// When true, `agent_buy` / `agent_sell` fail with `BoundRequired` and the
+    /// `_v2` entrypoints must carry a deadline (and, with `require_limit`, a
+    /// non-zero limit price).
+    pub require_bounds: bool,
+    /// Largest `deadline - now` accepted, seconds. 0 means no ceiling.
+    pub max_deadline_secs: u64,
+    /// When true (requires `require_bounds`), `limit_price_bps == 0` fails
+    /// with `LimitRequired`.
+    pub require_limit: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingTradeBoundPolicy {
+    pub policy: TradeBoundPolicy,
+    pub proposed_at: u64,
+    pub executable_at: u64,
+}
+
 #[contracttype]
 pub enum DataKey {
     Admin,
@@ -53,6 +85,8 @@ pub enum DataKey {
     Daily,
     Paused,
     Successor,
+    TradeBoundPolicy,
+    PendingTradeBound,
 }
 
 #[contracterror]
@@ -70,6 +104,22 @@ pub enum Error {
     InsufficientBalance = 9,
     Paused = 10,
     NoSuccessor = 11,
+    /// `close_trade` was called while the treasury still holds a live
+    /// position in a non-final market.
+    PositionStillOpen = 12,
+    /// Legacy unbounded `agent_buy` / `agent_sell` while
+    /// `TradeBoundPolicy::require_bounds` is on.
+    BoundRequired = 13,
+    /// `deadline <= ledger timestamp` on a bounded trade.
+    DeadlineInvalid = 14,
+    /// `deadline - now > TradeBoundPolicy::max_deadline_secs`.
+    DeadlineTooFar = 15,
+    /// `limit_price_bps == 0` while `TradeBoundPolicy::require_limit` is on.
+    LimitRequired = 16,
+    /// A `TradeBoundPolicy` loosening is already pending.
+    ProposalPending = 17,
+    /// `execute_trade_bound_policy` before `executable_at`.
+    TimelockActive = 18,
 }
 
 #[contractevent]
@@ -90,6 +140,18 @@ pub struct PositionClosed {
     #[topic]
     pub market_id: u64,
     pub amount: i128,
+}
+
+/// Emitted alongside `PositionClosed` with the facts the close was gated on.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExposureClosed {
+    #[topic]
+    pub market_id: u64,
+    pub amount: i128,
+    /// True when the market was already final on market-core; false when the
+    /// treasury's position (and LP remainder) was simply empty.
+    pub final_market: bool,
 }
 
 #[contractevent]
@@ -119,8 +181,43 @@ pub struct MarketMigrated {
     pub lp: bool,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TradeBoundPolicySet {
+    pub old: TradeBoundPolicy,
+    pub new: TradeBoundPolicy,
+    /// True when the change only tightened and applied instantly; false when
+    /// it went through the pending timelock.
+    pub immediate: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TradeBoundPolicyProposed {
+    pub policy: TradeBoundPolicy,
+    pub executable_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TradeBoundPolicyCancelled {
+    pub policy: TradeBoundPolicy,
+}
+
 #[contract]
 pub struct Treasury;
+
+/// Classification of a `TradeBoundPolicy` change, mirroring the asymmetric
+/// rule used for price policy: tightening is instant, loosening waits.
+enum BoundChange {
+    /// Identical policy — rejected as `InvalidConfig`.
+    None,
+    /// Every field moved toward stricter (or stayed equal, with at least one
+    /// stricter): applies immediately.
+    TightenOnly,
+    /// Any field moved looser: stored as pending until the delay elapses.
+    NeedsDelay,
+}
 
 #[contractimpl]
 impl Treasury {
@@ -180,6 +277,117 @@ impl Treasury {
     pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
         Self::require_admin(&env)?;
         env.storage().instance().set(&DataKey::Paused, &paused);
+        Ok(())
+    }
+
+    // ----- trade bound policy ------------------------------------------------
+    // A signed `agent_buy` envelope stays valid until its sequence number is
+    // consumed, so an unbounded legacy call can be replayed hours later at
+    // whatever price the market has moved to. `TradeBoundPolicy` lets the
+    // admin require every agent trade to carry a limit price and a near-term
+    // deadline. Tightening applies instantly; loosening waits
+    // `TRADE_BOUND_DELAY_SECS` so agents have a migration window.
+
+    /// The active trade bound policy (default: everything off).
+    pub fn trade_bound_policy(env: Env) -> Result<TradeBoundPolicy, Error> {
+        Self::get_config(env.clone())?;
+        Ok(Self::load_trade_bound_policy(&env))
+    }
+
+    /// The pending loosening proposal, if any.
+    pub fn pending_trade_bound_policy(
+        env: Env,
+    ) -> Result<Option<PendingTradeBoundPolicy>, Error> {
+        Self::get_config(env.clone())?;
+        Ok(env.storage().instance().get(&DataKey::PendingTradeBound))
+    }
+
+    /// Sets the trade bound policy. A change that only tightens applies
+    /// immediately; anything looser is stored as `PendingTradeBound` and
+    /// becomes executable after `TRADE_BOUND_DELAY_SECS` via
+    /// `execute_trade_bound_policy` (permissionless once due).
+    pub fn set_trade_bound_policy(env: Env, policy: TradeBoundPolicy) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        Self::validate_trade_bound_policy(&policy)?;
+        let old = Self::load_trade_bound_policy(&env);
+        match Self::trade_bound_change(&old, &policy) {
+            BoundChange::None => return Err(Error::InvalidConfig),
+            BoundChange::TightenOnly => {
+                env.storage().instance().set(&DataKey::TradeBoundPolicy, &policy);
+                // A pending loosening is superseded by the tighter policy.
+                env.storage().instance().remove(&DataKey::PendingTradeBound);
+                TradeBoundPolicySet {
+                    old,
+                    new: policy,
+                    immediate: true,
+                }
+                .publish(&env);
+            }
+            BoundChange::NeedsDelay => {
+                if env
+                    .storage()
+                    .instance()
+                    .has(&DataKey::PendingTradeBound)
+                {
+                    return Err(Error::ProposalPending);
+                }
+                let now = env.ledger().timestamp();
+                let pending = PendingTradeBoundPolicy {
+                    policy,
+                    proposed_at: now,
+                    executable_at: now + TRADE_BOUND_DELAY_SECS,
+                };
+                env.storage()
+                    .instance()
+                    .set(&DataKey::PendingTradeBound, &pending);
+                TradeBoundPolicyProposed {
+                    policy,
+                    executable_at: pending.executable_at,
+                }
+                .publish(&env);
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a pending loosening once its delay has elapsed. Permissionless:
+    /// the proposal was already admin-approved at `set_trade_bound_policy`.
+    pub fn execute_trade_bound_policy(env: Env) -> Result<(), Error> {
+        let pending: PendingTradeBoundPolicy = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTradeBound)
+            .ok_or(Error::InvalidConfig)?;
+        if env.ledger().timestamp() < pending.executable_at {
+            return Err(Error::TimelockActive);
+        }
+        let old = Self::load_trade_bound_policy(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::TradeBoundPolicy, &pending.policy);
+        env.storage().instance().remove(&DataKey::PendingTradeBound);
+        TradeBoundPolicySet {
+            old,
+            new: pending.policy,
+            immediate: false,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Admin-only: drops a pending loosening proposal.
+    pub fn cancel_trade_bound_policy(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let pending: PendingTradeBoundPolicy = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTradeBound)
+            .ok_or(Error::InvalidConfig)?;
+        env.storage().instance().remove(&DataKey::PendingTradeBound);
+        TradeBoundPolicyCancelled {
+            policy: pending.policy,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -303,6 +511,7 @@ impl Treasury {
         Self::assert_not_paused(&env)?;
         let config = Self::get_config(env.clone())?;
         config.agent.require_auth();
+        Self::check_bound(&env, bound)?;
         if collateral_in <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -392,6 +601,7 @@ impl Treasury {
         Self::assert_not_paused(&env)?;
         let config = Self::get_config(env.clone())?;
         config.agent.require_auth();
+        Self::check_bound(&env, bound)?;
         let treasury_addr = env.current_contract_address();
         let client = MarketCoreClient::new(&env, &config.market_core);
         Ok(match bound {
@@ -417,6 +627,13 @@ impl Treasury {
     /// Marks a market's exposure as exited. Pure bookkeeping (see
     /// `MarketExposure`) for the future exposure dashboard; it does not move
     /// funds or free the cumulative per-market cap.
+    ///
+    /// Gated on market-core facts: the close only succeeds when the market is
+    /// already final (`Resolved`/`Void`) or the treasury's position — shares
+    /// *and* unclaimed creator LP — is empty. Closing a final market marks the
+    /// exposure exited for dashboards; settlement still collects the
+    /// position. A live position in an open market returns
+    /// `Error::PositionStillOpen`.
     pub fn close_trade(env: Env, market_id: u64) -> Result<i128, Error> {
         let config = Self::get_config(env.clone())?;
         config.agent.require_auth();
@@ -424,10 +641,26 @@ impl Treasury {
         if !exposure.open {
             return Err(Error::MarketNotOpen);
         }
+        let treasury_addr = env.current_contract_address();
+        let client = MarketCoreClient::new(&env, &config.market_core);
+        let market = client.get_market(&market_id);
+        let position = client.get_position(&market_id, &treasury_addr);
+        let lp_open = market.creator == treasury_addr && !market.lp_claimed;
+        let final_market = !matches!(market.status, MarketStatus::Open);
+        let empty = position.yes == 0 && position.no == 0 && !lp_open;
+        if !final_market && !empty {
+            return Err(Error::PositionStillOpen);
+        }
         exposure.open = false;
         let amount = exposure.amount;
         Self::save_market(&env, market_id, &exposure);
         PositionClosed { market_id, amount }.publish(&env);
+        ExposureClosed {
+            market_id,
+            amount,
+            final_market,
+        }
+        .publish(&env);
         Ok(amount)
     }
 
@@ -550,6 +783,86 @@ impl Treasury {
 }
 
 impl Treasury {
+    fn load_trade_bound_policy(env: &Env) -> TradeBoundPolicy {
+        env.storage()
+            .instance()
+            .get(&DataKey::TradeBoundPolicy)
+            .unwrap_or(TradeBoundPolicy {
+                require_bounds: false,
+                max_deadline_secs: 0,
+                require_limit: false,
+            })
+    }
+
+    fn validate_trade_bound_policy(policy: &TradeBoundPolicy) -> Result<(), Error> {
+        if policy.max_deadline_secs > MAX_DEADLINE_CEILING_SECS {
+            return Err(Error::InvalidConfig);
+        }
+        // A limit requirement without bounds is meaningless: the legacy
+        // entrypoints carry no limit at all.
+        if policy.require_limit && !policy.require_bounds {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(())
+    }
+
+    /// Maps each field to an i128 where larger means looser, so the generic
+    /// tighten-only comparison applies: `require_bounds`/`require_limit`
+    /// false→true tightens; `max_deadline_secs` 0 (unbounded) is the largest
+    /// value, so 0→n tightens and n→0 loosens.
+    fn bound_caps(policy: &TradeBoundPolicy) -> [i128; 3] {
+        [
+            if policy.require_bounds { 0 } else { 1 },
+            if policy.require_limit { 0 } else { 1 },
+            if policy.max_deadline_secs == 0 {
+                i128::MAX
+            } else {
+                policy.max_deadline_secs as i128
+            },
+        ]
+    }
+
+    fn trade_bound_change(old: &TradeBoundPolicy, new: &TradeBoundPolicy) -> BoundChange {
+        let old = Self::bound_caps(old);
+        let new = Self::bound_caps(new);
+        let mut tightened = false;
+        for (o, n) in old.iter().zip(new.iter()) {
+            if n > o {
+                return BoundChange::NeedsDelay;
+            }
+            if n < o {
+                tightened = true;
+            }
+        }
+        if tightened {
+            BoundChange::TightenOnly
+        } else {
+            BoundChange::None
+        }
+    }
+
+    /// Enforces `TradeBoundPolicy` on the agent trade helpers. `bound` is
+    /// `None` for the legacy `agent_buy` / `agent_sell` entrypoints and
+    /// `Some((limit_price_bps, deadline))` for the `_v2` variants.
+    fn check_bound(env: &Env, bound: Option<(u32, u64)>) -> Result<(), Error> {
+        let policy = Self::load_trade_bound_policy(env);
+        if !policy.require_bounds {
+            return Ok(());
+        }
+        let (limit, deadline) = bound.ok_or(Error::BoundRequired)?;
+        let now = env.ledger().timestamp();
+        if deadline <= now {
+            return Err(Error::DeadlineInvalid);
+        }
+        if policy.max_deadline_secs != 0 && deadline - now > policy.max_deadline_secs {
+            return Err(Error::DeadlineTooFar);
+        }
+        if policy.require_limit && limit == 0 {
+            return Err(Error::LimitRequired);
+        }
+        Ok(())
+    }
+
     fn require_admin(env: &Env) -> Result<(), Error> {
         let admin: Address = env
             .storage()
@@ -779,6 +1092,9 @@ mod test {
                 .try_agent_buy(&f.market_id, &Outcome::Yes, &(20 * 10_000_000_i128), &0),
             Err(Ok(Error::MarketCapExceeded))
         );
+        // close_trade is gated on market finality or an empty position; void
+        // the market so the close is truthful even though shares remain.
+        f.market_core.void_market(&f.market_id);
         assert_eq!(
             f.treasury.try_close_trade(&f.market_id),
             Ok(Ok(40 * 10_000_000_i128))
@@ -801,9 +1117,13 @@ mod test {
         let f = fixture();
         f.treasury
             .agent_buy(&f.market_id, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
+        // close_trade requires a final market or an empty position; void each
+        // market before closing it (positions are never sold back here).
+        f.market_core.void_market(&f.market_id);
         f.treasury.close_trade(&f.market_id);
+        let creator = f.market_core.get_market(&f.market_id).creator;
         let second_market = f.market_core.create_market(
-            &f.market_core.get_market(&f.market_id).creator,
+            &creator,
             &BytesN::from_array(&f.env, &[12u8; 32]),
             &BytesN::from_array(&f.env, &[112u8; 32]),
             &String::from_str(&f.env, "ipfs://treasury-market-2"),
@@ -814,17 +1134,31 @@ mod test {
         );
         f.treasury
             .agent_buy(&second_market, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
+        f.market_core.void_market(&second_market);
         f.treasury.close_trade(&second_market);
+        let third_market = f.market_core.create_market(
+            &creator,
+            &BytesN::from_array(&f.env, &[112u8; 32]),
+            &BytesN::from_array(&f.env, &[212u8; 32]),
+            &String::from_str(&f.env, "ipfs://treasury-market-3"),
+            &Category::Crypto,
+            &MARKET_CLOSE,
+            &(100 * 10_000_000_i128),
+            &5000u32,
+        );
         f.treasury
-            .agent_buy(&f.market_id, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
-        f.treasury.close_trade(&f.market_id);
+            .agent_buy(&third_market, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
         // 60 already used today (the daily cap); one more real trade of any
-        // size must be rejected for exceeding it.
+        // size must be rejected for exceeding it. The market must still be
+        // open: the cap check runs after the market-core call, so a voided
+        // market would fail for a different reason.
         assert_eq!(
             f.treasury
-                .try_agent_buy(&f.market_id, &Outcome::Yes, &(10 * 10_000_000_i128), &0),
+                .try_agent_buy(&third_market, &Outcome::Yes, &(10 * 10_000_000_i128), &0),
             Err(Ok(Error::DailyCapExceeded))
         );
+        f.market_core.void_market(&third_market);
+        f.treasury.close_trade(&third_market);
     }
 
     #[test]
@@ -832,10 +1166,22 @@ mod test {
         let f = fixture();
         f.treasury
             .agent_buy(&f.market_id, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
+        f.market_core.void_market(&f.market_id);
         f.treasury.close_trade(&f.market_id);
         f.env.ledger().set_timestamp(1_000 + DAY_SECONDS);
+        // The first market is voided; trade a fresh one after the window.
+        let second_market = f.market_core.create_market(
+            &f.market_core.get_market(&f.market_id).creator,
+            &BytesN::from_array(&f.env, &[13u8; 32]),
+            &BytesN::from_array(&f.env, &[113u8; 32]),
+            &String::from_str(&f.env, "ipfs://treasury-market-next-day"),
+            &Category::Crypto,
+            &MARKET_CLOSE,
+            &(100 * 10_000_000_i128),
+            &5000u32,
+        );
         f.treasury
-            .agent_buy(&f.market_id, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
+            .agent_buy(&second_market, &Outcome::Yes, &(20 * 10_000_000_i128), &0);
         assert_eq!(f.treasury.daily_usage().amount, 20 * 10_000_000_i128);
     }
 
@@ -1359,5 +1705,336 @@ mod test {
             f.market_core.get_position(&f.market_id, &f.treasury_id).yes,
             0
         );
+    }
+
+    // ----- trade bound policy (#483 draft) ------------------------------------
+
+    const BOUND_POLICY_ON: TradeBoundPolicy = TradeBoundPolicy {
+        require_bounds: true,
+        max_deadline_secs: 900,
+        require_limit: false,
+    };
+
+    fn enable_bounds(f: &Fixture) {
+        f.treasury.set_trade_bound_policy(&BOUND_POLICY_ON);
+    }
+
+    #[test]
+    fn trade_bound_policy_defaults_to_current_behaviour() {
+        let f = fixture();
+        assert_eq!(
+            f.treasury.trade_bound_policy(),
+            TradeBoundPolicy {
+                require_bounds: false,
+                max_deadline_secs: 0,
+                require_limit: false,
+            }
+        );
+        assert_eq!(f.treasury.pending_trade_bound_policy(), None);
+        // Legacy unbounded calls still work with the flag off.
+        f.treasury
+            .agent_buy(&f.market_id, &Outcome::Yes, &(10_000_000_i128), &0);
+    }
+
+    #[test]
+    fn tightening_applies_immediately_and_blocks_legacy_trades() {
+        let f = fixture();
+        enable_bounds(&f);
+        assert_eq!(f.treasury.trade_bound_policy(), BOUND_POLICY_ON);
+
+        assert_eq!(
+            f.treasury
+                .try_agent_buy(&f.market_id, &Outcome::Yes, &(10_000_000_i128), &0),
+            Err(Ok(Error::BoundRequired))
+        );
+        let quote = f
+            .market_core
+            .quote_sell(&f.market_id, &Outcome::Yes, &(1_000_000_i128));
+        assert_eq!(
+            f.treasury
+                .try_agent_sell(&f.market_id, &Outcome::Yes, &(1_000_000_i128), &quote),
+            Err(Ok(Error::BoundRequired))
+        );
+        // Rejected trades consume no cap budget.
+        assert_eq!(f.treasury.daily_usage().amount, 0);
+    }
+
+    #[test]
+    fn bounded_trades_enforce_deadline_window() {
+        let f = fixture();
+        enable_bounds(&f);
+        let now = f.env.ledger().timestamp();
+
+        assert_eq!(
+            f.treasury.try_agent_buy_v2(
+                &f.market_id,
+                &Outcome::Yes,
+                &(10_000_000_i128),
+                &0,
+                &0u32,
+                &now,
+            ),
+            Err(Ok(Error::DeadlineInvalid))
+        );
+        assert_eq!(
+            f.treasury.try_agent_buy_v2(
+                &f.market_id,
+                &Outcome::Yes,
+                &(10_000_000_i128),
+                &0,
+                &0u32,
+                &(now + 901),
+            ),
+            Err(Ok(Error::DeadlineTooFar))
+        );
+        assert_eq!(f.treasury.daily_usage().amount, 0);
+
+        // Exactly at the ceiling and comfortably inside it both succeed.
+        f.treasury.agent_buy_v2(
+            &f.market_id,
+            &Outcome::Yes,
+            &(10_000_000_i128),
+            &0,
+            &0u32,
+            &(now + 900),
+        );
+        assert_eq!(f.treasury.daily_usage().amount, 10_000_000);
+    }
+
+    #[test]
+    fn require_limit_rejects_zero_limit_price() {
+        let f = fixture();
+        enable_bounds(&f);
+        // Tightening require_limit on top of the active policy is instant.
+        f.treasury.set_trade_bound_policy(&TradeBoundPolicy {
+            require_bounds: true,
+            max_deadline_secs: 900,
+            require_limit: true,
+        });
+        let now = f.env.ledger().timestamp();
+        assert_eq!(
+            f.treasury.try_agent_buy_v2(
+                &f.market_id,
+                &Outcome::Yes,
+                &(10_000_000_i128),
+                &0,
+                &0u32,
+                &(now + 600),
+            ),
+            Err(Ok(Error::LimitRequired))
+        );
+        assert!(f
+            .treasury
+            .agent_buy_v2(
+                &f.market_id,
+                &Outcome::Yes,
+                &(10_000_000_i128),
+                &0,
+                &6000u32,
+                &(now + 600),
+            )
+            > 0);
+    }
+
+    #[test]
+    fn loosening_waits_for_delay_then_executes() {
+        let f = fixture();
+        enable_bounds(&f);
+        let now = f.env.ledger().timestamp();
+
+        // Turning the policy off is a loosening: stored as pending.
+        let off = TradeBoundPolicy {
+            require_bounds: false,
+            max_deadline_secs: 0,
+            require_limit: false,
+        };
+        f.treasury.set_trade_bound_policy(&off);
+        let pending = f.treasury.pending_trade_bound_policy().unwrap();
+        assert_eq!(pending.policy, off);
+        assert_eq!(pending.executable_at, now + DAY_SECONDS);
+        // The active policy is unchanged until execution.
+        assert_eq!(f.treasury.trade_bound_policy(), BOUND_POLICY_ON);
+
+        // A second proposal while one is pending is rejected.
+        assert_eq!(
+            f.treasury.try_set_trade_bound_policy(&TradeBoundPolicy {
+                require_bounds: false,
+                max_deadline_secs: 100,
+                require_limit: false,
+            }),
+            Err(Ok(Error::ProposalPending))
+        );
+
+        // Too early to execute.
+        assert_eq!(
+            f.treasury.try_execute_trade_bound_policy(),
+            Err(Ok(Error::TimelockActive))
+        );
+        f.env
+            .ledger()
+            .set_timestamp(now + TRADE_BOUND_DELAY_SECS);
+        f.treasury.execute_trade_bound_policy();
+        assert_eq!(f.treasury.trade_bound_policy(), off);
+        assert_eq!(f.treasury.pending_trade_bound_policy(), None);
+        // Legacy calls work again.
+        f.treasury
+            .agent_buy(&f.market_id, &Outcome::Yes, &(10_000_000_i128), &0);
+    }
+
+    #[test]
+    fn cancel_trade_bound_policy_clears_pending() {
+        let f = fixture();
+        enable_bounds(&f);
+        f.treasury.set_trade_bound_policy(&TradeBoundPolicy {
+            require_bounds: false,
+            max_deadline_secs: 0,
+            require_limit: false,
+        });
+        assert!(f.treasury.pending_trade_bound_policy().is_some());
+        f.treasury.cancel_trade_bound_policy();
+        assert_eq!(f.treasury.pending_trade_bound_policy(), None);
+        assert_eq!(f.treasury.trade_bound_policy(), BOUND_POLICY_ON);
+    }
+
+    #[test]
+    fn trade_bound_policy_validation() {
+        let f = fixture();
+        // Above the ceiling.
+        assert_eq!(
+            f.treasury.try_set_trade_bound_policy(&TradeBoundPolicy {
+                require_bounds: true,
+                max_deadline_secs: MAX_DEADLINE_CEILING_SECS + 1,
+                require_limit: false,
+            }),
+            Err(Ok(Error::InvalidConfig))
+        );
+        // require_limit without require_bounds.
+        assert_eq!(
+            f.treasury.try_set_trade_bound_policy(&TradeBoundPolicy {
+                require_bounds: false,
+                max_deadline_secs: 0,
+                require_limit: true,
+            }),
+            Err(Ok(Error::InvalidConfig))
+        );
+        // Identical to the default policy.
+        assert_eq!(
+            f.treasury.try_set_trade_bound_policy(&TradeBoundPolicy {
+                require_bounds: false,
+                max_deadline_secs: 0,
+                require_limit: false,
+            }),
+            Err(Ok(Error::InvalidConfig))
+        );
+        // Non-admin cannot set the policy.
+        let not_admin = Address::generate(&f.env);
+        f.env.set_auths(&[]);
+        assert!(f
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &not_admin,
+                invoke: &MockAuthInvoke {
+                    contract: &f.treasury_id,
+                    fn_name: "set_trade_bound_policy",
+                    args: (BOUND_POLICY_ON,).into_val(&f.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_set_trade_bound_policy(&BOUND_POLICY_ON)
+            .is_err());
+    }
+
+    // ----- close_trade gating (#486 draft) ------------------------------------
+
+    #[test]
+    fn close_trade_rejects_live_position() {
+        let f = fixture();
+        f.treasury
+            .agent_buy(&f.market_id, &Outcome::Yes, &(10_000_000_i128), &0);
+        assert_eq!(
+            f.treasury.try_close_trade(&f.market_id),
+            Err(Ok(Error::PositionStillOpen))
+        );
+        // The flag is untouched.
+        let exposure = f.env.as_contract(&f.treasury_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .get::<DataKey, MarketExposure>(&DataKey::Market(f.market_id))
+                .unwrap()
+        });
+        assert!(exposure.open);
+    }
+
+    #[test]
+    fn close_trade_rejects_unclaimed_creator_lp() {
+        let f = fixture_with_caps(
+            150 * 10_000_000_i128,
+            300 * 10_000_000_i128,
+            300 * 10_000_000_i128,
+        );
+        let market_id = f.treasury.agent_create_market(
+            &BytesN::from_array(&f.env, &[19u8; 32]),
+            &BytesN::from_array(&f.env, &[119u8; 32]),
+            &String::from_str(&f.env, "ipfs://lp-close"),
+            &Category::Macro,
+            &MARKET_CLOSE,
+            &(100 * 10_000_000_i128),
+            &5000u32,
+        );
+        // The treasury is creator with an unclaimed LP remainder: not empty.
+        assert_eq!(
+            f.treasury.try_close_trade(&market_id),
+            Err(Ok(Error::PositionStillOpen))
+        );
+        // Voiding the market makes the close truthful even with value left.
+        f.market_core.void_market(&market_id);
+        assert!(f.treasury.close_trade(&market_id) > 0);
+    }
+
+    #[test]
+    fn close_trade_succeeds_when_position_empty() {
+        let f = fixture();
+        // An exposure flag with no actual position on market-core (the
+        // sold-out case): write the flag directly, as a full sell would.
+        f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().persistent().set(
+                &DataKey::Market(f.market_id),
+                &MarketExposure {
+                    amount: 5_000_000,
+                    open: true,
+                },
+            );
+        });
+        assert_eq!(
+            f.treasury.try_close_trade(&f.market_id),
+            Ok(Ok(5_000_000))
+        );
+    }
+
+    #[test]
+    fn buy_after_close_reopens_exposure() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().persistent().set(
+                &DataKey::Market(f.market_id),
+                &MarketExposure {
+                    amount: 5_000_000,
+                    open: true,
+                },
+            );
+        });
+        f.treasury.close_trade(&f.market_id);
+        f.treasury
+            .agent_buy(&f.market_id, &Outcome::Yes, &(10_000_000_i128), &0);
+        let exposure = f.env.as_contract(&f.treasury_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .get::<DataKey, MarketExposure>(&DataKey::Market(f.market_id))
+                .unwrap()
+        });
+        assert!(exposure.open);
+        assert_eq!(exposure.amount, 15_000_000);
     }
 }
