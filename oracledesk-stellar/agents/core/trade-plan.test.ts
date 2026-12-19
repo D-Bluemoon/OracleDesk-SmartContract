@@ -170,3 +170,16 @@ test("sized plan: minSharesOut and limit price come from the SizingReport", () =
   assert.equal(priceYesBps(p.reserveYes, p.reserveNo), 5_000n, "the pool starts balanced");
   assert.ok(plan.collateralIn <= caps().maxTrade);
 });
+
+test("max_sets binds the plan when setsMinted approaches the limit (#491)", () => {
+  const p = pool({ setsMinted: MAX_SETS - 10_000_000n });
+  const fullKelly: SizingParams = { ...params, kellyFractionNumerator: 1n, kellyFractionDenominator: 1n };
+  const plan = planTrade(
+    { market: market(5_000), fairValueBps: 8_000, pool: p, holdings: empty, caps: caps() },
+    deps(p, { sizingParams: fullKelly }),
+  );
+  assert.equal(plan.action, "buy");
+  if (plan.action !== "buy") return;
+  assert.equal(plan.decision.sizedBuy?.binding, "max_sets");
+  assert.ok(plan.decision.sizing!.limits.max_sets < 10_000_000n + 1_000_000n, "headroom is the remaining sets");
+});
