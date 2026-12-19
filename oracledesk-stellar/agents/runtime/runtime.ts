@@ -209,7 +209,7 @@ export class Runtime {
       this.inFlight++;
       this.pending.set(id, intent);
       try {
-        return await fn(undefined);
+        return await fn();
       } finally {
         this.inFlight--;
         this.pending.delete(id);
