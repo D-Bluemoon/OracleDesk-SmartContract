@@ -820,6 +820,9 @@ pub enum DataKey {
     DataGlobalCap,
     /// #318: sliding 25-bucket daily window for data spend, per agent.
     DataBudgetWindow(Address),
+    /// #478: aggregate sliding window over every agent's data spend, in
+    /// instance storage like `UsageWindow`.
+    DataGlobalWindow,
     /// Per-ticket cancellation metadata (#277), persistent.
     TicketMeta(u64),
     // ── #320 core switches and retirement ──────────────────────────────────
@@ -874,7 +877,7 @@ pub struct PendingTracePolicy {
 }
 
 /// Per-agent paid-signal budget enforced on-chain (issue #318).
-/// `max_daily` is in stroops (1 XLM = 10_000_000 stroops).
+/// `max_daily` is in collateral units (7-decimal USDC SAC stroops).
 /// The agent's spend is tracked via the same 25-bucket sliding window
 /// as trade volume; only `fund_data_spend` deducts against this cap.
 #[contracttype]
@@ -894,6 +897,11 @@ pub struct PendingDataBudget {
     pub proposed_at: u64,
     pub executable_at: u64,
 }
+
+/// Sentinel `market_id` on `DrawdownPause.triggered_by_market` when the
+/// drawdown trip was caused by a data spend rather than a market
+/// (`fund_data_spend`, #478). Real market ids never reach `u64::MAX`.
+pub const DATA_SPEND_MARKET: u64 = u64::MAX;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1083,20 +1091,20 @@ pub enum Error {
     AlreadyMigrated = 86,
     /// The ticket predates #277 (no `TicketMeta`) and cannot be cancelled;
     /// it still drains and can be transferred.
-    TicketNotCancellable = 100,
+    TicketNotCancellable = 77,
     /// `cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.
-    CancelTooEarly = 101,
+    CancelTooEarly = 78,
     // ── #320 core retirement ────────────────────────────────────────────
     /// The core was retired; it can never be current or legacy again.
-    CoreRetired = 102,
+    CoreRetired = 79,
     /// `retire_core` before `init_core_accounting` has run.
-    AccountingNotInitialized = 103,
+    AccountingNotInitialized = 80,
     /// `retire_core` while the core still has index entries or open exposure.
-    CoreNotDrained = 104,
+    CoreNotDrained = 81,
     /// The current market-core cannot be retired.
-    CoreIsCurrent = 105,
+    CoreIsCurrent = 82,
     /// `KnownCores` is full; retire a drained legacy core first.
-    TooManyCores = 106,
+    TooManyCores = 87,
     /// `sweep_retired` on a core that is not retired.
     CoreNotRetired = 88,
     // Holding-period / epoch gates (renumbered past the published range).
@@ -1108,6 +1116,19 @@ pub enum Error {
     MarketClosedOut = 107,
     AgentStillActive = 108,
     AgentUsageLive = 109,
+    /// `fund_data_spend` would push aggregate data spend over
+    /// `DataGlobalCap` (#478).
+    DataGlobalCapExceeded = 110,
+    // ── #366 Blend liquidity policy ──────────────────────────────────────
+    /// `set_liquidity_policy` given bands outside `low < target < high <= BPS`
+    /// or a non-positive failure window.
+    InvalidLiquidityPolicy = 111,
+    /// `rebalance_yield` within one ledger of the previous rebalance
+    /// (cool-down against same-ledger supply/recall ping-pong).
+    RebalanceCooldown = 112,
+    /// The yield venue is impaired: repeated short recalls stopped new
+    /// allocations until a full recall or admin `clear_impairment`.
+    VenueImpaired = 113,
 }
 
 #[contractevent]
@@ -1257,6 +1278,34 @@ pub struct AgentHalted {
     pub agent: Address,
     pub reason: u32,
     pub roles_after: u32,
+}
+
+/// A `DataBudget` proposal was stored and is waiting out the config delay
+/// (#478). Emitted by `set_data_budget`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataBudgetProposed {
+    #[topic]
+    pub agent: Address,
+    pub max_daily: i128,
+    #[topic]
+    pub account: Address,
+    pub executable_at: u64,
+}
+
+/// Collateral actually moved from the treasury to a budget account by
+/// `fund_data_spend` (#478).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataSpendFunded {
+    #[topic]
+    pub agent: Address,
+    #[topic]
+    pub account: Address,
+    pub amount: i128,
+    pub purpose_hash: BytesN<32>,
+    pub agent_window_used: i128,
+    pub global_window_used: i128,
 }
 
 #[contractevent]
@@ -2214,7 +2263,7 @@ impl Treasury {
         }
         let config_delay: u64 = env
             .storage()
-            .persistent()
+            .instance()
             .get(&DataKey::ConfigDelay)
             .ok_or(Error::NotInitialized)?;
         let now = env.ledger().timestamp();
@@ -2223,6 +2272,13 @@ impl Treasury {
             account: account.clone(),
             active: true,
         };
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PendingDataBudget(agent.clone()))
+        {
+            return Err(Error::ProposalPending);
+        }
         let pending = PendingDataBudget {
             budget,
             proposed_at: now,
@@ -2230,7 +2286,14 @@ impl Treasury {
         };
         env.storage()
             .persistent()
-            .set(&DataKey::PendingDataBudget(agent), &pending);
+            .set(&DataKey::PendingDataBudget(agent.clone()), &pending);
+        DataBudgetProposed {
+            agent,
+            max_daily: pending.budget.max_daily,
+            account: pending.budget.account,
+            executable_at: pending.executable_at,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -2290,35 +2353,105 @@ impl Treasury {
         Ok(())
     }
 
-    /// Records a data-spend of `amount` stroops for `agent`.
-    /// The agent must be active, its `DataBudget` must be active, and the
-    /// deduction must not exceed the per-agent daily cap.
-    /// Only the budget's registered `account` may call this.
-    pub fn fund_data_spend(env: Env, agent: Address, amount: i128) -> Result<(), Error> {
+    /// Moves `amount` of collateral to the agent's `DataBudget` account for a
+    /// paid data signal identified by `purpose_hash` (#478). The agent signs
+    /// (`ROLE_TRADE`); both the per-agent window and the aggregate
+    /// `DataGlobalWindow` (capped by `DataGlobalCap` when set) must have
+    /// room, idle capital must cover the spend after any yield recall, and
+    /// the amount is booked as a realized loss into the drawdown PnL window
+    /// before the drawdown check runs.
+    pub fn fund_data_spend(
+        env: Env,
+        agent: Address,
+        amount: i128,
+        purpose_hash: BytesN<32>,
+    ) -> Result<(), Error> {
         if amount <= 0 {
-            return Err(Error::InvalidConfig);
+            return Err(Error::InvalidAmount);
         }
+        Self::require_agent(&env, &agent, ROLE_TRADE)?;
+        // #501: mode gate — data spend is a capital outflow and must be
+        // closed in Emergency/Unwinding once the mode table lands.
+        Self::assert_not_paused(&env)?;
         let budget: DataBudget = env
             .storage()
             .persistent()
             .get(&DataKey::DataBudget(agent.clone()))
+            .filter(|b: &DataBudget| b.active)
             .ok_or(Error::Unauthorized)?;
-        if !budget.active {
-            return Err(Error::Unauthorized);
-        }
-        budget.account.require_auth();
         let now = env.ledger().timestamp();
-        let mut data_window: UsageWindow = env
+
+        // Check both windows before persisting either: a failure on the
+        // second must not leave the first consumed.
+        let mut agent_window: UsageWindow = env
             .storage()
             .persistent()
             .get(&DataKey::DataBudgetWindow(agent.clone()))
             .unwrap_or_else(|| Self::empty_window(&env, now / BUCKET_SECONDS));
-        Self::consume_window(&mut data_window, now, amount, budget.max_daily)
+        let agent_used = Self::consume_window(&mut agent_window, now, amount, budget.max_daily)
             .map_err(|_| Error::AgentDailyCapExceeded)?;
-        env.storage()
+        let mut global_window = Self::load_data_global_window(&env, now);
+        let global_cap = env
+            .storage()
             .persistent()
-            .set(&DataKey::DataBudgetWindow(agent), &data_window);
+            .get::<_, i128>(&DataKey::DataGlobalCap)
+            .unwrap_or(i128::MAX);
+        let global_used = Self::consume_window(&mut global_window, now, amount, global_cap)
+            .map_err(|_| Error::DataGlobalCapExceeded)?;
+
+        let global = Self::load_global(&env)?;
+        Self::ensure_spendable(&env, &global, amount)?;
+
+        Self::put_persistent(
+            &env,
+            &DataKey::DataBudgetWindow(agent.clone()),
+            &agent_window,
+        );
+        env.storage()
+            .instance()
+            .set(&DataKey::DataGlobalWindow, &global_window);
+        token::TokenClient::new(&env, &global.collateral).transfer(
+            &env.current_contract_address(),
+            &budget.account,
+            &amount,
+        );
+
+        // Book the outflow as a realized loss, then let it trip the breaker.
+        // The spend itself still succeeds; the trip gates the next call.
+        Self::add_daily_pnl(&env, -amount)?;
+        Self::check_drawdown(&env, DATA_SPEND_MARKET)?;
+        DataSpendFunded {
+            agent,
+            account: budget.account,
+            amount,
+            purpose_hash,
+            agent_window_used: agent_used,
+            global_window_used: global_used,
+        }
+        .publish(&env);
         Ok(())
+    }
+
+    /// The active `DataBudget` for `agent`, if any (#478 view).
+    pub fn data_budget(env: Env, agent: Address) -> Option<DataBudget> {
+        env.storage().persistent().get(&DataKey::DataBudget(agent))
+    }
+
+    /// Current sliding-window totals for `agent`'s data spend and the
+    /// aggregate data-spend window (#478 view): returns
+    /// `(agent_window_used, global_window_used)`.
+    pub fn data_spend_usage(env: Env, agent: Address) -> (i128, i128) {
+        let now = env.ledger().timestamp();
+        let agent_window: UsageWindow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DataBudgetWindow(agent))
+            .unwrap_or_else(|| Self::empty_window(&env, now / BUCKET_SECONDS));
+        let global_window = Self::load_data_global_window(&env, now);
+        (
+            Self::window_sum(&agent_window).unwrap_or(0),
+            Self::window_sum(&global_window).unwrap_or(0),
+        )
     }
 
     pub fn agent_halt(env: Env, agent: Address, reason: u32) -> Result<(), Error> {
@@ -4585,7 +4718,7 @@ impl Treasury {
             }
         }
 
-        let paid = Self::serve_queue(&env, &global, max_tickets.min(MAX_REBALANCE_TICKETS));
+        let paid = Self::serve_queue(&env, &global, max_tickets.min(Self::MAX_REBALANCE_TICKETS));
 
         let mut supplied = 0;
         let idle = Self::idle(&env, &global);
@@ -5684,6 +5817,15 @@ impl Treasury {
             .persistent()
             .get(&DataKey::AgentWindow(agent.clone()))
             .unwrap_or_else(|| Self::empty_window(env, env.ledger().timestamp() / BUCKET_SECONDS))
+    }
+
+    /// Aggregate data-spend window (#478): instance storage, same shape as
+    /// `UsageWindow`, absent until the first `fund_data_spend`.
+    fn load_data_global_window(env: &Env, now: u64) -> UsageWindow {
+        env.storage()
+            .instance()
+            .get(&DataKey::DataGlobalWindow)
+            .unwrap_or_else(|| Self::empty_window(env, now / BUCKET_SECONDS))
     }
 
     /// Moves the head to `now_hour`, zeroing every bucket that left the
@@ -13918,6 +14060,184 @@ mod test {
         assert_eq!(report.redeemed, shares);
         assert_eq!(f.treasury.nav(), nav);
         assert_eq!(f.treasury.protocol_windfall(), 0);
+    }
+
+    // ----- #478: fund_data_spend --------------------------------------------
+
+    /// `set_data_budget` + timelock + `execute_data_budget`, clock restored.
+    fn data_budget_ready(f: &Fixture, agent: &Address, max_daily: i128, account: &Address) {
+        f.treasury.set_data_budget(agent, &max_daily, account);
+        let now = f.env.ledger().timestamp();
+        f.env.ledger().set_timestamp(now + DELAY);
+        f.treasury.execute_data_budget(agent);
+        f.env.ledger().set_timestamp(now);
+        assert_eq!(
+            f.treasury.data_budget(agent).map(|b| b.max_daily),
+            Some(max_daily)
+        );
+    }
+
+    // spec: TR-FUND_DATA_SPEND-PRE-1, TR-FUND_DATA_SPEND-PRE-3
+    // spec: TR-FUND_DATA_SPEND-PRE-4, TR-FUND_DATA_SPEND-PRE-5
+    // spec: TR-FUND_DATA_SPEND-POST-1, TR-FUND_DATA_SPEND-POST-2, TR-FUND_DATA_SPEND-EVT-1
+    #[test]
+    fn fund_data_spend_moves_collateral_and_tracks_both_windows() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        data_budget_ready(&f, &f.agent, 10 * USDC, &account);
+        let purpose = BytesN::from_array(&f.env, &[7u8; 32]);
+        let treasury_before = balance(&f, &f.treasury_id);
+        assert_eq!(
+            f.treasury.try_fund_data_spend(&f.agent, &(0), &purpose),
+            Err(Ok(Error::InvalidAmount))
+        );
+        f.treasury.fund_data_spend(&f.agent, &(2 * USDC), &purpose);
+        assert_eq!(balance(&f, &account), 2 * USDC);
+        assert_eq!(balance(&f, &f.treasury_id), treasury_before - 2 * USDC);
+        let (agent_used, global_used) = f.treasury.data_spend_usage(&f.agent);
+        assert_eq!(agent_used, 2 * USDC);
+        assert_eq!(global_used, 2 * USDC);
+        assert!(has_event(
+            &f,
+            &DataSpendFunded {
+                agent: f.agent.clone(),
+                account,
+                amount: 2 * USDC,
+                purpose_hash: purpose,
+                agent_window_used: 2 * USDC,
+                global_window_used: 2 * USDC,
+            }
+        ));
+    }
+
+    // spec: TR-FUND_DATA_SPEND-PRE-4, TR-FUND_DATA_SPEND-ERR-2, TR-FUND_DATA_SPEND-POST-1
+    #[test]
+    fn fund_data_spend_enforces_per_agent_window() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        data_budget_ready(&f, &f.agent, 5 * USDC, &account);
+        let purpose = BytesN::from_array(&f.env, &[8u8; 32]);
+        f.treasury.fund_data_spend(&f.agent, &(4 * USDC), &purpose);
+        assert_eq!(
+            f.treasury
+                .try_fund_data_spend(&f.agent, &(2 * USDC), &purpose),
+            Err(Ok(Error::AgentDailyCapExceeded))
+        );
+        // The rejected spend consumed nothing.
+        let (agent_used, global_used) = f.treasury.data_spend_usage(&f.agent);
+        assert_eq!(agent_used, 4 * USDC);
+        assert_eq!(global_used, 4 * USDC);
+        assert_eq!(balance(&f, &account), 4 * USDC);
+    }
+
+    // spec: TR-FUND_DATA_SPEND-PRE-5, TR-FUND_DATA_SPEND-ERR-1, TR-FUND_DATA_SPEND-POST-1
+    // spec: UNTESTED(#478): the QueueReserved/CapitalReserved branch of
+    // PRE-6 needs a funded withdrawal queue; covered by the caps
+    // exhaustive sim instead.
+    #[test]
+    fn fund_data_spend_enforces_global_cap_without_consuming_agent_window() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        data_budget_ready(&f, &f.agent, 10 * USDC, &account);
+        f.treasury.set_data_global_cap(&(3 * USDC));
+        let purpose = BytesN::from_array(&f.env, &[9u8; 32]);
+        assert_eq!(
+            f.treasury
+                .try_fund_data_spend(&f.agent, &(4 * USDC), &purpose),
+            Err(Ok(Error::DataGlobalCapExceeded))
+        );
+        // Both windows are checked before either is persisted.
+        let (agent_used, global_used) = f.treasury.data_spend_usage(&f.agent);
+        assert_eq!(agent_used, 0);
+        assert_eq!(global_used, 0);
+        assert_eq!(balance(&f, &account), 0);
+    }
+
+    // spec: TR-FUND_DATA_SPEND-AUTH-1, TR-FUND_DATA_SPEND-PRE-3
+    #[test]
+    fn fund_data_spend_requires_active_budget_and_role() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        let purpose = BytesN::from_array(&f.env, &[10u8; 32]);
+        // No DataBudget at all.
+        assert_eq!(
+            f.treasury
+                .try_fund_data_spend(&f.agent, &(USDC), &purpose),
+            Err(Ok(Error::Unauthorized))
+        );
+        // A registered agent without ROLE_TRADE.
+        let settler_only = Address::generate(&f.env);
+        register_agent(&f, &settler_only, policy(ROLE_SETTLE, USDC, USDC));
+        f.treasury.set_data_budget(&settler_only, &USDC, &account);
+        let now = f.env.ledger().timestamp();
+        f.env.ledger().set_timestamp(now + DELAY);
+        f.treasury.execute_data_budget(&settler_only);
+        f.env.ledger().set_timestamp(now);
+        assert_eq!(
+            f.treasury
+                .try_fund_data_spend(&settler_only, &(USDC), &purpose),
+            Err(Ok(Error::Unauthorized))
+        );
+    }
+
+    // spec: TR-FUND_DATA_SPEND-PRE-2
+    #[test]
+    fn fund_data_spend_is_blocked_while_paused() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        data_budget_ready(&f, &f.agent, 10 * USDC, &account);
+        f.treasury.set_paused(&true);
+        let purpose = BytesN::from_array(&f.env, &[11u8; 32]);
+        assert_eq!(
+            f.treasury
+                .try_fund_data_spend(&f.agent, &(USDC), &purpose),
+            Err(Ok(Error::Paused))
+        );
+        assert_eq!(balance(&f, &account), 0);
+    }
+
+    // spec: TR-FUND_DATA_SPEND-POST-3
+    #[test]
+    fn fund_data_spend_books_loss_and_can_trip_drawdown() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        // max_drawdown = max_daily * 10 = 600 USDC for the default fixture.
+        data_budget_ready(&f, &f.agent, 1_000 * USDC, &account);
+        let purpose = BytesN::from_array(&f.env, &[12u8; 32]);
+        let pnl_before = f.treasury.window_pnl();
+        f.treasury.fund_data_spend(&f.agent, &(2 * USDC), &purpose);
+        assert_eq!(f.treasury.window_pnl(), pnl_before - 2 * USDC);
+        // A spend past the drawdown limit still lands, then trips the
+        // breaker for the next call with the data-spend sentinel.
+        f.treasury
+            .fund_data_spend(&f.agent, &(700 * USDC), &purpose);
+        assert_eq!(
+            f.treasury
+                .try_fund_data_spend(&f.agent, &(USDC), &purpose),
+            Err(Ok(Error::DrawdownTripped))
+        );
+        assert_eq!(balance(&f, &account), 702 * USDC);
+    }
+
+    #[test]
+    fn set_data_budget_rejects_a_second_pending_proposal() {
+        let f = fixture();
+        let account = Address::generate(&f.env);
+        f.treasury.set_data_budget(&f.agent, &USDC, &account);
+        assert_eq!(
+            f.treasury
+                .try_set_data_budget(&f.agent, &USDC, &account),
+            Err(Ok(Error::ProposalPending))
+        );
+        assert!(has_event(
+            &f,
+            &DataBudgetProposed {
+                agent: f.agent.clone(),
+                max_daily: USDC,
+                account: account.clone(),
+                executable_at: 1_000 + DELAY,
+            }
+        ));
     }
 
     both_modes!(

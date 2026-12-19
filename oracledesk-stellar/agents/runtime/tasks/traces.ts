@@ -17,6 +17,7 @@ import { redactString } from "../../core/redact.js";
 import { AGENT_LEVEL_TRACE_ERRORS, terminalTraceError } from "../../core/trace.js";
 import { KilledError } from "../kill-switch.js";
 import { AbortedError, type TaskContext } from "../runtime.js";
+import type { Priority } from "../scheduler.js";
 
 export const TRACES = "traces";
 
@@ -87,6 +88,9 @@ export interface PublishOptions {
   maxAttempts?: number;
   backoffBaseMs?: number;
   backoffMaxMs?: number;
+  /** #479: scheduler priority/deadline inherited by the caller's submission. */
+  priority?: Priority;
+  deadlineMs?: number;
 }
 
 export interface PublishReport {
@@ -206,6 +210,9 @@ export async function publishPendingTraces(
                 ipfs_cid: t.cid,
               }),
         `trace:${key}`,
+        // #479: trace publishes are "normal" unless the caller passed its
+        // own priority (e.g. a dispute trace published with the dispute).
+        { priority: opts.priority ?? "normal", deadlineMs: opts.deadlineMs },
       );
       let traceId: bigint | undefined;
       if (t.decisionHash) {

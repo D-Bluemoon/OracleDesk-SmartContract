@@ -1,5 +1,5 @@
-.PHONY: setup build test test-scripts lint fmt deploy-testnet seed-market demo bindings clean interface-check
-.PHONY: budget budget-update doctor check-toolchain-sync monitor setup build test lint fmt deploy-plan deploy-verify deploy-testnet seed-market demo bindings docs-reference docs docs-serve clean interface-check
+.PHONY: setup build test test-scripts lint fmt deploy-testnet seed-market demo bindings clean interface-check error-ranges
+.PHONY: budget budget-update doctor check-toolchain-sync monitor setup build test lint fmt deploy-plan deploy-verify deploy-testnet seed-market demo bindings docs-reference docs docs-serve clean interface-check error-ranges
 
 # Verify local or CI tool versions match `toolchain.env` (#135).
 doctor:
@@ -188,3 +188,9 @@ interface-check:
 		CARGO_TARGET_DIR=target cargo run --quiet --locked --manifest-path scripts/interface-manifest/Cargo.toml -- \
 		check --pkg-dir packages/bindings/$$pkg --base-ref "$(INTERFACE_BASE_REF)" || exit 1; \
 	done
+
+# ADR 0006 (#480): every contract's error codes must sit inside its reserved
+# range and the configured ranges must be disjoint.
+error-ranges: build
+	CARGO_TARGET_DIR=target cargo run --quiet --locked --manifest-path scripts/interface-manifest/Cargo.toml -- \
+		error-ranges --wasm-dir target/wasm32v1-none/release --config scripts/interface-manifest/error-ranges.toml

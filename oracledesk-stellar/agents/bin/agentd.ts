@@ -44,6 +44,7 @@ import { externalControlSource, type AgentControlScope, type BackendControlSourc
 import { jsonLogger, type Logger } from "../runtime/log.js";
 import { Runtime, type Task } from "../runtime/runtime.js";
 import type { StateStore } from "../runtime/state.js";
+import { arbitrageTask } from "../runtime/tasks/arbitrage.js";
 import { availabilityTask } from "../runtime/tasks/availability.js";
 import { guardTask } from "../runtime/tasks/guard.js";
 import { makerTask } from "../runtime/tasks/maker.js";
@@ -249,84 +250,87 @@ function defaultFactories(
     (scope.controlScopes ??= new Set()).add(control);
     if (halt) scope.haltAdapter ??= buildAdapter(cfg);
   };
+  // #479: every agentd adapter must send inside a Runtime.submit scope;
+  // the halt adapter stays unscoped because it runs while sends are paused.
+  const scoped = { requireSubmitScope: true } as const;
+  const lane = (t: Task, agentAddress: string): Task => ({ ...t, sourceAccount: agentAddress });
   return {
     maker: async (env) => {
       const cfg = await loadAgentConfig({ role: "maker", env, argv: [] });
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, scoped);
       scope.adapter ??= adapter;
       claimAgent(cfg, "MARKET_MAKER");
       await traceChainReady(cfg, adapter);
-      return makerTask(makerDeps(cfg, adapter, cfg.deployments, storeFor(cfg)), {
+      return lane(makerTask(makerDeps(cfg, adapter, cfg.deployments, storeFor(cfg)), {
         intervalMs: intEnv(env, "MAKER_INTERVAL_MS", 5 * 60_000),
         jitterMs: intEnv(env, "MAKER_JITTER_MS", 15_000),
-      });
+      }), cfg.agentAddress);
     },
     trader: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, scoped);
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
       await traceChainReady(cfg, adapter);
-      return traderTask(traderDeps(cfg, adapter, cfg.deployments, () => Math.floor(Date.now() / 1000), undefined, traderRiskCheck(adapter), storeFor(cfg)), {
+      return lane(traderTask(traderDeps(cfg, adapter, cfg.deployments, () => Math.floor(Date.now() / 1000), undefined, traderRiskCheck(adapter), storeFor(cfg)), {
         intervalMs: intEnv(env, "TRADER_INTERVAL_MS", 60_000),
         jitterMs: intEnv(env, "TRADER_JITTER_MS", 5_000),
-      });
+      }), cfg.agentAddress);
     },
     inventory: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, scoped);
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
       await traceChainReady(cfg, adapter);
-      return inventoryTask(inventoryDeps(cfg, adapter, cfg.deployments), {
+      return lane(inventoryTask(inventoryDeps(cfg, adapter, cfg.deployments), {
         intervalMs: intEnv(env, "INVENTORY_INTERVAL_MS", 60_000),
         jitterMs: intEnv(env, "INVENTORY_JITTER_MS", 5_000),
-      });
+      }), cfg.agentAddress);
     },
     // The proposal watcher (#275): a dedicated key, off unless WATCHER_ENABLED.
     watcher: async (env) => {
       const cfg = await loadAgentConfig({ role: "watcher", env, argv: [] });
       if (!cfg.watcher.enabled) throw new ConfigError("the watcher task needs WATCHER_ENABLED=1");
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg);
+      const adapter = buildAdapter(cfg, undefined, scoped);
       claimAgent(cfg, "ALL", false);
       await traceChainReady(cfg, adapter);
-      return watcherTask(watcherDeps(cfg, adapter, storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 });
+      return lane(await watcherTask(watcherDeps(cfg, adapter, storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 }), cfg.agentAddress);
     },
     // Trace availability (#325): off unless explicitly named in --tasks.
     availability: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildReporterAdapter(cfg, env, sendGuard);
+      const adapter = buildReporterAdapter(cfg, env, sendGuard, scoped);
       claimAgent(cfg, "TRADER");
       const store = storeFor(cfg);
-      return availabilityTask(availabilityDeps(adapter, store, env), {
+      return lane(availabilityTask(availabilityDeps(adapter, store, env), {
         intervalMs: intEnv(env, "AVAIL_INTERVAL_MS", 15 * 60_000, 1),
         jitterMs: intEnv(env, "AVAIL_JITTER_MS", 5_000),
-      });
+      }), adapter.agent ?? cfg.agentAddress);
     },
     // Cross-market arbitrage (#108/#368): registered, off unless ARB_ENABLED=1.
     arbitrage: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
       if (!cfg.arb.enabled) throw new ConfigError("the arbitrage task needs ARB_ENABLED=1");
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, scoped);
       claimAgent(cfg, "TRADER");
-      return arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
+      return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
         intervalMs: intEnv(env, "ARB_INTERVAL_MS", 60_000),
-        jitterMs: intEnv(env, "ARB_JITTER_MS", 5_000),
-      });
+      }), cfg.agentAddress);
     },
     guard: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, scoped);
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
-      return guardTask(adapter, intEnv(env, "GUARD_INTERVAL_MS", 30_000));
+      return lane(guardTask({ adapter }, { intervalMs: intEnv(env, "GUARD_INTERVAL_MS", 30_000) }), cfg.agentAddress);
     },
   };
 }

@@ -83,18 +83,21 @@ enum DataKey {
     Allowance(Address, Address),
 }
 
+/// Base discriminant for outcome-token error codes (ADR 0006: 7001..=7999).
+pub const OUTCOME_TOKEN_ERROR_BASE: u32 = 7000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    InvalidAmount = 1,
-    InsufficientBalance = 2,
-    InsufficientAllowance = 3,
-    InvalidExpiration = 4,
+    InvalidAmount = 7001,
+    InsufficientBalance = 7002,
+    InsufficientAllowance = 7003,
+    InvalidExpiration = 7004,
     /// The token has redeemed its market-core position; minting, unwrapping
     /// and burning are closed for good.
-    Redeemed = 5,
-    Overflow = 6,
+    Redeemed = 7005,
+    Overflow = 7006,
 }
 
 #[contract]

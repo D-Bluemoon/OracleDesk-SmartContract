@@ -55,10 +55,13 @@ export const demoSignalSource: SignalSource = {
   },
 };
 
-/** The adapter for a validated config. Only live mode is handed the secret. */
+/** The adapter for a validated config. Only live mode is handed the secret.
+ * `requireSubmitScope` (#479) is set by agentd: its adapters may only send
+ * inside a `Runtime.submit` scope. One-shot CLIs leave it off. */
 export function buildAdapter(
   cfg: AgentConfig,
   sendGuard?: { check?: () => void | Promise<void> },
+  opts?: { requireSubmitScope?: boolean },
 ): StellarAdapter {
   const common = {
     networkPassphrase: cfg.networkPassphrase,
@@ -66,6 +69,7 @@ export function buildAdapter(
     agentAddress: cfg.agentAddress,
     deployments: cfg.deployments,
     beforeSend: () => sendGuard?.check?.(),
+    requireSubmitScope: opts?.requireSubmitScope,
   };
   switch (cfg.mode) {
     case "live":
@@ -95,8 +99,9 @@ export function buildReporterAdapter(
   cfg: AgentConfig,
   env: NodeJS.ProcessEnv,
   sendGuard?: { check?: () => void | Promise<void> },
+  opts?: { requireSubmitScope?: boolean },
 ): StellarAdapter {
-  if (cfg.mode !== "live") return buildAdapter(cfg, sendGuard);
+  if (cfg.mode !== "live") return buildAdapter(cfg, sendGuard, opts);
   const secret = env.AVAIL_REPORTER_SECRET;
   if (!secret) throw new ConfigError("the availability task needs AVAIL_REPORTER_SECRET=S... in live mode");
   let reporter: string;
@@ -109,7 +114,7 @@ export function buildReporterAdapter(
   if ([agent, maker, trader].includes(reporter)) {
     throw new ConfigError("AVAIL_REPORTER_SECRET must be distinct from the treasury agent keys");
   }
-  return buildAdapter({ ...cfg, mode: "live", agentSecret: secret, agentAddress: reporter }, sendGuard);
+  return buildAdapter({ ...cfg, mode: "live", agentSecret: secret, agentAddress: reporter }, sendGuard, opts);
 }
 
 function stateReader(rpcUrl: string, deployments: Deployments) {
