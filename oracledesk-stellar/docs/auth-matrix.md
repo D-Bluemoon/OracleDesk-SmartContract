@@ -169,6 +169,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `known_cores` | View | spec-verified pure read |
 | `treasury` | `market_pnl_on` | View | spec-verified pure read |
 | `treasury` | `migrate_idle` | Signer | Admin |
+| `treasury` | `migration_carried` | View | spec-verified pure read |
 | `treasury` | `migration_state` | View | spec-verified pure read |
 | `treasury` | `migration_version` | View | spec-verified pure read |
 | `treasury` | `predecessor` | View | spec-verified pure read |

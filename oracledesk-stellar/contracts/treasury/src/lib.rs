@@ -811,6 +811,10 @@ pub enum DataKey {
     TracePolicy,
     PendingTracePolicy,
     Migration,
+    /// Floor value of every packet sent in `migrate_markets` plus the idle
+    /// collateral sent in `migrate_idle`: the ceiling on what a successor may
+    /// contribute to this vault's NAV (#496).
+    MigrationCarriedBasis,
     Predecessor,
     InboundMigrated(Address, u64),
     /// #318: on-chain cap on agents' paid-signal (data-feed) budget.
@@ -1216,6 +1220,16 @@ pub struct MigrationCompleted {
     pub successor: Address,
     pub shares: i128,
     pub collateral: i128,
+}
+
+/// The successor reported more than this vault ever sent it; NAV used the
+/// capped `basis` instead. Monitors should stop encouraging withdrawals and
+/// investigate the successor (#496).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationCarriedCapped {
+    pub reported: i128,
+    pub basis: i128,
 }
 
 #[contractevent]
@@ -2869,6 +2883,9 @@ impl Treasury {
         }
         Self::assert_marks_fresh(&env)?;
         let nav = Self::compute_nav(&env, &global)?;
+        // Prices the burn from the bounded carried value; surfaces a
+        // successor that reports more than it was sent (#496).
+        Self::report_carried_cap(&env);
         let assets =
             assets_for_shares(shares, nav, Self::supply(&env)).ok_or(Error::InvalidAmount)?;
         if assets <= 0 {
@@ -4656,6 +4673,14 @@ impl Treasury {
         env.storage().instance().get(&DataKey::Migration)
     }
 
+    /// `(basis, reported, carried_used)` for the successor term of NAV (#496).
+    /// Before withdrawals are encouraged, `reported` must be at least
+    /// `basis`; a lower value means the successor holds less than this vault
+    /// sent it, and a higher one is capped away.
+    pub fn migration_carried(env: Env) -> (i128, i128, i128) {
+        Self::carried_parts(&env)
+    }
+
     /// The successor admin records the old vault before the old vault can
     /// announce. This prevents a successor from accepting arbitrary packets.
     pub fn accept_predecessor(env: Env, predecessor: Address) -> Result<(), Error> {
@@ -4727,6 +4752,9 @@ impl Treasury {
             return Err(Error::MigrationNotReady);
         }
         env.storage().instance().remove(&DataKey::Migration);
+        // Only `Announced` can be cancelled, before any asset moved, so the
+        // carried basis is still zero and needs no reconciliation (#496).
+        env.storage().instance().remove(&DataKey::MigrationCarriedBasis);
         MigrationCancelled {}.publish(&env);
         Ok(())
     }
@@ -4797,6 +4825,7 @@ impl Treasury {
             };
             let shares = successor.receive_migration(&treasury_addr, &packet);
             state.successor_shares = state.successor_shares.saturating_add(shares);
+            Self::add_carried_basis(&env, packet.floor_value)?;
             let mut exposure = Self::market_exposure(&env, &core, market_id);
             exposure.open = false;
             Self::save_market(&env, &core, market_id, &exposure);
@@ -4810,6 +4839,7 @@ impl Treasury {
             .publish(&env);
         }
         env.storage().instance().set(&DataKey::Migration, &state);
+        Self::report_carried_cap(&env);
         Ok(())
     }
 
@@ -4845,6 +4875,7 @@ impl Treasury {
         let successor = TreasuryMigrationClient::new(&env, &state.successor);
         let shares = successor.receive_collateral(&env.current_contract_address(), &amount);
         state.successor_shares = state.successor_shares.saturating_add(shares);
+        Self::add_carried_basis(&env, amount)?;
         state.phase = MigrationPhase::Migrated;
         env.storage().instance().set(&DataKey::Migration, &state);
         MigrationCompleted {
@@ -4853,6 +4884,7 @@ impl Treasury {
             collateral: amount,
         }
         .publish(&env);
+        Self::report_carried_cap(&env);
         let _ = nav;
 
         Ok(())
@@ -6197,20 +6229,7 @@ impl Treasury {
             }
             total
         };
-        let carried = if let Some(state) = env
-            .storage()
-            .instance()
-            .get::<_, MigrationState>(&DataKey::Migration)
-        {
-            if state.successor_shares > 0 {
-                TreasuryMigrationClient::new(env, &state.successor)
-                    .assets_of(&env.current_contract_address())
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        let carried = Self::carried_parts(env).2;
         let yield_val = Self::yield_value(env).max(0);
         Ok(Self::idle(env, global)
             .checked_add(holdings)
@@ -6219,6 +6238,65 @@ impl Treasury {
             .ok_or(Error::InvalidAmount)?
             .saturating_sub(Self::reserved(env))
             .max(0))
+    }
+
+    /// `(basis, reported, carried)` for the successor term of NAV (#496).
+    ///
+    /// The successor is chosen by an admin call and can report whatever it
+    /// likes, so its contribution is capped at `basis`: the floor value of
+    /// every packet this vault sent plus the idle collateral it sent. A
+    /// trapping, malformed or negative report contributes zero rather than
+    /// bricking the vault's NAV readers.
+    fn carried_parts(env: &Env) -> (i128, i128, i128) {
+        let Some(state) = env
+            .storage()
+            .instance()
+            .get::<_, MigrationState>(&DataKey::Migration)
+        else {
+            return (0, 0, 0);
+        };
+        if state.successor_shares == 0 {
+            return (0, 0, 0);
+        }
+        let basis: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MigrationCarriedBasis)
+            .unwrap_or(0);
+        let reported = match TreasuryMigrationClient::new(env, &state.successor)
+            .try_assets_of(&env.current_contract_address())
+        {
+            Ok(Ok(v)) => v.max(0),
+            _ => 0,
+        };
+        (basis, reported, reported.min(basis))
+    }
+
+    /// Records value this vault has actually handed to the successor, so
+    /// [`Self::carried_parts`] can bound what the successor reports back.
+    /// Runs in the same invocation as the transfer, so a failed successor
+    /// call reverts the basis change too.
+    fn add_carried_basis(env: &Env, amount: i128) -> Result<(), Error> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let inst = env.storage().instance();
+        let cur: i128 = inst.get(&DataKey::MigrationCarriedBasis).unwrap_or(0);
+        inst.set(
+            &DataKey::MigrationCarriedBasis,
+            &cur.checked_add(amount).ok_or(Error::InvalidAmount)?,
+        );
+        Ok(())
+    }
+
+    /// Publishes `MigrationCarriedCapped` when the successor over-reports.
+    /// `compute_nav` itself is a view and cannot emit, so the mutating
+    /// entrypoints call this instead.
+    fn report_carried_cap(env: &Env) {
+        let (basis, reported, _) = Self::carried_parts(env);
+        if reported > basis {
+            MigrationCarriedCapped { reported, basis }.publish(env);
+        }
     }
 
     /// Private mirror of market-core's `math::settle_value` for final markets.
