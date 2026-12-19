@@ -178,6 +178,24 @@ Buyers verify offline with `verifyReceipt(receipt, await fetchKeySet(origin))`
 from `verify-client.ts` (browser-safe). Golden vectors:
 `docs/vectors/x402-receipt-v1.json`, regenerated with `npx tsx receipt-vectors.ts`.
 
+## Local paid flow (#481)
+
+`stellar:local` exists only for the hermetic quickstart E2E
+(`scripts/e2e-local.sh`). It is refused when `NODE_ENV=production`.
+
+| Variable | Meaning |
+| --- | --- |
+| `X402_LOCAL_NETWORK=1` | Enables the `stellar:local` payment network |
+| `LOCAL_SERVER_STELLAR_ADDRESS` | `payTo` address that receives trace payments |
+| `LOCAL_FACILITATOR_URL` | Facilitator base URL (see `test/local-facilitator.ts`) |
+| `X402_PRICE_ASSET` | SAC contract id the price is denominated in; the requirement then carries `{ amount, asset }` in stroops instead of a decimal `price` |
+| `STELLAR_LOCAL_RPC_URL` | Soroban RPC used to build the local facilitator |
+
+`test/local-facilitator.ts` is a real facilitator for this network: `/verify`
+decodes the signed SAC `transfer` and simulates it, `/settle` wraps the
+buyer's transaction in a fee-bump paid by `LOCAL_FACILITATOR_SECRET` and
+returns the sealed hash. The buyer side is `scripts/e2e/x402-buy.ts`.
+
 ## Multiple instances (#343)
 
 `X402_STORE` selects the payment ledger: `sqlite` (default, single instance),

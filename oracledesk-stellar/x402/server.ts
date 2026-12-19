@@ -28,6 +28,10 @@ import {
 
 /** Soroban RPC for a payment network; always chosen from the entry's network. */
 function rpcUrlFor(network: string): string {
+  if (network === "stellar:local") {
+    // #481: hermetic quickstart E2E only; never a real network.
+    return process.env.STELLAR_LOCAL_RPC_URL ?? "http://localhost:8000/soroban/rpc";
+  }
   return network === "stellar:testnet"
     ? (process.env.STELLAR_TESTNET_RPC_URL ??
         "https://soroban-testnet.stellar.org")
@@ -149,6 +153,11 @@ export function traceOptionsFromEnv(
 }
 
 async function main() {
+  // #481: the local network exists only for the hermetic E2E; refuse it in
+  // production so a misconfigured env can never expose a fake payTo.
+  if (process.env.X402_LOCAL_NETWORK === "1" && process.env.NODE_ENV === "production") {
+    throw new Error("X402_LOCAL_NETWORK=1 is refused when NODE_ENV=production");
+  }
   const { ledger, leases, store } = await buildLedger(process.env);
   // Refunds (#279): settled-but-undelivered payments past the redelivery
   // window are refunded from a dedicated account. Fail fast on a missing key.
@@ -199,7 +208,22 @@ async function main() {
     throw error;
   }
   const built = await buildRepository();
+  // #481: stellar:local, enabled only by X402_LOCAL_NETWORK=1, for the
+  // hermetic quickstart E2E. X402_PRICE_ASSET is the local SAC contract id.
+  const localNet =
+    process.env.X402_LOCAL_NETWORK === "1" &&
+    process.env.LOCAL_SERVER_STELLAR_ADDRESS &&
+    process.env.LOCAL_FACILITATOR_URL
+      ? [
+          {
+            network: "stellar:local" as const,
+            payTo: process.env.LOCAL_SERVER_STELLAR_ADDRESS,
+            facilitatorUrl: process.env.LOCAL_FACILITATOR_URL,
+          },
+        ]
+      : [];
   const networks = [
+    ...localNet,
     ...(process.env.TESTNET_SERVER_STELLAR_ADDRESS &&
     process.env.TESTNET_FACILITATOR_URL
       ? [
@@ -253,6 +277,7 @@ async function main() {
     paymentsDisabled,
     ...traceOptionsFromEnv(process.env, metrics),
     price: process.env.TRACE_PRICE_USDC ?? "0.01",
+    ...(process.env.X402_PRICE_ASSET ? { priceAsset: process.env.X402_PRICE_ASSET } : {}),
     networks,
   });
 

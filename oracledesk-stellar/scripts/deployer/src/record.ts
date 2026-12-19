@@ -5,6 +5,17 @@ export interface ContractMeta {
   wasm_hash: string;
   deployed_ledger: number;
   deploy_tx: string;
+  /** sha256 of the spec-encoded constructor args (#477); absent in older records. */
+  constructor_args_sha256?: string;
+}
+
+/** Timelock handover progress per contract (#477). */
+export interface HandoverRecord {
+  opId: string;
+  eta: number;
+  proposed?: boolean;
+  /** Timelock op executed successfully (#477 wiring pipelines). */
+  done?: boolean;
 }
 
 export interface DeploymentHistoryStep {
@@ -41,6 +52,8 @@ export interface DeploymentRecordV2 extends DeploymentRecordV1 {
   };
   contracts_meta: Record<string, ContractMeta>;
   history: DeploymentHistoryStep[];
+  /** Admin handover to the timelock, keyed by contract name (#477). */
+  handover?: Record<string, HandoverRecord>;
 }
 
 export function readRecord(path: string): DeploymentRecordV1 {
