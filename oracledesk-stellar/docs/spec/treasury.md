@@ -314,7 +314,7 @@ the delayed `AdminOp`s below.
 **TR-EXECUTE_OP-PRE-2** `now >= executable_at` else `OpNotReady`.
 
 **TR-EXECUTE_OP-POST-1** If `now > expires_at`: the op is cleared, `AdminOpExpired { kind, op }` is published and the call returns `Ok(())` without applying it.
-**TR-EXECUTE_OP-POST-2** Otherwise the op is re-validated and applied (see ADR 0005, "Delayed admin ops"): `SetYieldVenue` needs zero yield principal (`VenueHasPrincipal`); `AllocateToYield` needs the recorded venue (`VenueChanged`), an unpaused treasury, and `idle - amount >= QueueReserved` (`CapitalReserved`) on top of the usual venue, cap and idle-floor checks; `ResetPnlWindow` is refused while tripped (`DrawdownTripped`); `SetDrawdownConfig` keeps the newest days and any trip; `RaiseDataGlobalCap(0)` removes the ceiling.
+**TR-EXECUTE_OP-POST-2** Otherwise the op is re-validated and applied (see ADR 0005, "Delayed admin ops"): `SetYieldVenue` needs zero yield principal (`VenueHasPrincipal`); `AllocateToYield` needs the recorded venue (`VenueChanged`), `gate(Op::YieldAllocate)` (#501: refused in `Paused`, `Emergency`, `Unwinding`), and `idle - amount >= QueueReserved` (`CapitalReserved`) on top of the usual venue, cap and idle-floor checks; `ResetPnlWindow` is refused while tripped (`DrawdownTripped`); `SetDrawdownConfig` keeps the newest days and any trip; `RaiseDataGlobalCap(0)` removes the ceiling.
 **TR-EXECUTE_OP-POST-3** A failed application reverts and leaves the op pending.
 
 **TR-EXECUTE_OP-EVT-1** `AdminOpExecuted { kind (topic), op }`.
@@ -333,6 +333,53 @@ the delayed `AdminOp`s below.
 **TR-SET_DATA_GLOBAL_CAP-PRE-1** `cap >= 0` else `InvalidConfig`; `cap > 0` and below the current ceiling (any positive cap when none is set) else `PolicyLoosening`. Raising or removing the ceiling is `AdminOp::RaiseDataGlobalCap`.
 
 ---
+
+### Operating modes (New, Issue #501)
+
+`ModeState { drawdown_halt, admin_pause_at, admin_pause_reason, emergency_at,
+emergency_reason, unwinding_at }` (instance `ModeState`) is the only source of
+pause state. The effective `Mode` is derived, never stored, with priority
+`Emergency > Paused > AgentsHalted > Unwinding > Normal`. Every state-changing
+entrypoint calls `gate(Op)` first, against the table in `mode::allowed` (ADR 0005,
+"Operating modes and the gate table"). A refusal maps to `EmergencyMode` (2099) in
+`Emergency`, `Paused` (2010) in `Paused`, `DrawdownTripped` (2046) in `AgentsHalted`,
+`NotPaused` (2028) for `emergency_withdraw` in `Normal`, and `Paused` otherwise.
+`Unwinding` is not reachable yet (#150).
+
+**TR-MODE-MIGRATE-1** An instance without `ModeState` derives it lazily from the
+legacy flags: `DrawdownTripped` gives `drawdown_halt`; `AdminPaused`, or `Paused`
+without a trip, gives an admin pause with reason `legacy`. Every write starts
+from this derived state, so no reason is lost on the first write.
+
+**TR-MODE-MIRROR-1** Every write keeps the legacy mirrors: `Paused` = mode is
+`Paused` or `Emergency`; `DrawdownTripped` = `drawdown_halt.is_some()`
+(`drawdown_status().tripped` reads it); `AdminPaused`.
+
+**TR-MODE-EVT-1** `ModeChanged { from, to, reason, at }` on every change of the
+effective mode, and only then (a repeated `pause` emits nothing).
+
+| Entrypoint | Auth | Effect / preconditions |
+|---|---|---|
+| `pause(reason: Symbol)` | admin | Sets the admin pause (idempotent). |
+| `unpause()` | admin | `EmergencyMode` while an emergency is declared; otherwise clears the admin pause only (a drawdown halt stays). |
+| `declare_emergency(reason: Symbol)` | admin | Only while admin-paused, else `NotPaused`. Opens `emergency_withdraw`. |
+| `end_emergency()` | admin | Clears the emergency; the admin pause stays. |
+| `resume_agents()` | admin | Requires `window_pnl >= -max_drawdown`, else `NotRecovered` (2100). Clears `drawdown_halt`. |
+| `set_paused(bool)` | admin | Wrapper: `pause("admin")` / `unpause()`. No longer returns `NotAcknowledged`. |
+| `acknowledge_drawdown()` | admin | No-op kept for ABI compatibility; recovery is `resume_agents`. |
+| `mode() -> Mode`, `mode_state() -> ModeState`, `allowed(op) -> bool` | none | Views. |
+
+`check_drawdown` sets `drawdown_halt` (reason `drawdown`) and never touches the
+admin pause, so a drawdown trip halts agent openings only and never opens
+`emergency_withdraw`. Behaviour change: `cancel_withdraw` is gated as
+`RequestWithdraw`, so it now works while `Paused` or `AgentsHalted` and is
+refused in `Emergency`.
+
+### `trace_registry() -> Option<Address>` (View, New, Issue #503)
+
+The reasoning registry traced trades are consumed against (`I[Registry]`, set by
+`propose_trace_policy`). The router requires it to equal its own registry before
+a trace-first agent trade (`RegistryMismatch`).
 
 ### `agent_create_market`
 

@@ -14255,11 +14255,6 @@ mod test {
         assert_eq!(err, Err(Error::VenueHasPrincipal));
     }
 
-    // ── #366: Blend liquidity shortfalls never block settlement ────────────
-
-    /// Queue one withdrawal ticket worth about `assets` of collateral by
-    /// asking `owner` (the admin, whose shares cover the whole vault) to
-    /// redeem while most idle capital sits in Blend.
     // ----- operating modes (#501) ----------------------------------------------
 
     fn treasury_events(f: &Fixture) -> u32 {
@@ -14911,6 +14906,11 @@ mod test {
         assert_eq!(f.treasury.capital_breakdown().yield_principal, 0);
     }
 
+    // ── #366: Blend liquidity shortfalls never block settlement ────────────
+
+    /// Queue one withdrawal ticket worth about `assets` of collateral by
+    /// asking `owner` (the admin, whose shares cover the whole vault) to
+    /// redeem while most idle capital sits in Blend.
     fn queue_ticket_worth(f: &Fixture, assets: i128) -> i128 {
         let nav = f.treasury.nav().max(1);
         let supply = f.treasury.total_shares().max(1);
@@ -16826,5 +16826,267 @@ mod trace_error_map_tests {
         assert_eq!(Error::TraceAgentRevoked as u32, 2131);
         assert_eq!(Error::TraceKeyCompromised as u32, 2132);
         assert_eq!(Error::TraceRevealPenalty as u32, 2133);
+    }
+}
+
+/// #501: every exported function is classified against the mode table, and
+/// the classification matches the code. A new entrypoint without a row here,
+/// or a row whose function does not gate on its `Op`, fails this test.
+#[cfg(test)]
+mod entrypoint_ops_tests {
+    extern crate std;
+
+    use super::Op;
+    use std::{collections::BTreeSet, format, string::String, vec::Vec};
+
+    /// `None`: admin configuration, views, migration plumbing and share
+    /// transfers, which the mode table does not gate (ADR 0005).
+    /// `exit_to_successor` is deliberately ungated: it only swaps shares for
+    /// successor shares. `execute_op` and `rebalance_yield` reach the
+    /// `YieldAllocate` gate through `supply_to_yield`.
+    const ENTRYPOINT_OPS: &[(&str, Option<Op>)] = &[
+        ("deposit", Some(Op::Deposit)),
+        ("request_deposit", Some(Op::Deposit)),
+        ("request_withdraw", Some(Op::RequestWithdraw)),
+        ("cancel_withdraw", Some(Op::RequestWithdraw)),
+        ("request_redeem", Some(Op::RequestWithdraw)),
+        ("claim_withdraw", Some(Op::ClaimWithdraw)),
+        ("settle_deposit", Some(Op::ClaimWithdraw)),
+        ("settle_redeem", Some(Op::ClaimWithdraw)),
+        ("emergency_withdraw", Some(Op::EmergencyWithdraw)),
+        ("agent_create_market", Some(Op::AgentOpen)),
+        ("agent_create_market_and_reveal", Some(Op::AgentOpen)),
+        ("agent_create_market_reveal_v2", Some(Op::AgentOpen)),
+        ("fund_data_spend", Some(Op::AgentOpen)),
+        ("agent_buy", Some(Op::AgentOpen)),
+        ("agent_buy_v2", Some(Op::AgentOpen)),
+        ("agent_buy_traced", Some(Op::AgentOpen)),
+        ("agent_sell", Some(Op::AgentReduce)),
+        ("agent_sell_v2", Some(Op::AgentReduce)),
+        ("agent_sell_traced", Some(Op::AgentReduce)),
+        ("close_trade", Some(Op::AgentReduce)),
+        ("redeem", Some(Op::AgentSettle)),
+        ("claim_pool_remainder", Some(Op::AgentSettle)),
+        ("legacy_redeem", Some(Op::AgentSettle)),
+        ("legacy_claim_pool_remainder", Some(Op::AgentSettle)),
+        ("redeem_many", Some(Op::AgentSettle)),
+        ("claim_pool_remainders", Some(Op::AgentSettle)),
+        ("agent_claim_lp_fees", Some(Op::AgentSettle)),
+        ("settle_market", Some(Op::PermissionlessSettle)),
+        ("settle_market_on", Some(Op::PermissionlessSettle)),
+        ("realize", Some(Op::PermissionlessSettle)),
+        ("collect_market_fees", Some(Op::PermissionlessSettle)),
+        ("recall_from_yield", Some(Op::YieldRecall)),
+        ("migrate_markets", Some(Op::Migrate)),
+        // ----- not gated -----
+        ("__constructor", None),
+        ("accept_admin", None),
+        ("accept_market_core_role", None),
+        ("accept_predecessor", None),
+        ("acknowledge_drawdown", None),
+        ("admin", None),
+        ("agent_at", None),
+        ("agent_count", None),
+        ("agent_daily_usage", None),
+        ("agent_halt", None),
+        ("allowed", None),
+        ("assets_of", None),
+        ("audit_mark", None),
+        ("available_capital", None),
+        ("begin_migration", None),
+        ("cancel_admin_transfer", None),
+        ("cancel_agent", None),
+        ("cancel_config", None),
+        ("cancel_data_budget", None),
+        ("cancel_deposit", None),
+        ("cancel_liquidity_policy", None),
+        ("cancel_max_mark_age", None),
+        ("cancel_migration", None),
+        ("cancel_op", None),
+        ("cancel_price_policy", None),
+        ("cancel_redeem", None),
+        ("cancel_trace_policy", None),
+        ("capital_breakdown", None),
+        ("clear_impairment", None),
+        ("close_epoch", None),
+        ("config_delay", None),
+        ("core_accounting_initialized", None),
+        ("core_status", None),
+        ("creation_usage", None),
+        ("daily_headroom", None),
+        ("daily_usage", None),
+        ("daily_usage_detail", None),
+        ("data_budget", None),
+        ("data_spend_usage", None),
+        ("declare_emergency", None),
+        ("disable_yield", None),
+        ("drawdown_status", None),
+        ("enable_epoch_pricing", None),
+        ("end_emergency", None),
+        ("epoch", None),
+        ("epoch_migration_status", None),
+        ("estimated_unlock", None),
+        ("execute_agent", None),
+        ("execute_config", None),
+        ("execute_data_budget", None),
+        ("execute_liquidity_policy", None),
+        ("execute_max_mark_age", None),
+        ("execute_op", None),
+        ("execute_price_policy", None),
+        ("execute_trace_policy", None),
+        ("exit_to_successor", None),
+        ("get_agent", None),
+        ("get_config", None),
+        ("get_creation_policy", None),
+        ("get_global", None),
+        ("get_net_cap", None),
+        ("get_price_policy", None),
+        ("init_core_accounting", None),
+        ("known_cores", None),
+        ("liquid_capital", None),
+        ("liquidity_policy", None),
+        ("market_core", None),
+        ("market_pnl", None),
+        ("market_pnl_on", None),
+        ("market_valuation", None),
+        ("max_batch", None),
+        ("max_mark_age_ledgers", None),
+        ("migrate_epochs", None),
+        ("migrate_idle", None),
+        ("migrate_marks", None),
+        ("migration_carried", None),
+        ("migration_state", None),
+        ("migration_version", None),
+        ("mode", None),
+        ("mode_state", None),
+        ("nav", None),
+        ("nav_detail", None),
+        ("net_exposure", None),
+        ("net_position", None),
+        ("open_market_at", None),
+        ("open_market_count", None),
+        ("pause", None),
+        ("pending_admin", None),
+        ("pending_agent", None),
+        ("pending_config", None),
+        ("pending_deposit", None),
+        ("pending_max_mark_age", None),
+        ("pending_op", None),
+        ("pending_price_policy", None),
+        ("pending_redeem", None),
+        ("predecessor", None),
+        ("propose_admin", None),
+        ("propose_config", None),
+        ("propose_op", None),
+        ("propose_trace_policy", None),
+        ("protocol_windfall", None),
+        ("queue_bounds", None),
+        ("queue_page", None),
+        ("queue_position", None),
+        ("queue_reserved", None),
+        ("realized", None),
+        ("realized_on", None),
+        ("rebalance_yield", None),
+        ("receive_collateral", None),
+        ("receive_migration", None),
+        ("reclaim_agent_slot", None),
+        ("refresh_mark", None),
+        ("remove_agent", None),
+        ("resume_agents", None),
+        ("retire_core", None),
+        ("set_agent", None),
+        ("set_config_delay", None),
+        ("set_creation_policy", None),
+        ("set_data_budget", None),
+        ("set_data_global_cap", None),
+        ("set_liquidity_policy", None),
+        ("set_max_mark_age", None),
+        ("set_paused", None),
+        ("set_price_policy", None),
+        ("shares_of", None),
+        ("sweep_closed_markets", None),
+        ("sweep_retired", None),
+        ("total_shares", None),
+        ("trace_policy", None),
+        ("trace_registry", None),
+        ("transfer_shares", None),
+        ("transfer_ticket", None),
+        ("unattributed_net", None),
+        ("unpause", None),
+        ("venue_health", None),
+        ("window_pnl", None),
+        ("withdraw_ticket", None),
+    ];
+
+    const INTERFACE: &str = include_str!("../../../packages/bindings/treasury/interface.json");
+    const SOURCE: &str = include_str!("lib.rs");
+
+    /// Function names under the interface's top-level `"functions"` object.
+    fn exported() -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut inside = false;
+        for line in INTERFACE.lines() {
+            if line == "  \"functions\": {" {
+                inside = true;
+            } else if inside && line.starts_with("  }") {
+                break;
+            } else if inside && line.starts_with("    \"") && line.ends_with("\": {") {
+                out.insert(String::from(&line[5..line.len() - 4]));
+            }
+        }
+        out
+    }
+
+    /// Body of `pub fn name(` in this file, up to its closing brace at four
+    /// spaces of indentation.
+    fn body(name: &str) -> &'static str {
+        let head = format!("\n    pub fn {name}(");
+        let start = SOURCE
+            .find(head.as_str())
+            .unwrap_or_else(|| panic!("no `pub fn {name}` in lib.rs"));
+        let rest = &SOURCE[start + 1..];
+        let end = rest.find("\n    }\n").expect("function end");
+        &rest[..end]
+    }
+
+    #[test]
+    fn every_exported_function_is_classified() {
+        let exported = exported();
+        assert!(exported.len() > 100, "interface.json parse found {}", exported.len());
+        let classified: BTreeSet<String> =
+            ENTRYPOINT_OPS.iter().map(|(n, _)| String::from(*n)).collect();
+        assert_eq!(classified.len(), ENTRYPOINT_OPS.len(), "duplicate row");
+        let missing: Vec<_> = exported.difference(&classified).collect();
+        let extra: Vec<_> = classified.difference(&exported).collect();
+        assert!(missing.is_empty(), "exported but unclassified: {missing:?}");
+        assert!(extra.is_empty(), "classified but not exported: {extra:?}");
+    }
+
+    #[test]
+    fn classification_matches_the_gates_in_the_code() {
+        for (name, op) in ENTRYPOINT_OPS {
+            if *name == "__constructor" {
+                continue;
+            }
+            let b = body(name);
+            match op {
+                Some(op) => {
+                    let direct = format!("gate(&env, Op::{op:?})");
+                    let via = match op {
+                        Op::AgentOpen => "Self::do_agent_buy(",
+                        Op::AgentReduce => "Self::do_agent_sell(",
+                        _ => "\u{0}",
+                    };
+                    assert!(
+                        b.contains(direct.as_str()) || b.contains(via),
+                        "{name} is classified {op:?} but does not gate on it"
+                    );
+                }
+                None => assert!(
+                    !b.contains("Self::gate("),
+                    "{name} gates but is classified as ungated"
+                ),
+            }
+        }
     }
 }
