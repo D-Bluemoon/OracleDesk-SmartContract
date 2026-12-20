@@ -4,6 +4,11 @@
 
 Accepted.
 
+Amended by #489: epoch-priced entry and exit is implemented
+(`request_deposit`/`request_redeem`, snapshot settlement, cancellation and the
+`EpochPricing` switch — see "Epoch-priced entry and exit" below). Bounded
+entry/exit fees remain future work.
+
 ## Context
 
 `Treasury::deposit(from, amount)` used to accept collateral from anyone and
@@ -31,6 +36,7 @@ nav = idle
                     + min(reserve_yes, reserve_no) if LP role    unclaimed LP
         final market: settle_value(position) + settle_value(LP reserves)
     - queue_reserved
+    - pending_deposit_total
 ```
 
 - `idle` is the treasury's collateral balance.
@@ -42,6 +48,10 @@ nav = idle
   (`Yes → yes`, `No → no`, `Void → (yes + no) / 2`).
 - `queue_reserved` is collateral already owed to burned shares (see
   "Withdrawals"). Subtracting it stops that collateral being counted twice.
+- `pending_deposit_total` is collateral escrowed by `request_deposit` that
+  has not minted shares yet (#489). It sits in `idle`, but belongs to nobody
+  until it settles; without the subtraction it would inflate NAV for every
+  other holder (and could be used to price others' redeems worse).
 
 The directional part of a position (`|yes - no|`) is valued at **zero**. Spot
 and TWAP valuations were rejected: spot can be manipulated within a single
@@ -78,8 +88,10 @@ Once marks are migrated, `compute_nav` reads only `idle`, `NavHoldings` and
 `MarkRecord` whose `contribution` is the same floor the legacy walk computed.
 Treasury-originated position changes update that record in `save_net`; LP floors
 change with other users' trades, so `refresh_mark` recomputes them in bounded
-batches. `deposit` and `request_withdraw` refuse LP marks older than
-`max_mark_age_ledgers`. Batch settlement paths (`redeem_many` and
+batches. `deposit`, `request_withdraw` and (since #489) `close_epoch` refuse
+LP marks older than `max_mark_age_ledgers`, so a stale mark can neither price
+a spot entry/exit nor snapshot a whole epoch batch. Batch settlement paths
+(`redeem_many` and
 `claim_pool_remainders`) now refresh marks and update net accounting for every
 reported item, so they cannot silently drift NAV.
 
@@ -475,11 +487,67 @@ A market-core moves through three states in a treasury: **current** (the
   item and, once a market is empty, remove it from the index, mark it settled
   and close its exposure, so the per-core counters stay exact.
 
-## Epoch-priced entry and exit
+## Epoch-priced entry and exit (#489)
 
-Deposits and withdrawal requests are queued for the first epoch boundary at least one full epoch after submission. The boundary snapshots NAV once and applies it to the entire batch. Shares minted in an epoch cannot be requested for withdrawal during the same epoch or the immediately following epoch, preventing same-ledger and same-epoch round trips.
+Deposits and withdrawal requests are queued for the first epoch boundary at
+least one full epoch after submission. The boundary snapshots NAV once and
+applies it to the entire batch. Shares minted in an epoch cannot be requested
+for withdrawal during the same epoch or the immediately following epoch,
+preventing same-ledger and same-epoch round trips.
 
-Bounded entry and exit fees (maximum 100 bps) reduce residual intra-epoch drift; fees remain in the vault and accrue to remaining holders. Pending deposits are excluded from NAV and refundable while paused. Pending redeems are released back to the owner for emergency handling. The FIFO ticket queue, virtual-share inflation guard, and queue reservation remain unchanged.
+Implemented as a request/settle/cancel lifecycle around the hourly,
+permissionless `close_epoch`:
+
+- **`request_deposit(from, amount)`** transfers the collateral in now but
+  mints nothing: it merges into `PendingDeposit(from)` targeting
+  `CurrentEpoch + 1` and raises `PendingDepositTotal` (which NAV subtracts,
+  so the escrow never moves the price for anyone). Repeated requests in the
+  same epoch merge; a request that would straddle an already-priced epoch
+  fails with `PendingNotSettled` — settle or cancel the old one first. The
+  target is "the next close that opens it plus its own close", not a
+  wall-clock time: settlement waits for `close_epoch` regardless of who
+  calls it.
+- **`request_redeem(owner, shares)`** runs the holding check, then moves the
+  shares out of `Shares(owner)` into `PendingRedeem` escrow. TotalShares is
+  unchanged, so the closing snapshot prices escrowed shares with everyone
+  else; they can no longer be transferred or spot-withdrawn.
+- **`settle_deposit(owner)`** requires `Epoch(pending.epoch).closed` (else
+  `EpochNotClosed`) and mints through `mint_at` at the snapshot pair
+  `(epoch.nav, epoch.supply)` — every deposit in the batch gets the same
+  price regardless of settlement order — then decrements
+  `PendingDepositTotal`.
+- **`settle_redeem(owner)`** prices at the same snapshot, removes the
+  escrowed shares from `TotalShares` (they were already out of the owner's
+  balance, so nothing is burned twice), pays `min(assets, idle −
+  queue_reserved)` immediately and queues any remainder as a normal
+  `WithdrawTicket` through the shared `pay_or_queue` path. No path burns
+  escrowed shares without paying or queueing their value.
+- **`cancel_deposit(owner)`** refunds the collateral any time before the
+  target epoch was priced, and while paused even after (an emergency exit
+  for capital that never became shares). **`cancel_redeem(owner)`** returns
+  the escrowed shares only while the vault is paused — an emergency can only
+  be declared from `Paused`, so the paused check covers it; otherwise
+  `NotPaused` and the shares settle at their epoch's snapshot instead.
+- **Holding period.** `LastMintEpoch` is stored as the minting epoch plus
+  one (`put_persistent`, so the TTL is extended on every write) and checked
+  without the old epoch-0 exemption: shares minted in epoch `E` may not be
+  requested for redemption until epoch `E + 2`. `transfer_shares` writes
+  `max(from, to)` to the recipient, so the period survives transfers to a
+  fresh address. Entries written before #489 stored the raw epoch; they read
+  one epoch *more* lenient, never stricter.
+- **Retiring the spot paths.** `enable_epoch_pricing()` (admin-only,
+  irreversible — it only removes a capability) sets `EpochPricing`; from
+  then on `deposit` and `request_withdraw` return `EpochPricingActive`
+  before doing anything else, and only the epoch path moves value.
+- **`close_epoch` snapshots only fresh marks** (`assert_marks_fresh`
+  before `compute_nav`), so a stale LP mark cannot price the whole batch.
+
+Bounded entry and exit fees (maximum 100 bps), which would reduce residual
+intra-epoch drift, are not part of #489 and remain a follow-up; fees would
+remain in the vault and accrue to remaining holders. Pending deposits are
+excluded from NAV and refundable while paused. Pending redeems are released
+back to the owner for emergency handling. The FIFO ticket queue, the
+virtual-share inflation guard, and queue reservation remain unchanged.
 
 Epoch records (`Epoch(id)`: `starts_at`, `nav`, `supply`, `closed`) live in
 persistent storage, not in the shared instance entry, so an hourly

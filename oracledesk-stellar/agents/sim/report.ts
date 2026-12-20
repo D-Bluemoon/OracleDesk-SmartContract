@@ -40,6 +40,17 @@ export interface RunMetrics {
   fills: number;
   /** [price bin 0..9, resolved yes 0/1] per resolved market, for calibration. */
   calibration: [number, number][];
+  /** Per agent: fills, total size, binding histogram, risk/cap reverts (#491). */
+  agents: Record<string, AgentMetrics>;
+}
+
+/** Per-agent run metrics; amounts in USDC. */
+export interface AgentMetrics {
+  trades: number;
+  totalSize: number;
+  bindings: Record<string, number>;
+  riskViolations: Record<string, number>;
+  capErrors: Record<string, number>;
 }
 
 function mean(xs: number[]): number {
@@ -95,6 +106,12 @@ export function runMetrics(r: RunResult): RunMetrics {
     reverts: r.reverts,
     fills: r.fills,
     calibration: resolved.map((m) => [Math.min(9, Math.floor(m.finalPriceBps / 1_000)), outcome(m)]),
+    agents: Object.fromEntries(
+      Object.entries(r.agents).map(([id, s]) => [
+        id,
+        { trades: s.trades, totalSize: usdc(s.totalSize), bindings: s.bindings, riskViolations: s.riskViolations, capErrors: s.capErrors },
+      ]),
+    ),
   };
 }
 
@@ -246,6 +263,33 @@ export function toMarkdown(res: ExperimentResult): string {
     );
     for (const [k, s] of Object.entries(a.capBindingRate)) lines.push(`| cap binding rate (${k}) | ${ci(s, 3)} |`);
     for (const [k, s] of Object.entries(a.peakDailyUtil)) lines.push(`| peak daily-cap use (${k}) | ${ci(s, 3)} |`);
+    const agentIds = [...new Set(p.runs.flatMap((r) => Object.keys(r.agents)))].sort();
+    if (agentIds.length) {
+      lines.push(
+        "",
+        "Per agent (trades and size are per-run means; counts are summed over runs):",
+        "",
+        "| agent | trades | size (USDC) | bindings | risk violations | cap errors |",
+        "|---|---|---|---|---|---|",
+      );
+      const merge = (rows: AgentMetrics[], pick: (a: AgentMetrics) => Record<string, number>): Record<string, number> => {
+        const out: Record<string, number> = {};
+        for (const a of rows) for (const [k, v] of Object.entries(pick(a))) out[k] = (out[k] ?? 0) + v;
+        return out;
+      };
+      const show = (rec: Record<string, number>): string => {
+        const entries = Object.entries(rec);
+        return entries.length ? entries.map(([k, v]) => `${k} ×${v}`).join(", ") : "–";
+      };
+      for (const id of agentIds) {
+        const rows = p.runs.map((r) => r.agents[id]).filter((a): a is AgentMetrics => a !== undefined);
+        lines.push(
+          `| ${id} | ${f(mean(rows.map((a) => a.trades)), 1)} | ${f(mean(rows.map((a) => a.totalSize)), 2)}`
+          + ` | ${show(merge(rows, (a) => a.bindings))} | ${show(merge(rows, (a) => a.riskViolations))}`
+          + ` | ${show(merge(rows, (a) => a.capErrors))} |`,
+        );
+      }
+    }
     const reverts = Object.entries(a.reverts);
     if (reverts.length) lines.push("", `Reverts: ${reverts.map(([k, v]) => `${k} ×${v}`).join(", ")}`);
     lines.push("", "Calibration (final price bin → share resolved YES):", "");

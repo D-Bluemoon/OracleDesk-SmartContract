@@ -16,6 +16,7 @@
       "signalNoiseBps": 300,
       "minEdgeBps": 300,
       "tradeSize": "500000000",
+      "strategy": "legacy",
       "sizing": "fixed",
       "slippageBps": "$slippage",
       "treasury": { "balance": "100000000000", "maxTrade": "1000000000", "maxMarket": "5000000000", "maxDaily": "20000000000" }

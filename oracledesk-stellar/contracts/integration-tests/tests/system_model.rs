@@ -90,6 +90,42 @@ enum Op {
     AdvanceTime {
         time: u64,
     },
+    // Epoch-priced vault (#489): request/close/settle/cancel plus the pause
+    // switch the cancellations need. Mirrored by `_op_vault_*` in
+    // model/system_model.py.
+    VaultRequestDeposit {
+        time: u64,
+        actor: ActorName,
+        amount: i64,
+    },
+    VaultCloseEpoch {
+        time: u64,
+    },
+    VaultSettleDeposit {
+        time: u64,
+        actor: ActorName,
+    },
+    VaultRequestRedeem {
+        time: u64,
+        actor: ActorName,
+        shares: i64,
+    },
+    VaultSettleRedeem {
+        time: u64,
+        actor: ActorName,
+    },
+    VaultCancelDeposit {
+        time: u64,
+        actor: ActorName,
+    },
+    VaultCancelRedeem {
+        time: u64,
+        actor: ActorName,
+    },
+    VaultSetPaused {
+        time: u64,
+        paused: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,6 +170,7 @@ struct Harness {
     w: World,
     market: Option<u64>,
     close_time: u64,
+    vault_active: bool,
 }
 
 impl Harness {
@@ -158,11 +195,26 @@ impl Harness {
             w,
             market: None,
             close_time: 0,
+            vault_active: false,
         }
     }
 
     fn execute(&mut self, step: &Op) -> bool {
-        match step {
+        if matches!(
+            step,
+            Op::VaultRequestDeposit { .. }
+                | Op::VaultCloseEpoch { .. }
+                | Op::VaultSettleDeposit { .. }
+                | Op::VaultRequestRedeem { .. }
+                | Op::VaultSettleRedeem { .. }
+                | Op::VaultCancelDeposit { .. }
+                | Op::VaultCancelRedeem { .. }
+                | Op::VaultSetPaused { .. }
+        ) {
+            // Both sides start emitting the "vault" snapshot key here (#489).
+            self.vault_active = true;
+        }
+        let ok = match step {
             Op::Create {
                 time,
                 close_time,
@@ -194,7 +246,39 @@ impl Harness {
                 self.w.set_time(*time);
                 true
             }
+            Op::VaultRequestDeposit {
+                time,
+                actor,
+                amount,
+            } => self.vault_request_deposit(*time, actor, *amount as i128),
+            Op::VaultCloseEpoch { time } => self.vault_close_epoch(*time),
+            Op::VaultSettleDeposit { time, actor } => self.vault_settle_deposit(*time, actor),
+            Op::VaultRequestRedeem {
+                time,
+                actor,
+                shares,
+            } => self.vault_request_redeem(*time, actor, *shares as i128),
+            Op::VaultSettleRedeem { time, actor } => self.vault_settle_redeem(*time, actor),
+            Op::VaultCancelDeposit { time, actor } => self.vault_cancel_deposit(*time, actor),
+            Op::VaultCancelRedeem { time, actor } => self.vault_cancel_redeem(*time, actor),
+            Op::VaultSetPaused { time, paused } => self.vault_set_paused(*time, *paused),
+        };
+        // Share invariant (#489): every share is held, escrowed for a pending
+        // redeem, or the first mint's 1_000 dead shares.
+        let mut held = 0_i128;
+        let mut escrowed = 0_i128;
+        for who in [&self.w.admin, &self.w.creator, &self.w.trader] {
+            held += self.w.treasury.shares_of(who);
+            if let Some(pending) = self.w.treasury.pending_redeem(who) {
+                escrowed += pending.shares;
+            }
         }
+        assert_eq!(
+            held + escrowed + 1_000,
+            self.w.treasury.total_shares(),
+            "share invariant after {step:?}"
+        );
+        ok
     }
 
     fn create(&mut self, time: u64, close_time: u64, yes_bps: u32) -> bool {
@@ -453,6 +537,151 @@ impl Harness {
             .unwrap_or(false)
     }
 
+    // ----- epoch-priced vault (#489) ----------------------------------------
+
+    fn vault_request_deposit(&mut self, time: u64, actor: &ActorName, amount: i128) -> bool {
+        self.w.set_time(time);
+        let from = actor_address(&self.w, actor);
+        let args = (from.clone(), amount).into_val(&self.w.env);
+        // The nested pull is part of the auth tree, as for `deposit`.
+        let pull = MockAuthInvoke {
+            contract: &self.w.collateral,
+            fn_name: "transfer",
+            args: (from.clone(), self.w.treasury_id.clone(), amount).into_val(&self.w.env),
+            sub_invokes: &[],
+        };
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &from,
+                invoke: &MockAuthInvoke {
+                    contract: &self.w.treasury_id,
+                    fn_name: "request_deposit",
+                    args,
+                    sub_invokes: &[pull],
+                },
+            }])
+            .try_request_deposit(&from, &amount)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_close_epoch(&mut self, time: u64) -> bool {
+        self.w.set_time(time);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .try_close_epoch()
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_settle_deposit(&mut self, time: u64, actor: &ActorName) -> bool {
+        self.w.set_time(time);
+        let who = actor_address(&self.w, actor);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .try_settle_deposit(&who)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_request_redeem(&mut self, time: u64, actor: &ActorName, shares: i128) -> bool {
+        self.w.set_time(time);
+        let who = actor_address(&self.w, actor);
+        let args = (who.clone(), shares).into_val(&self.w.env);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &who,
+                invoke: &MockAuthInvoke {
+                    contract: &self.w.treasury_id,
+                    fn_name: "request_redeem",
+                    args,
+                    sub_invokes: &[],
+                },
+            }])
+            .try_request_redeem(&who, &shares)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_settle_redeem(&mut self, time: u64, actor: &ActorName) -> bool {
+        self.w.set_time(time);
+        let who = actor_address(&self.w, actor);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .try_settle_redeem(&who)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_cancel_deposit(&mut self, time: u64, actor: &ActorName) -> bool {
+        self.w.set_time(time);
+        let who = actor_address(&self.w, actor);
+        let args = (who.clone(),).into_val(&self.w.env);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &who,
+                invoke: &MockAuthInvoke {
+                    contract: &self.w.treasury_id,
+                    fn_name: "cancel_deposit",
+                    args,
+                    sub_invokes: &[],
+                },
+            }])
+            .try_cancel_deposit(&who)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_cancel_redeem(&mut self, time: u64, actor: &ActorName) -> bool {
+        self.w.set_time(time);
+        let who = actor_address(&self.w, actor);
+        let args = (who.clone(),).into_val(&self.w.env);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &who,
+                invoke: &MockAuthInvoke {
+                    contract: &self.w.treasury_id,
+                    fn_name: "cancel_redeem",
+                    args,
+                    sub_invokes: &[],
+                },
+            }])
+            .try_cancel_redeem(&who)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
+    fn vault_set_paused(&mut self, time: u64, paused: bool) -> bool {
+        self.w.set_time(time);
+        let args = (paused,).into_val(&self.w.env);
+        self.w.env.set_auths(&[]);
+        self.w
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &self.w.admin,
+                invoke: &MockAuthInvoke {
+                    contract: &self.w.treasury_id,
+                    fn_name: "set_paused",
+                    args,
+                    sub_invokes: &[],
+                },
+            }])
+            .try_set_paused(&paused)
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
     fn snapshot(&self) -> serde_json::Value {
         use serde_json::json;
         let market = self.market.map(|id| {
@@ -491,7 +720,7 @@ impl Harness {
             })
             .unwrap_or("Unconfigured");
         let balance = |who: &Address| self.w.token.balance(who) as i64;
-        json!({
+        let mut snap = json!({
             "market": market,
             "positions": {
                 "creator": position(&self.w.creator),
@@ -510,7 +739,39 @@ impl Harness {
                 .market
                 .map(|id| self.w.registry.market_trace_count(&id) as i64)
                 .unwrap_or(0),
-        })
+        });
+        if self.vault_active {
+            // Emitted from the first vault op on, matching system_model.py so
+            // committed regression snapshots keep their exact shape (#489).
+            let pending_deposit = |who: &Address| -> i64 {
+                self.w
+                    .treasury
+                    .pending_deposit(who)
+                    .map(|p| p.amount)
+                    .unwrap_or(0) as i64
+            };
+            let pending_redeem = |who: &Address| -> i64 {
+                self.w
+                    .treasury
+                    .pending_redeem(who)
+                    .map(|p| p.shares)
+                    .unwrap_or(0) as i64
+            };
+            snap["vault"] = json!({
+                "total_shares": self.w.treasury.total_shares() as i64,
+                "queue_reserved": self.w.treasury.queue_reserved() as i64,
+                "admin_shares": self.w.treasury.shares_of(&self.w.admin) as i64,
+                "creator_shares": self.w.treasury.shares_of(&self.w.creator) as i64,
+                "trader_shares": self.w.treasury.shares_of(&self.w.trader) as i64,
+                "admin_pending_deposit": pending_deposit(&self.w.admin),
+                "creator_pending_deposit": pending_deposit(&self.w.creator),
+                "trader_pending_deposit": pending_deposit(&self.w.trader),
+                "admin_pending_redeem": pending_redeem(&self.w.admin),
+                "creator_pending_redeem": pending_redeem(&self.w.creator),
+                "trader_pending_redeem": pending_redeem(&self.w.trader),
+            });
+        }
+        snap
     }
 }
 
@@ -625,6 +886,12 @@ fn time_strategy() -> impl Strategy<Value = u64> {
     1_000u64..5_000
 }
 
+/// Vault steps may jump further ahead than market steps so one trace can
+/// chain the two `close_epoch` calls a settlement needs (#489).
+fn vault_time_strategy() -> impl Strategy<Value = u64> {
+    1_000u64..20_000
+}
+
 fn actor_strategy() -> impl Strategy<Value = ActorName> {
     prop_oneof![Just(ActorName::Creator), Just(ActorName::Trader)]
 }
@@ -669,6 +936,33 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         time_strategy().prop_map(|time| Op::SweepFees { time }),
         time_strategy().prop_map(|time| Op::PublishTrace { time }),
         time_strategy().prop_map(|time| Op::AdvanceTime { time }),
+        (1u32..=50).prop_flat_map(|n| {
+            (vault_time_strategy(), actor_strategy()).prop_map(
+                move |(time, actor)| Op::VaultRequestDeposit {
+                    time,
+                    actor,
+                    amount: n as i64 * USDC as i64,
+                },
+            )
+        }),
+        vault_time_strategy().prop_map(|time| Op::VaultCloseEpoch { time }),
+        (vault_time_strategy(), actor_strategy())
+            .prop_map(|(time, actor)| Op::VaultSettleDeposit { time, actor }),
+        (vault_time_strategy(), actor_strategy(), 1u32..=30).prop_map(
+            |(time, actor, n)| Op::VaultRequestRedeem {
+                time,
+                actor,
+                shares: n as i64 * USDC as i64 * 1_000,
+            },
+        ),
+        (vault_time_strategy(), actor_strategy())
+            .prop_map(|(time, actor)| Op::VaultSettleRedeem { time, actor }),
+        (vault_time_strategy(), actor_strategy())
+            .prop_map(|(time, actor)| Op::VaultCancelDeposit { time, actor }),
+        (vault_time_strategy(), actor_strategy())
+            .prop_map(|(time, actor)| Op::VaultCancelRedeem { time, actor }),
+        (vault_time_strategy(), any::<bool>())
+            .prop_map(|(time, paused)| Op::VaultSetPaused { time, paused }),
     ]
 }
 
@@ -736,4 +1030,70 @@ fn model_selftest_runs() {
         "model selftest failed: {}",
         std::string::String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The epoch-priced vault transitions (#489) end to end against the wasm:
+/// request → close → settle for both sides, the holding period before a
+/// redeem, and the paused cancellation paths. Same steps as the vault
+/// scenario in `system_model.py --selftest`.
+#[test]
+fn vault_transitions_match_python_model() {
+    let usdc = USDC as i64;
+    let trader = ActorName::Trader;
+    let steps = vec![
+        Op::VaultRequestDeposit {
+            time: 1_000,
+            actor: trader.clone(),
+            amount: 50 * usdc,
+        },
+        Op::VaultCloseEpoch { time: 4_600 },
+        Op::VaultSettleDeposit {
+            time: 4_600,
+            actor: trader.clone(),
+        },
+        Op::VaultCloseEpoch { time: 8_200 },
+        Op::VaultSettleDeposit {
+            time: 8_200,
+            actor: trader.clone(),
+        },
+        Op::VaultCloseEpoch { time: 11_800 },
+        Op::VaultCloseEpoch { time: 15_400 },
+        Op::VaultRequestRedeem {
+            time: 15_400,
+            actor: trader.clone(),
+            shares: 10 * usdc * 1_000,
+        },
+        Op::VaultCancelRedeem {
+            time: 15_400,
+            actor: trader.clone(),
+        },
+        Op::VaultSetPaused {
+            time: 15_400,
+            paused: true,
+        },
+        Op::VaultCancelRedeem {
+            time: 15_400,
+            actor: trader.clone(),
+        },
+        Op::VaultRequestDeposit {
+            time: 15_400,
+            actor: trader.clone(),
+            amount: 20 * usdc,
+        },
+        Op::VaultSetPaused {
+            time: 15_400,
+            paused: false,
+        },
+        Op::VaultRequestDeposit {
+            time: 15_400,
+            actor: trader.clone(),
+            amount: 20 * usdc,
+        },
+        Op::VaultCloseEpoch { time: 19_000 },
+        Op::VaultCancelDeposit {
+            time: 19_000,
+            actor: trader,
+        },
+    ];
+    run_and_compare(steps, "vault_transitions");
 }

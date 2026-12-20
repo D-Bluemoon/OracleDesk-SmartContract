@@ -2,10 +2,10 @@
 
 `agents/sim/` is a deterministic, discrete-time simulator for backtesting
 agent strategies and measuring systemic effects before anything touches
-testnet. It runs our real strategy code (`decideTrade`,
+testnet. It runs our real strategy code (`planTrade`,
 `decideMarketProposal`) against an exact off-chain mirror of market-core and
-of the treasury's caps, in a population of other agents, over thousands of
-seeded scenarios.
+of the treasury's caps and risk checks, in a population of other agents,
+over thousands of seeded scenarios.
 
 ```bash
 cd oracledesk-stellar/agents
@@ -42,11 +42,19 @@ wrong answers, so the engine reimplements no AMM math:
      clears on the first call after the next hour starts.
 
   A cap failure reverts the market mutation too, matching Soroban
-  atomicity. `agent_sell` is uncapped. Not yet mirrored: the price
-  band/slippage-floor/impact checks of `do_agent_buy`, `max_net_exposure`,
-  liquidity reserves, and the creation policy beyond `max_seed`. Each of
-  these only *adds* reverts, so the cap-binding rates below are lower
-  bounds.
+  atomicity. `agent_sell` is uncapped. Buys and creates then run
+  `evaluateAgentRisk` (`core/risk.ts`, the shared treasury risk mirror)
+  before the market mutation: the price band / slippage-floor / impact
+  checks of `do_agent_buy` (a `treasury.price` policy, permissive by
+  default), `max_net_exposure` (`treasury.maxNetExposure`, default
+  `max_market × 128`) and the creation-policy gates. A violation reverts
+  with a stable code derived from its message — `PriceBandExceeded`,
+  `SlippageFloor`, `NetExposureExceeded`, `CreationPolicy`, or the
+  existing cap codes — and `unverifiable` is always empty, because the
+  sim knows every input. Still not mirrored: queue-reserved capital
+  (always zero here), yield/Blend recall, creation-rate buckets (so the
+  rate limit never binds), and the TWAP-based band (the sim prices at
+  spot).
 - **Not modelled**: pause, market-core's optional breakers (off by default),
   resolver disputes (the resolution is drawn from the outcome process),
   Soroban resource fees (a flat `txCost` per order instead), and
@@ -99,7 +107,7 @@ violation throws `InvariantError` and aborts the run.
   | `NoiseTrader` | Random buys and sells. Oversized sells revert with `InsufficientShares` rather than being clamped. |
   | `InformedTrader` | Has a private noisy signal of `p_t`. |
   | `Sandwicher` | Front-runs pending buys and dumps right after. |
-  | `OracleDeskTrader` | Runs `decideTrade` (or any function of the same shape) through its own treasury, with fixed or edge-proportional sizing and a quote-based `min_shares_out`, or none. |
+  | `OracleDeskTrader` | Runs `planTrade` (the production decision: Kelly sizing, cap headrooms, quote-based `min_shares_out`) by default; `strategy: "legacy"` keeps the old fixed/edge sizing for comparison sweeps. |
   | `OracleDeskMaker` | Runs `decideMarketProposal` and seeds markets through its treasury. |
 
   Clones are `count: k` copies of a trader with separate treasuries and a
@@ -143,10 +151,17 @@ All three experiments share one market setup:
 
 Seed 1. PnL is in USDC, shown as the mean with a 95% CI. Reproduce any row with
 `npm run sim -- --config sim/configs/<name>.json --seed 1 --runs <n>`.
+The tables below were generated before #491: A, B and D now default to the
+production strategy (C runs `strategy: "legacy"` and is unchanged) — re-run
+to refresh them.
 
-### A. One OracleDesk trader against noise: fixed vs edge-sized trades
+### A. One OracleDesk trader against noise: production vs legacy sizing
 
-`trader-sizing.json`, 100 runs per point.
+`trader-sizing.json`, 100 runs per point; sweeps `strategy`
+(`production` with a quarter- and half-Kelly `kellyFractionNumerator`, and
+`legacy` fixed-size) in place of the old `fixed`/`edge` values. The table
+below predates #491 (it measured the old `fixed`/`edge` arms); re-run the
+config to refresh it with the production strategy.
 
 | sizing | OracleDesk PnL | LP PnL | overshoot rate | mean abs mispricing (bps) | cap binding rate |
 |---|---|---|---|---|---|
@@ -275,8 +290,11 @@ that the exit arm actually sells.
 - **New agent:** implement `SimAgent` in `sim/agents/`, add a config variant in
   `sim/engine.ts`'s `AgentConfig` and `buildAgents`, and draw randomness only
   from the `rng` passed to `act`.
-- **New strategy:** pass a `strategy` function with `decideTrade`'s signature
-  to `OracleDeskTrader`.
-- **Treasury checks:** when the shared treasury risk mirror lands, replace
-  `sim/treasury.ts`'s cap code with it (see the TODO there). The price-band,
-  impact and net-exposure checks then come for free.
+- **New strategy:** replace `planTrade` in `core/trade-plan.ts` — both the
+  simulator (`OracleDeskTrader`) and `traderTask` call it — or set
+  `strategy: "legacy"` on a trader config to keep the fixed/edge path for
+  comparison sweeps.
+- **Treasury checks:** buys and creates are evaluated through the shared
+  risk mirror (`evaluateAgentRisk`); tighten `treasury.price` or
+  `treasury.maxNetExposure` in a config to exercise the price-band and
+  net-exposure reverts.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- #490: exhaustive market-core error mapping. New errors
+  `MarketCoreNotClosedYet` (1057) and `MarketCoreNotInitialized` (1058).
+
 ## 0.2.1
 
 - #344: separate guardian role. Views `guardian`, `pending_guardian`,

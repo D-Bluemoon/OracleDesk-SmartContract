@@ -647,6 +647,10 @@ Every newly acquired epoch first bumps the agent account sequence by
 Old holders with envelopes signed in the consumed sequence range can no longer
 apply. A stopped or paused holder is fenced again if it resumes after takeover.
 
+Two runtimes contending for one lease — frozen at each submission stage, with
+FileLease and PostgresLease variants — are pinned by the failover suite in
+`agents/test/chaos/failover.chaos.test.ts`.
+
 Channel accounts are not covered by this issue: each channel account must also
 be bumped or re-keyed per epoch.
 

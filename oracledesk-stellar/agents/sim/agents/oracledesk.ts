@@ -1,35 +1,39 @@
 /**
  * Our own strategies, run unmodified through the simulator:
- * `OracleDeskTrader` wraps `decideTrade` (or any function with its shape)
- * and `OracleDeskMaker` wraps `decideMarketProposal`, both acting through a
- * simulated treasury. N clones are N traders with their own treasuries and
- * the same `signalGroup`, so they see identical signals.
+ * `OracleDeskTrader` drives `planTrade` (the production per-candidate
+ * decision, with the legacy fixed/edge path only under
+ * `strategy: "legacy"`) and `OracleDeskMaker` wraps
+ * `decideMarketProposal`, both acting through a simulated treasury. N
+ * clones are N traders with their own treasuries and the same
+ * `signalGroup`, so they see identical signals.
  */
-import { BPS, calcBuy } from "../../core/fpmm.js";
+import { BPS, calcBuy, MathError } from "../../core/fpmm.js";
 import { evaluateExit, sizeExit, type ExitParams, type ExitSizingParams, type SellPolicy } from "../../core/exit.js";
 import { inventoryOf } from "../../core/inventory.js";
-import { decideMarketProposal, decideTrade, type MarketState, type TraderDecision } from "../../core/strategy.js";
+import { decideMarketProposal, decideTrade, type MarketState } from "../../core/strategy.js";
+import type { PoolView, SizingParams } from "../../core/sizing.js";
+import { planTrade, type TradePlan } from "../../core/trade-plan.js";
 import type { Rng } from "../rng.js";
-import type { AgentContext, Observation, Order, SimAgent } from "../types.js";
-
-export type TradeStrategy = (
-  market: MarketState,
-  fairValueBps: number,
-  opts: { minEdgeBps: number; tradeSizeStroops: bigint; maxImpactBps?: number },
-) => TraderDecision;
+import type { AgentContext, Observation, Order, SimAgent, SimTreasuryView } from "../types.js";
 
 export interface OracleDeskTraderOptions {
   signalGroup: string;
   signalNoiseBps: number;
   minEdgeBps: number;
   tradeSize: bigint;
-  /** "fixed": always `tradeSize`; "edge": `tradeSize * |edge| / edgeScaleBps`, capped at `tradeSize`. */
+  /** Legacy sizing (#491): "fixed" always `tradeSize`; "edge": `tradeSize * |edge| / edgeScaleBps`,
+   * capped at `tradeSize`. Only used with `strategy: "legacy"`. */
   sizing: "fixed" | "edge";
   edgeScaleBps?: number;
   /** `min_shares_out = quote * (1 - slippage)`; null sends 0 (no protection). */
   slippageBps: number | null;
   maxImpactBps?: number;
-  strategy?: TradeStrategy;
+  /** "production" (default) runs `planTrade`; "legacy" keeps the fixed/edge path. */
+  strategy?: "production" | "legacy";
+  /** Kelly inputs for the production path; absent falls back to `decideTrade`. */
+  sizingParams?: SizingParams;
+  /** Belief uncertainty for the production path (bps). */
+  uncertaintyBps?: bigint;
   /** Exit policy (#342); absent means buy-and-hold to resolution. */
   exit?: OracleDeskExitOptions;
 }
@@ -111,7 +115,7 @@ export class OracleDeskTrader implements SimAgent {
       reserveYes: m.reserveYes,
       reserveNo: m.reserveNo,
       feeBps: m.feeBps,
-      setsMinted: m.setsMinted ?? (m.reserveYes > m.reserveNo ? m.reserveYes : m.reserveNo),
+      setsMinted: m.setsMinted,
     };
     for (const outcome of ["Yes", "No"] as const) {
       const b = this.books.get(`${m.id}:${outcome}`);
@@ -156,8 +160,67 @@ export class OracleDeskTrader implements SimAgent {
     });
   }
 
+  /**
+   * The production path (#491): `planTrade` over the treasury's caps,
+   * holdings and the pool quote. Returns undefined when the plan skips or
+   * the pool cannot quote the size — never a fallback to legacy sizing.
+   */
+  private productionBuy(m: Observation["markets"][number], state: MarketState, fair: number, view: SimTreasuryView): Order | undefined {
+    const caps = view.caps(m.id);
+    const maxTrade = caps.maxTrade < this.o.tradeSize ? caps.maxTrade : this.o.tradeSize;
+    const pool: PoolView = {
+      reserveYes: m.reserveYes,
+      reserveNo: m.reserveNo,
+      feeBps: m.feeBps,
+      setsMinted: m.setsMinted,
+    };
+    let plan: TradePlan;
+    try {
+      plan = planTrade(
+        { market: state, fairValueBps: fair, pool, holdings: view.holdings(m.id), caps: { ...caps, maxTrade } },
+        {
+          minEdgeBps: this.o.minEdgeBps,
+          tradeSizeStroops: this.o.tradeSize,
+          slippageBps: this.o.slippageBps === null ? BPS : BigInt(this.o.slippageBps),
+          sizingParams: this.o.sizingParams,
+          uncertaintyBps: this.o.uncertaintyBps,
+          quote: (outcome, collateralIn) =>
+            calcBuy(
+              outcome === "Yes" ? m.reserveYes : m.reserveNo,
+              outcome === "Yes" ? m.reserveNo : m.reserveYes,
+              collateralIn,
+              m.feeBps,
+            ).sharesOut,
+        },
+      );
+    } catch (err) {
+      if (err instanceof MathError) return undefined; // an unquotable size, as the legacy path skipped it
+      throw err;
+    }
+    if (plan.action !== "buy") return undefined;
+    return {
+      kind: "buy",
+      marketId: m.id,
+      outcome: plan.outcome,
+      collateralIn: plan.collateralIn,
+      minSharesOut: plan.minSharesOut,
+      meta: {
+        fairValueBps: fair,
+        side: plan.outcome === "Yes" ? 1 : -1,
+        ...(plan.decision.sizedBuy ? { binding: plan.decision.sizedBuy.binding } : {}),
+      },
+    };
+  }
+
   act(obs: Observation): Order[] {
-    const strategy = this.o.strategy ?? decideTrade;
+    const production = (this.o.strategy ?? "production") === "production";
+    const view = production ? this.ctx.treasuryView?.(this.id) : undefined;
+    // Legacy sizing exists only behind `strategy: "legacy"` (#491): a
+    // production trader without a treasury view would silently describe a
+    // trader that does not exist, which is exactly what this issue fixes.
+    if (production && !view) {
+      throw new Error(`OracleDeskTrader ${this.id}: strategy "production" requires AgentContext.treasuryView — pass strategy: "legacy" for fixed/edge sizing`);
+    }
     const orders: Order[] = [];
     if (this.o.exit) this.reconcile(obs);
     for (const m of obs.markets) {
@@ -179,7 +242,16 @@ export class OracleDeskTrader implements SimAgent {
         reserveNoStroops: m.reserveNo,
         feeBps: Number(m.feeBps),
       };
-      const decision = strategy(state, fair, {
+      if (view) {
+        const order = this.productionBuy(m, state, fair, view);
+        if (order && order.kind === "buy") {
+          orders.push(order);
+          if (this.o.exit) this.pendingBuys.push({ marketId: m.id, outcome: order.outcome, collateral: order.collateralIn });
+        }
+        continue;
+      }
+      // Legacy (#491): fixed/edge sizing, the pre-planTrade path.
+      const decision = decideTrade(state, fair, {
         minEdgeBps: this.o.minEdgeBps,
         tradeSizeStroops: this.o.tradeSize,
         maxImpactBps: this.o.maxImpactBps,

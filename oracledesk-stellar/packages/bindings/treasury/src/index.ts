@@ -318,7 +318,43 @@ export const Errors = {
    * `redeem` / `claim_pool_remainder` on a market that `finalize_market`
    * closed (#351); `settle_market` or `sweep_closed_markets` books it.
    */
-  107: {message:"MarketClosedOut"}
+  107: {message:"MarketClosedOut"},
+  108: {message:"AgentStillActive"},
+  109: {message:"AgentUsageLive"},
+  /**
+   * market-core `Paused`: `create_market` / `buy_v2` / `sell_v2` while
+   * the market-core admin pause is on.
+   */
+  110: {message:"MarketCorePaused"},
+  /**
+   * market-core `DeadlineExpired`: a `_v2` trade whose `deadline` passed.
+   */
+  111: {message:"MarketCoreDeadlineExpired"},
+  /**
+   * market-core `LimitPriceExceeded`: a `_v2` trade worse than its limit.
+   */
+  112: {message:"MarketCoreLimitPriceExceeded"},
+  /**
+   * market-core `PriceImpactTooHigh` / `PriceBandExceeded`: the trade
+   * tripped the market's breaker (both reject the whole invocation, so
+   * callers cannot tell them apart and share one variant).
+   */
+  113: {message:"MarketCoreBreakerTripped"},
+  /**
+   * market-core `CollateralShortfall`: inbound collateral delivered fewer
+   * units than the trade expected.
+   */
+  114: {message:"MarketCoreCollateralShortfall"},
+  /**
+   * market-core `InvalidCloseTime` / `InvalidProbability` / `InvalidFee` /
+   * `MarketTooLarge`: `create_market` parameters the core rejects.
+   */
+  115: {message:"MarketCoreInvalidMarketParams"},
+  /**
+   * market-core `RedemptionClosed` on a non-settlement redeem path (the
+   * settlement paths special-case it into `MarketClosedOut` / a sweep).
+   */
+  116: {message:"MarketCoreRedemptionClosed"}
 }
 
 

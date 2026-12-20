@@ -8,7 +8,8 @@ The model mirrors, in the order the contracts execute them:
 * ``resolver`` — the signer-mode lifecycle Open → SignersPending → Finalized
   and the ``resolve`` call it makes into market-core;
 * ``treasury`` — agent buys move vault collateral into a market-core position
-  through the real vault balance;
+  through the real vault balance, and the epoch-priced request/close/settle/
+  cancel transitions escrow and settle collateral and shares (#489);
 * ``reasoning-registry`` — published traces update the per-agent and
   per-market counters.
 
@@ -84,6 +85,17 @@ TRADER_START_BALANCE = 1_000 * USDC
 
 MAX_SETS_LIMIT = MAX_SETS
 
+# Treasury epoch-priced vault (#489): mirrors contracts/treasury/src/lib.rs.
+MIN_DEPOSIT = 10 * USDC
+EPOCH_SECS = 3_600
+# The first mint withholds these dead shares; they are in TotalShares but in
+# no owner's balance, so the share invariant counts them explicitly.
+VIRTUAL_SHARES = 1_000
+# World::new() deposits 1_000 USDC at construction (START_TIME), minting
+# 1_000 * USDC * VIRTUAL_SHARES total with the dead shares withheld.
+SETUP_SUPPLY = 1_000 * USDC * 1_000
+SETUP_ADMIN_SHARES = SETUP_SUPPLY - VIRTUAL_SHARES
+
 
 @dataclass
 class Market:
@@ -145,6 +157,32 @@ class SystemModel:
         self.market_trace_count = 0
         self.treasury_market_exposure = 0
         self.treasury_daily_usage = 0
+        # Epoch-priced vault (#489): mirrors the treasury's request/close/
+        # settle/cancel path. Epoch 0 opened at the constructor's timestamp
+        # (World START_TIME); shares start at the setup deposit's mint.
+        self.paused = False
+        self.current_epoch = 0
+        self.epoch_start = 1_000
+        # epoch id -> {"nav", "supply", "closed"}; only closed epochs price
+        # a settlement, and the record for id N+1 appears when N closes.
+        self.epochs: Dict[int, Dict[str, Any]] = {
+            0: {"nav": 0, "supply": 0, "closed": False}
+        }
+        self.share_balances: Dict[str, int] = {
+            "admin": SETUP_ADMIN_SHARES,
+            "creator": 0,
+            "trader": 0,
+        }
+        self.total_shares = SETUP_SUPPLY
+        self.pending_deposits: Dict[str, Dict[str, int]] = {}
+        self.pending_redeems: Dict[str, Dict[str, int]] = {}
+        self.pending_deposit_total = 0
+        self.queue_reserved = 0
+        self.last_mint: Dict[str, int] = {}
+        # Flips on the first vault op so committed regression snapshots (which
+        # predate the vault) keep their exact shape; both this model and the
+        # Rust harness add the same key at the same step.
+        self.vault_active = False
 
     # ----- snapshot ---------------------------------------------------------
 
@@ -159,7 +197,7 @@ class SystemModel:
                 "lp_claimed": self.market.lp_claimed,
                 "status": self.market.status,
             }
-        return {
+        snap: Dict[str, Any] = {
             "market": market,
             "positions": {
                 name: {"yes": p.yes, "no": p.no}
@@ -170,6 +208,34 @@ class SystemModel:
             "trace_count": self.trace_count,
             "market_trace_count": self.market_trace_count,
         }
+        if self.vault_active:
+            # Contract-readable vault state (#489); see vault_active.
+            snap["vault"] = {
+                "total_shares": self.total_shares,
+                "queue_reserved": self.queue_reserved,
+                "admin_shares": self.share_balances["admin"],
+                "creator_shares": self.share_balances["creator"],
+                "trader_shares": self.share_balances["trader"],
+                "admin_pending_deposit": self.pending_deposits.get(
+                    "admin", {}
+                ).get("amount", 0),
+                "creator_pending_deposit": self.pending_deposits.get(
+                    "creator", {}
+                ).get("amount", 0),
+                "trader_pending_deposit": self.pending_deposits.get(
+                    "trader", {}
+                ).get("amount", 0),
+                "admin_pending_redeem": self.pending_redeems.get(
+                    "admin", {}
+                ).get("shares", 0),
+                "creator_pending_redeem": self.pending_redeems.get(
+                    "creator", {}
+                ).get("shares", 0),
+                "trader_pending_redeem": self.pending_redeems.get(
+                    "trader", {}
+                ).get("shares", 0),
+            }
+        return snap
 
     # ----- helpers ----------------------------------------------------------
 
@@ -235,6 +301,21 @@ class SystemModel:
             return "void"
         return None
 
+    def _nav(self) -> int:
+        """``compute_nav`` at an epoch boundary (#489): idle plus floor
+        holdings, minus the queue reservation and the pending-deposit escrow,
+        floored at zero. Treasury holdings are only ever refreshed by the
+        treasury's own trades, so the floor stays ``min(yes, no)``."""
+        p = self.positions["treasury"]
+        holdings = min(p.yes, p.no)
+        return max(
+            self.balances["treasury"]
+            + holdings
+            - self.queue_reserved
+            - self.pending_deposit_total,
+            0,
+        )
+
     # ----- operations -------------------------------------------------------
 
     def apply(self, step: Dict[str, Any]) -> bool:
@@ -244,7 +325,26 @@ class SystemModel:
         handler = getattr(self, f"_op_{op}", None)
         if handler is None:
             raise ValueError(f"unknown op {op!r}")
-        return bool(handler(step))
+        if op.startswith("vault_"):
+            # Both this model and the Rust harness start emitting the
+            # "vault" snapshot key with the first vault op (#489).
+            self.vault_active = True
+        ok = bool(handler(step))
+        # Share invariant (#489): every share is held, escrowed for a pending
+        # redeem, or the first mint's dead shares; pending deposits are backed
+        # one-for-one by escrowed collateral inside the treasury balance.
+        held = sum(self.share_balances.values())
+        escrowed = sum(p["shares"] for p in self.pending_redeems.values())
+        assert held + escrowed + VIRTUAL_SHARES == self.total_shares, (
+            "share invariant",
+            held,
+            escrowed,
+            self.total_shares,
+        )
+        assert self.pending_deposit_total == sum(
+            p["amount"] for p in self.pending_deposits.values()
+        ), "pending-deposit escrow"
+        return ok
 
     def _op_create(self, step: Dict[str, Any]) -> bool:
         if self.market is not None:
@@ -301,6 +401,8 @@ class SystemModel:
         return True
 
     def _op_treasury_buy(self, step: Dict[str, Any]) -> bool:
+        if self.paused:
+            return False
         if self.market is None or self.market.is_final():
             return False
         if self.time >= self.close_time:
@@ -312,7 +414,9 @@ class SystemModel:
             return False
         if self.treasury_daily_usage + amount > TREASURY_MAX_DAILY:
             return False
-        if self.balances["treasury"] < amount:
+        # ensure_spendable: agents may never spend queued-withdrawal
+        # collateral (idle - amount >= QueueReserved, #277/#366).
+        if self.balances["treasury"] < amount + self.queue_reserved:
             return False
         assert self.market is not None
         m = self.market
@@ -414,6 +518,148 @@ class SystemModel:
     def _op_advance_time(self, _step: Dict[str, Any]) -> bool:
         return True
 
+    # ----- epoch-priced vault (#489) ----------------------------------------
+    # Mirrors request_deposit / close_epoch / settle_* / cancel_* /
+    # enable_epoch_pricing's set_paused gate in contracts/treasury/src/lib.rs.
+
+    def _op_vault_request_deposit(self, step: Dict[str, Any]) -> bool:
+        if self.paused:
+            return False
+        amount = int(step["amount"])
+        actor = step["actor"]
+        if amount < MIN_DEPOSIT:
+            return False
+        if self.balances[actor] < amount:
+            return False
+        target = self.current_epoch + 1
+        pending = self.pending_deposits.get(actor)
+        if pending is not None and pending["epoch"] != target:
+            # PendingNotSettled: the contract reverts the transfer with it.
+            return False
+        if pending is None:
+            self.pending_deposits[actor] = {"amount": amount, "epoch": target}
+        else:
+            pending["amount"] += amount
+            pending["epoch"] = target
+        self.pending_deposit_total += amount
+        self.balances[actor] -= amount
+        self.balances["treasury"] += amount
+        return True
+
+    def _op_vault_close_epoch(self, _step: Dict[str, Any]) -> bool:
+        # Marks are never stale in this world: the treasury holds no LP role,
+        # so StaleLpCount stays zero and only the clock can refuse a close.
+        if self.time < self.epoch_start + EPOCH_SECS:
+            return False
+        ep = self.epochs[self.current_epoch]
+        ep["nav"] = self._nav()
+        ep["supply"] = self.total_shares
+        ep["closed"] = True
+        self.current_epoch += 1
+        self.epoch_start = self.time
+        self.epochs[self.current_epoch] = {"nav": 0, "supply": 0, "closed": False}
+        return True
+
+    def _op_vault_settle_deposit(self, step: Dict[str, Any]) -> bool:
+        actor = step["actor"]
+        pending = self.pending_deposits.get(actor)
+        if pending is None:
+            return False
+        ep = self.epochs.get(pending["epoch"])
+        if ep is None or not ep["closed"]:
+            return False
+        supply = self.total_shares
+        minted = pending["amount"] * (supply + VIRTUAL_SHARES) // (ep["nav"] + 1)
+        credited = minted - VIRTUAL_SHARES if supply == 0 else minted
+        if credited <= 0:
+            return False
+        del self.pending_deposits[actor]
+        self.total_shares = supply + minted
+        self.share_balances[actor] += credited
+        self.pending_deposit_total -= pending["amount"]
+        self.last_mint[actor] = self.current_epoch + 1
+        return True
+
+    def _op_vault_request_redeem(self, step: Dict[str, Any]) -> bool:
+        actor = step["actor"]
+        shares = int(step["shares"])
+        if shares <= 0:
+            return False
+        stored = self.last_mint.get(actor)
+        # LastMintEpoch stores mint_epoch + 1; blocked while
+        # current <= mint_epoch + 1, i.e. the mint epoch and the next one.
+        if stored is not None and self.current_epoch <= stored:
+            return False
+        if self.share_balances[actor] < shares:
+            return False
+        target = self.current_epoch + 1
+        pending = self.pending_redeems.get(actor)
+        if pending is not None and pending["epoch"] != target:
+            return False
+        self.share_balances[actor] -= shares
+        if pending is None:
+            self.pending_redeems[actor] = {"shares": shares, "epoch": target}
+        else:
+            pending["shares"] += shares
+            pending["epoch"] = target
+        return True
+
+    def _op_vault_settle_redeem(self, step: Dict[str, Any]) -> bool:
+        actor = step["actor"]
+        pending = self.pending_redeems.get(actor)
+        if pending is None:
+            return False
+        ep = self.epochs.get(pending["epoch"])
+        if ep is None or not ep["closed"]:
+            return False
+        del self.pending_redeems[actor]
+        shares = pending["shares"]
+        assets = shares * (ep["nav"] + 1) // (ep["supply"] + VIRTUAL_SHARES)
+        self.total_shares -= shares
+        free = max(self.balances["treasury"] - self.queue_reserved, 0)
+        paid = min(assets, free)
+        self.balances["treasury"] -= paid
+        self.balances[actor] += paid
+        # pay_or_queue: the shortfall becomes a WithdrawTicket (the queue is
+        # drained only by entrypoints this model does not exercise).
+        self.queue_reserved += assets - paid
+        return True
+
+    def _op_vault_cancel_deposit(self, step: Dict[str, Any]) -> bool:
+        actor = step["actor"]
+        pending = self.pending_deposits.get(actor)
+        if pending is None:
+            return False
+        ep = self.epochs.get(pending["epoch"])
+        if ep is None:
+            # The target epoch's record appears only when the previous one
+            # closes; before that there is nothing to refund against.
+            return False
+        if ep["closed"] and not self.paused:
+            return False
+        del self.pending_deposits[actor]
+        self.pending_deposit_total -= pending["amount"]
+        self.balances["treasury"] -= pending["amount"]
+        self.balances[actor] += pending["amount"]
+        return True
+
+    def _op_vault_cancel_redeem(self, step: Dict[str, Any]) -> bool:
+        actor = step["actor"]
+        if not self.paused:
+            return False  # NotPaused
+        pending = self.pending_redeems.get(actor)
+        if pending is None:
+            return False
+        del self.pending_redeems[actor]
+        self.share_balances[actor] += pending["shares"]
+        return True
+
+    def _op_vault_set_paused(self, step: Dict[str, Any]) -> bool:
+        # set_paused(admin) always succeeds here: the drawdown never trips in
+        # these traces, so unpause is never refused with NotAcknowledged.
+        self.paused = bool(step["paused"])
+        return True
+
 
 # ---------------------------------------------------------------------------
 # Trace replay / selftest
@@ -480,6 +726,54 @@ def _selftest() -> None:
     assert out["snapshots"][0]["market"] is None
     assert out["snapshots"][0]["balances"]["trader"] == TRADER_START_BALANCE
 
+    # Epoch-priced vault (#489): request -> close -> settle, the holding
+    # period, and both cancellation paths. The share invariant is asserted
+    # inside apply after every step.
+    vault_trace = {
+        "schema_version": SCHEMA_VERSION,
+        "steps": [
+            {"op": "vault_request_deposit", "time": 1_000, "actor": "trader",
+             "amount": 50 * USDC},
+            {"op": "vault_close_epoch", "time": 4_600},
+            {"op": "vault_settle_deposit", "time": 4_600, "actor": "trader"},
+            {"op": "vault_close_epoch", "time": 8_200},
+            {"op": "vault_settle_deposit", "time": 8_200, "actor": "trader"},
+            {"op": "vault_close_epoch", "time": 11_800},
+            {"op": "vault_close_epoch", "time": 15_400},
+            {"op": "vault_request_redeem", "time": 15_400, "actor": "trader",
+             "shares": 10 * USDC * 1_000},
+            {"op": "vault_cancel_redeem", "time": 15_400, "actor": "trader"},
+            {"op": "vault_set_paused", "time": 15_400, "paused": True},
+            {"op": "vault_cancel_redeem", "time": 15_400, "actor": "trader"},
+            {"op": "vault_request_deposit", "time": 15_400, "actor": "trader",
+             "amount": 20 * USDC},
+            {"op": "vault_set_paused", "time": 15_400, "paused": False},
+            {"op": "vault_request_deposit", "time": 15_400, "actor": "trader",
+             "amount": 20 * USDC},
+            {"op": "vault_close_epoch", "time": 19_000},
+            {"op": "vault_cancel_deposit", "time": 19_000, "actor": "trader"},
+        ],
+    }
+    out = replay(vault_trace)
+    assert [s["ok"] for s in out["steps"]] == [
+        True, True, False, True, True, True, True, True,
+        False, True, True, False, True, True, True, True,
+    ], out["steps"]
+    final = out["snapshots"][-1]
+    assert final["vault"]["trader_pending_deposit"] == 0
+    assert final["vault"]["trader_pending_redeem"] == 0
+    assert final["vault"]["queue_reserved"] == 0
+    total = sum(
+        final["balances"][k]
+        for k in ("core", "creator", "trader", "treasury")
+    )
+    assert total == (
+        CREATOR_START_BALANCE
+        + TRADER_START_BALANCE
+        + TREASURY_START_BALANCE
+        + CORE_START_BALANCE
+    )
+
     # Random sequences: conservation of collateral is the invariant that must
     # hold after every accepted step, whatever the generator picks.
     rng = random.Random(11)
@@ -488,7 +782,13 @@ def _selftest() -> None:
         t = 1001
         for _ in range(20):
             t += rng.randint(0, 200)
-            choice = rng.choice(["buy", "sell", "treasury_buy", "resolve", "publish_trace", "advance_time"])
+            choice = rng.choice([
+                "buy", "sell", "treasury_buy", "resolve", "publish_trace",
+                "advance_time", "vault_request_deposit", "vault_close_epoch",
+                "vault_settle_deposit", "vault_request_redeem",
+                "vault_settle_redeem", "vault_cancel_deposit",
+                "vault_cancel_redeem", "vault_set_paused",
+            ])
             if choice == "buy":
                 steps.append({"op": "buy", "time": t, "actor": rng.choice(["creator", "trader"]),
                               "outcome": rng.choice(["yes", "no"]), "amount": rng.randint(1, 50 * USDC)})
@@ -502,6 +802,31 @@ def _selftest() -> None:
                 steps.append({"op": "resolve", "time": t, "outcome": rng.choice(["yes", "no"])})
             elif choice == "publish_trace":
                 steps.append({"op": "publish_trace", "time": t})
+            elif choice == "vault_request_deposit":
+                steps.append({"op": "vault_request_deposit", "time": t,
+                              "actor": rng.choice(["creator", "trader"]),
+                              "amount": rng.randint(1, 50) * USDC})
+            elif choice == "vault_close_epoch":
+                steps.append({"op": "vault_close_epoch", "time": t})
+            elif choice == "vault_settle_deposit":
+                steps.append({"op": "vault_settle_deposit", "time": t,
+                              "actor": rng.choice(["creator", "trader"])})
+            elif choice == "vault_request_redeem":
+                steps.append({"op": "vault_request_redeem", "time": t,
+                              "actor": rng.choice(["creator", "trader"]),
+                              "shares": rng.randint(1, 30) * USDC * 1_000})
+            elif choice == "vault_settle_redeem":
+                steps.append({"op": "vault_settle_redeem", "time": t,
+                              "actor": rng.choice(["creator", "trader"])})
+            elif choice == "vault_cancel_deposit":
+                steps.append({"op": "vault_cancel_deposit", "time": t,
+                              "actor": rng.choice(["creator", "trader"])})
+            elif choice == "vault_cancel_redeem":
+                steps.append({"op": "vault_cancel_redeem", "time": t,
+                              "actor": rng.choice(["creator", "trader"])})
+            elif choice == "vault_set_paused":
+                steps.append({"op": "vault_set_paused", "time": t,
+                              "paused": rng.random() < 0.5})
             else:
                 steps.append({"op": "advance_time", "time": t})
         out = replay({"schema_version": SCHEMA_VERSION, "steps": steps})

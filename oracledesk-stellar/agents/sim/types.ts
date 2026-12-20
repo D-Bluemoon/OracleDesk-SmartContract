@@ -1,4 +1,6 @@
 /** Agent-facing types of the simulator. */
+import type { AgentRiskState } from "../core/risk.js";
+import type { CapsView, Holdings } from "../core/sizing.js";
 import type { Outcome, Position } from "./market.js";
 import type { Rng } from "./rng.js";
 
@@ -10,8 +12,8 @@ export interface MarketView {
   feeBps: bigint;
   closeTime: bigint;
   creator: string;
-  /** Complete sets backing the pool (needed by Kelly sell sizing). */
-  setsMinted?: bigint;
+  /** Complete sets backing the pool (Kelly sizing and the `max_sets` binding). */
+  setsMinted: bigint;
 }
 
 export interface Observation {
@@ -35,11 +37,21 @@ export type Order = (
 ) & {
   /** Sandwich placement relative to mempool index `victim` (sandwich policy only). */
   sandwich?: { victim: number; leg: "front" | "back" };
-  /** Free-form numbers the engine records with the fill (e.g. fair value). */
-  meta?: Record<string, number>;
+  /** Free-form values the engine records with the fill (e.g. fair value,
+   * the SizingReport `binding` of a production buy). */
+  meta?: Record<string, number | string>;
 };
 
 export type PendingOrder = Order & { agentId: string; seq: number };
+
+/** One agent's treasury as the agent sees it at observation time (#491). */
+export interface SimTreasuryView {
+  /** Cap headrooms for a buy on `marketId`, windows advanced to now. */
+  caps(marketId: number): CapsView;
+  holdings(marketId: number): Holdings;
+  /** The `AgentRiskState` the treasury would evaluate a buy against. */
+  risk(marketId: number): AgentRiskState;
+}
 
 /** Privileged sim-only information an agent may be given at construction. */
 export interface AgentContext {
@@ -48,6 +60,9 @@ export interface AgentContext {
   signal(group: string, marketId: number, t: bigint, noiseBps: number): number;
   /** Same, for the market the next `create` will open. */
   nextMarketSignal(group: string, t: bigint, noiseBps: number): number;
+  /** The treasury behind `agentId`, read at the current sim time; absent
+   * for contexts that do not model one (agents without a treasury). */
+  treasuryView?(agentId: string): SimTreasuryView;
 }
 
 export interface SimAgent {

@@ -9,6 +9,7 @@
  * global collateral conservation are asserted.
  */
 import { calcSell, priceYesBps } from "../core/fpmm.js";
+import type { SizingParams } from "../core/sizing.js";
 import { InformedTrader } from "./agents/informed.js";
 import { NoiseTrader } from "./agents/noise.js";
 import { OracleDeskInventoryManager, OracleDeskMaker, OracleDeskTrader, type OracleDeskExitOptions } from "./agents/oracledesk.js";
@@ -16,7 +17,7 @@ import { Sandwicher } from "./agents/sandwicher.js";
 import { InvariantError, Ledger, SimContractError, SimMarketCore, sortedHolders, type MarketData, type Outcome } from "./market.js";
 import { LatentProcess, type OutcomeConfig, type Resolution } from "./outcomes.js";
 import { Rng } from "./rng.js";
-import { SimTreasury, type CapStats } from "./treasury.js";
+import { CAP_ERRORS, RISK_ERRORS, SimTreasury, type CapStats } from "./treasury.js";
 import type { AgentContext, MarketView, Observation, Order, PendingOrder, SimAgent } from "./types.js";
 
 // ─── configuration ──────────────────────────────────────────────────────────
@@ -37,10 +38,17 @@ export type AgentConfig =
       signalNoiseBps: number;
       minEdgeBps: number;
       tradeSize: Amount;
+      /** "production" (default) runs `planTrade`; "legacy" keeps fixed/edge sizing (#491). */
+      strategy?: "production" | "legacy";
+      /** Legacy sizing only; ignored under `strategy: "production"`. */
       sizing?: "fixed" | "edge";
       edgeScaleBps?: number;
       slippageBps?: number | null;
       maxImpactBps?: number;
+      /** Kelly inputs for production sizing (strings; defaults match `core/config.ts`). */
+      sizingParams?: SizingParamsConfig;
+      /** Belief uncertainty for production sizing in bps (default 500). */
+      uncertaintyBps?: number;
       /** Exit policy (#342); omit (or `enabled: false`) for buy-and-hold. */
       exit?: ExitPolicyConfig;
     }
@@ -67,6 +75,18 @@ export interface TreasuryConfig {
   maxSeed?: Amount;
   agentMaxTrade?: Amount;
   agentMaxDaily?: Amount;
+  /** `max_net_exposure`; default `max_market × 128`. */
+  maxNetExposure?: Amount;
+  /** Price policy for the risk mirror; permissive when absent (#491). */
+  price?: { maxBuyPriceBps?: number; minSellPriceBps?: number; maxImpactBps?: number; maxSlippageBps?: number };
+}
+
+export interface SizingParamsConfig {
+  kellyFractionNumerator: Amount;
+  kellyFractionDenominator: Amount;
+  bufferBps: Amount;
+  slippageBps: Amount;
+  minTradeStroops: Amount;
 }
 
 export interface SimConfig {
@@ -101,6 +121,20 @@ export interface MarketResult {
   meanAbsMispricingBps: number;
 }
 
+/** Per-agent fills, SizingReport bindings and revert codes (#491). */
+export interface AgentRunStats {
+  /** Successful buys. */
+  trades: number;
+  /** Total collateral of those buys (stroops). */
+  totalSize: bigint;
+  /** `SizedBuy.binding` histogram of production buys. */
+  bindings: Record<string, number>;
+  /** `RISK_ERRORS` reverts thrown for this agent's orders. */
+  riskViolations: Record<string, number>;
+  /** `CAP_ERRORS` reverts thrown for this agent's orders. */
+  capErrors: Record<string, number>;
+}
+
 export interface RunResult {
   name: string;
   seed: string;
@@ -111,6 +145,8 @@ export interface RunResult {
   accounts: Record<string, string[]>;
   markets: MarketResult[];
   caps: Record<string, CapStats>;
+  /** Per-agent trade and revert statistics (#491). */
+  agents: Record<string, AgentRunStats>;
   reverts: Record<string, number>;
   fills: number;
   /** Signed amount OracleDesk buys pushed the price past their own fair value (bps). */
@@ -172,6 +208,17 @@ export interface ExitPolicyConfig {
   minSellPriceBps?: number;
 }
 
+/** Production Kelly inputs for a trader config (#491); defaults match `core/config.ts`. */
+function sizingParamsOf(c: SizingParamsConfig | undefined, slippageBps: number | null | undefined): SizingParams {
+  return {
+    kellyFractionNumerator: bi(c?.kellyFractionNumerator, 1n),
+    kellyFractionDenominator: bi(c?.kellyFractionDenominator, 4n),
+    bufferBps: bi(c?.bufferBps, 25n),
+    slippageBps: c?.slippageBps !== undefined ? bi(c.slippageBps) : BigInt(slippageBps ?? 50),
+    minTradeStroops: bi(c?.minTradeStroops, 1_000_000n),
+  };
+}
+
 function exitOptions(c: ExitPolicyConfig | undefined): OracleDeskExitOptions | undefined {
   if (!c || c.enabled === false) return undefined;
   const n = (v: number | undefined, d: number) => BigInt(v ?? d);
@@ -218,6 +265,7 @@ class World {
   private readonly mispricing: { sum: number; n: number }[] = [];
   private readonly resolutions = new Map<number, { resolution: Resolution; latent: number }>();
   private readonly reverts: Record<string, number> = {};
+  private readonly agentStats = new Map<string, AgentRunStats>();
   private readonly overshoot: number[] = [];
   private fills = 0;
   private txCosts = 0n;
@@ -253,6 +301,16 @@ class World {
     return {
       signal: (group, marketId, t, noiseBps) => this.signal(group, marketId, t, noiseBps),
       nextMarketSignal: (group, t, noiseBps) => this.signal(group, this.core.markets.length, t, noiseBps),
+      treasuryView: (agentId) => {
+        const tr = this.treasuryOf.get(agentId);
+        if (!tr) throw new Error(`agent ${agentId} has no treasury`);
+        const now = this.t;
+        return {
+          caps: (marketId) => tr.capsView(agentId, marketId, now),
+          holdings: (marketId) => tr.holdings(marketId),
+          risk: (marketId) => tr.riskState(agentId, marketId, now),
+        };
+      },
     };
   }
 
@@ -276,6 +334,17 @@ class World {
       this.core,
       { maxTrade: bi(cfg.maxTrade), maxMarket: bi(cfg.maxMarket), maxDaily: bi(cfg.maxDaily), maxSeed: cfg.maxSeed ? bi(cfg.maxSeed) : undefined },
       { [agentId]: { maxTrade: bi(cfg.agentMaxTrade ?? cfg.maxTrade), maxDaily: bi(cfg.agentMaxDaily ?? cfg.maxDaily) } },
+      {
+        price: cfg.price
+          ? {
+              maxBuyPriceBps: BigInt(cfg.price.maxBuyPriceBps ?? 10_000),
+              minSellPriceBps: BigInt(cfg.price.minSellPriceBps ?? 0),
+              maxImpactBps: BigInt(cfg.price.maxImpactBps ?? 10_000),
+              maxSlippageBps: BigInt(cfg.price.maxSlippageBps ?? 10_000),
+            }
+          : undefined,
+        maxNetExposure: cfg.maxNetExposure !== undefined ? bi(cfg.maxNetExposure) : undefined,
+      },
     );
     this.treasuries.set(account, tr);
     this.fund(account, bi(cfg.balance));
@@ -315,10 +384,13 @@ class World {
               signalNoiseBps: a.signalNoiseBps,
               minEdgeBps: a.minEdgeBps,
               tradeSize: bi(a.tradeSize),
+              strategy: a.strategy ?? "production",
               sizing: a.sizing ?? "fixed",
               edgeScaleBps: a.edgeScaleBps,
               slippageBps: a.slippageBps === undefined ? 50 : a.slippageBps,
               maxImpactBps: a.maxImpactBps,
+              sizingParams: sizingParamsOf(a.sizingParams, a.slippageBps),
+              uncertaintyBps: BigInt(a.uncertaintyBps ?? 500),
               exit: exitOptions(a.exit),
             });
             this.treasuryOf.set(id, tr);
@@ -478,15 +550,36 @@ class World {
         }
       }
       this.fills++;
-      if (o.kind === "buy" && o.meta?.fairValueBps !== undefined) {
+      if (o.kind === "buy") {
+        const s = this.statsFor(o.agentId);
+        s.trades++;
+        s.totalSize += o.collateralIn;
+        const binding = o.meta?.binding;
+        if (typeof binding === "string") s.bindings[binding] = (s.bindings[binding] ?? 0) + 1;
+      }
+      if (o.kind === "buy" && typeof o.meta?.fairValueBps === "number") {
         const post = Number(this.core.priceYes(o.marketId));
-        this.overshoot.push((o.meta.side ?? 1) * (post - o.meta.fairValueBps));
+        const side = typeof o.meta.side === "number" ? o.meta.side : 1;
+        this.overshoot.push(side * (post - o.meta.fairValueBps));
       }
     } catch (err) {
       if (!(err instanceof SimContractError)) throw err;
       const key = `${o.kind}:${err.code}`;
       this.reverts[key] = (this.reverts[key] ?? 0) + 1;
+      if ((RISK_ERRORS as readonly string[]).includes(err.code)) {
+        const s = this.statsFor(o.agentId);
+        s.riskViolations[err.code] = (s.riskViolations[err.code] ?? 0) + 1;
+      } else if ((CAP_ERRORS as readonly string[]).includes(err.code)) {
+        const s = this.statsFor(o.agentId);
+        s.capErrors[err.code] = (s.capErrors[err.code] ?? 0) + 1;
+      }
     }
+  }
+
+  private statsFor(agentId: string): AgentRunStats {
+    let s = this.agentStats.get(agentId);
+    if (!s) this.agentStats.set(agentId, (s = { trades: 0, totalSize: 0n, bindings: {}, riskViolations: {}, capErrors: {} }));
+    return s;
   }
 
   private recordPrices() {
@@ -581,6 +674,8 @@ class World {
     for (const a of this.agents) (accounts[a.account] ??= []).push(a.id);
     const caps: Record<string, CapStats> = {};
     for (const [account, tr] of [...this.treasuries.entries()].sort()) caps[account] = structuredClone(tr.stats);
+    const agents: Record<string, AgentRunStats> = {};
+    for (const id of [...this.agentStats.keys()].sort()) agents[id] = structuredClone(this.agentStats.get(id)!);
     const markets: MarketResult[] = this.core.markets.map((m) => {
       const r = this.resolutions.get(m.id)!;
       const kind = r.resolution;
@@ -607,6 +702,7 @@ class World {
       accounts,
       markets,
       caps,
+      agents,
       reverts: Object.fromEntries(Object.entries(this.reverts).sort()),
       fills: this.fills,
       overshootBps: this.overshoot,

@@ -2,6 +2,12 @@
 
 ## 0.3.2
 
+- #490: exhaustive market-core error mapping. New errors `MarketCorePaused`
+  (110), `MarketCoreDeadlineExpired` (111), `MarketCoreLimitPriceExceeded`
+  (112), `MarketCoreBreakerTripped` (113), `MarketCoreCollateralShortfall`
+  (114), `MarketCoreInvalidMarketParams` (115), `MarketCoreRedemptionClosed`
+  (116). Also `AgentStillActive` (108) and `AgentUsageLive` (109), which
+  were already in the contract but missing from the committed bindings.
 - #492: `migrate_epochs` and `epoch_migration_status`, and the `EpochClosed`
   and `EpochsMigrated` events. Epoch records now live in persistent storage;
   `epoch(id)`, `close_epoch` and the settlement readers keep their signatures.
