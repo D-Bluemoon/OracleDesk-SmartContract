@@ -56,8 +56,10 @@ Set `NETWORK=testnet|local` to choose deployment. Default is `testnet`.
 # 3. Assess positions and capital at risk
 ./scripts/emergency/status.sh
 
-# 4. If capital evacuation needed
-./scripts/emergency/evacuate-treasury.sh <safe_address> all --yes
+# 4. If capital evacuation needed: recall yield, pause, declare an emergency.
+#    There is no admin withdraw (#500); holders exit themselves through
+#    emergency_withdraw once the emergency is declared (#501).
+./scripts/emergency/evacuate-treasury.sh core_broken --yes
 
 # 5. Void any markets with active exposure
 ./scripts/emergency/quarantine-markets.sh <market_id> [market_id ...] --yes
@@ -68,7 +70,8 @@ Set `NETWORK=testnet|local` to choose deployment. Default is `testnet`.
 1. `treasury.get_config()` returns `paused == true`
 2. `treasury.agent_buy(...)` fails with `Error(Contract, #10)` (Paused)
 3. `reasoning_registry.is_registered(agent)` returns `false`
-4. If evacuated, collateral balance of `<safe_address>` increases
+4. If evacuated, `treasury.mode()` returns `Emergency` and
+   `treasury.emergency_withdraw(owner, shares)` pays holders their share of idle collateral
 
 ### Post-Incident
 

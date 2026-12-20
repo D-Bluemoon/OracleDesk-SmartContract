@@ -40,7 +40,7 @@ const SPEC_V2_VERSION: u32 = 2;
 
 pub mod correlation;
 pub mod mode;
-pub use mode::ModeState;
+pub use mode::{Mode, ModeState, Op};
 
 const DAY_SECONDS: u64 = 86_400;
 const BUMP_THRESHOLD: u32 = 30 * 17_280;
@@ -1796,6 +1796,17 @@ pub struct VenueImpaired {
     pub failures: u32,
 }
 
+/// The effective operating mode changed (#501). Not published for no-op
+/// transitions such as pausing twice.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModeChanged {
+    pub from: Mode,
+    pub to: Mode,
+    pub reason: Symbol,
+    pub at: u64,
+}
+
 /// A delayed admin op was queued (#500). `nonce` tells two proposals of the
 /// same kind apart.
 #[contractevent]
@@ -2283,24 +2294,98 @@ impl Treasury {
         })
     }
 
+    /// Compatibility wrapper (#501): `set_paused(true)` is `pause("admin")`
+    /// and `set_paused(false)` is `unpause()`. It never clears a drawdown
+    /// halt; that is `resume_agents`.
     pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        let storage = env.storage().instance();
         if paused {
-            storage.set(&DataKey::Paused, &true);
-            storage.set(&DataKey::AdminPaused, &true);
+            Self::pause(env.clone(), Symbol::new(&env, "admin"))
         } else {
-            if storage.get(&DataKey::DrawdownTripped).unwrap_or(false) {
-                if !storage.get(&DataKey::DrawdownAcknowledged).unwrap_or(false) {
-                    return Err(Error::NotAcknowledged);
-                }
-                storage.set(&DataKey::DrawdownTripped, &false);
-                storage.set(&DataKey::DrawdownAcknowledged, &false);
-            }
-            storage.set(&DataKey::Paused, &false);
-            storage.set(&DataKey::AdminPaused, &false);
+            Self::unpause(env)
         }
+    }
+
+    // ----- operating modes (#272, #501) ----------------------------------------
+
+    /// Admin pause. Instant: it only reduces what can happen.
+    pub fn pause(env: Env, reason: Symbol) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let mut state = Self::load_mode(&env);
+        if state.admin_pause_at.is_none() {
+            state.admin_pause_at = Some(env.ledger().timestamp());
+            state.admin_pause_reason = Some(reason.clone());
+        }
+        Self::save_mode(&env, state, reason);
         Ok(())
+    }
+
+    /// Clears the admin pause only; a drawdown halt stays. Refused while an
+    /// emergency is declared (`end_emergency` first).
+    pub fn unpause(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let mut state = Self::load_mode(&env);
+        if state.emergency_at.is_some() {
+            return Err(Error::EmergencyMode);
+        }
+        state.admin_pause_at = None;
+        state.admin_pause_reason = None;
+        Self::save_mode(&env, state, Symbol::new(&env, "unpause"));
+        Ok(())
+    }
+
+    /// Opens `emergency_withdraw`. Only from an admin pause (`NotPaused`
+    /// otherwise), so a drawdown trip alone can never reach it.
+    pub fn declare_emergency(env: Env, reason: Symbol) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let mut state = Self::load_mode(&env);
+        if state.admin_pause_at.is_none() {
+            return Err(Error::NotPaused);
+        }
+        if state.emergency_at.is_none() {
+            state.emergency_at = Some(env.ledger().timestamp());
+            state.emergency_reason = Some(reason.clone());
+        }
+        Self::save_mode(&env, state, reason);
+        Ok(())
+    }
+
+    /// Ends the emergency and returns to the admin pause it was declared from.
+    pub fn end_emergency(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let mut state = Self::load_mode(&env);
+        state.emergency_at = None;
+        state.emergency_reason = None;
+        Self::save_mode(&env, state, Symbol::new(&env, "end_emergency"));
+        Ok(())
+    }
+
+    /// Clears the drawdown halt once the realized window PnL is back within
+    /// `max_drawdown` (`NotRecovered` otherwise). Leaves any admin pause.
+    pub fn resume_agents(env: Env) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let cfg = Self::load_drawdown_cfg(&env)?;
+        if Self::calc_window_pnl(&env)? < -cfg.max_drawdown {
+            return Err(Error::NotRecovered);
+        }
+        let mut state = Self::load_mode(&env);
+        state.drawdown_halt = None;
+        Self::save_mode(&env, state, Symbol::new(&env, "resume_agents"));
+        Ok(())
+    }
+
+    /// The effective operating mode, derived from [`ModeState`].
+    pub fn mode(env: Env) -> Mode {
+        Self::load_mode(&env).mode()
+    }
+
+    /// The independent reasons behind the mode.
+    pub fn mode_state(env: Env) -> ModeState {
+        Self::load_mode(&env)
+    }
+
+    /// Whether `op` is permitted in the current mode (ADR 0005 table).
+    pub fn allowed(env: Env, op: Op) -> bool {
+        mode::allowed(Self::load_mode(&env).mode(), op)
     }
 
     // ----- admin handover (ADR 0007) -------------------------------------------
@@ -2661,13 +2746,13 @@ impl Treasury {
         amount: i128,
         purpose_hash: BytesN<32>,
     ) -> Result<(), Error> {
+        Self::gate(&env, Op::AgentOpen)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
         Self::require_agent(&env, &agent, ROLE_TRADE)?;
         // #501: mode gate — data spend is a capital outflow and must be
         // closed in Emergency/Unwinding once the mode table lands.
-        Self::assert_not_paused(&env)?;
         let budget: DataBudget = env
             .storage()
             .persistent()
@@ -3228,11 +3313,11 @@ impl Treasury {
     /// Deposits `amount` of collateral and mints shares to `from` at the NAV
     /// as it was before the deposit. Returns the shares minted.
     pub fn deposit(env: Env, from: Address, amount: i128) -> Result<i128, Error> {
+        Self::gate(&env, Op::Deposit)?;
         if Self::epoch_pricing(&env) {
             return Err(Error::EpochPricingActive);
         }
         Self::ensure_migration_allows_activity(&env)?;
-        Self::assert_not_paused(&env)?;
         let global = Self::load_global(&env)?;
         from.require_auth();
         if amount <= 0 {
@@ -3270,6 +3355,7 @@ impl Treasury {
     /// window. Returns `(paid_now, ticket_id)`, `ticket_id` 0 when nothing
     /// was queued.
     pub fn request_withdraw(env: Env, owner: Address, shares: i128) -> Result<(i128, u64), Error> {
+        Self::gate(&env, Op::RequestWithdraw)?;
         if Self::epoch_pricing(&env) {
             return Err(Error::EpochPricingActive);
         }
@@ -3315,8 +3401,8 @@ impl Treasury {
     /// `PendingNotSettled`. While the deposit is pending it is excluded from
     /// NAV (`PendingDepositTotal`) and is refundable via `cancel_deposit`.
     pub fn request_deposit(env: Env, from: Address, amount: i128) -> Result<u64, Error> {
+        Self::gate(&env, Op::Deposit)?;
         Self::ensure_migration_allows_activity(&env)?;
-        Self::assert_not_paused(&env)?;
         from.require_auth();
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -3372,6 +3458,7 @@ impl Treasury {
     /// that snapshot; while the vault is paused `cancel_redeem` gives them
     /// back. Returns the settlement epoch (current + 1).
     pub fn request_redeem(env: Env, owner: Address, shares: i128) -> Result<u64, Error> {
+        Self::gate(&env, Op::RequestWithdraw)?;
         Self::ensure_migration_allows_activity(&env)?;
         owner.require_auth();
         if shares <= 0 {
@@ -3557,6 +3644,7 @@ impl Treasury {
     /// regardless of settlement order (#489). Requires the target epoch to
     /// have closed; returns the shares minted.
     pub fn settle_deposit(env: Env, owner: Address) -> Result<i128, Error> {
+        Self::gate(&env, Op::ClaimWithdraw)?;
         let pending: PendingDeposit = env
             .storage()
             .persistent()
@@ -3597,6 +3685,7 @@ impl Treasury {
     /// here — they were already out of the owner's balance, so nothing is
     /// burned twice. Returns the amount paid immediately.
     pub fn settle_redeem(env: Env, owner: Address) -> Result<i128, Error> {
+        Self::gate(&env, Op::ClaimWithdraw)?;
         let pending: PendingRedeem = env
             .storage()
             .persistent()
@@ -3728,6 +3817,7 @@ impl Treasury {
     /// returns `Ok(0)`: failing would revert the head move and let a long
     /// run of cancelled tickets stall `claim_withdraw` forever.
     pub fn claim_withdraw(env: Env, ticket_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::ClaimWithdraw)?;
         let global = Self::load_global(&env)?;
         if !env.storage().persistent().has(&DataKey::Ticket(ticket_id)) {
             return Err(Error::TicketNotFound);
@@ -3750,8 +3840,8 @@ impl Treasury {
     /// shareholders. The reservation is released *before* NAV is read,
     /// because NAV subtracts `QueueReserved`.
     pub fn cancel_withdraw(env: Env, owner: Address, ticket_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::RequestWithdraw)?;
         owner.require_auth();
-        Self::assert_not_paused(&env)?;
         let global = Self::load_global(&env)?;
         let key = DataKey::Ticket(ticket_id);
         let ticket: WithdrawTicket = env
@@ -3939,11 +4029,9 @@ impl Treasury {
     /// thing that broke). The owner forfeits their part of open positions,
     /// which stays with the remaining shareholders.
     pub fn emergency_withdraw(env: Env, owner: Address, shares: i128) -> Result<i128, Error> {
+        Self::gate(&env, Op::EmergencyWithdraw)?;
         let global = Self::load_global(&env)?;
         owner.require_auth();
-        if !Self::is_paused(&env) {
-            return Err(Error::NotPaused);
-        }
         if shares <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -4078,7 +4166,7 @@ impl Treasury {
         seed_amount: i128,
         initial_yes_bps: u32,
     ) -> Result<u64, Error> {
-        Self::assert_not_paused(&env)?;
+        Self::gate(&env, Op::AgentOpen)?;
         if Self::load_trace_policy_config(&env).policy == TracePolicy::Required {
             return Err(Error::TraceRequired);
         }
@@ -4157,6 +4245,7 @@ impl Treasury {
         initial_yes_bps: u32,
         spec_v2: ResolutionSpecV2,
     ) -> Result<u64, Error> {
+        Self::gate(&env, Op::AgentOpen)?;
         if Self::load_trace_policy_config(&env).policy == TracePolicy::Required {
             return Err(Error::TraceRequired);
         }
@@ -4194,6 +4283,7 @@ impl Treasury {
         initial_yes_bps: u32,
         spec_v2: ResolutionSpecV2,
     ) -> Result<u64, Error> {
+        Self::gate(&env, Op::AgentOpen)?;
         let global = Self::load_global(&env)?;
         let resolver = Self::live_resolver(&env, &global)?;
         let resolution_hash = Self::resolve_commitment(&env, &global, &spec_v2)?;
@@ -4328,6 +4418,7 @@ impl Treasury {
     /// move funds or free either the cumulative per-market cap or net
     /// headroom.
     pub fn close_trade(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::AgentReduce)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         let core = global.market_core;
@@ -4419,6 +4510,7 @@ impl Treasury {
     /// Redeems the treasury's position in a resolved/voided market
     /// (`ROLE_SETTLE`).
     pub fn redeem(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::settle_market_redeem(&env, &global.market_core, market_id)
@@ -4427,6 +4519,7 @@ impl Treasury {
     /// Claims the LP pool remainder for a market the treasury created
     /// (`ROLE_SETTLE`).
     pub fn claim_pool_remainder(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::settle_claim(&env, &global.market_core, market_id)
@@ -4440,6 +4533,7 @@ impl Treasury {
         core: Address,
         market_id: u64,
     ) -> Result<i128, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::require_legacy(&env, &core)?;
         Self::settle_market_redeem(&env, &core, market_id)
@@ -4452,6 +4546,7 @@ impl Treasury {
         core: Address,
         market_id: u64,
     ) -> Result<i128, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         Self::require_legacy(&env, &core)?;
         Self::settle_claim(&env, &core, market_id)
@@ -4474,6 +4569,7 @@ impl Treasury {
         agent: Address,
         market_ids: Vec<u64>,
     ) -> Result<BatchResult, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         if market_ids.len() > Self::max_batch(env.clone()) {
@@ -4497,6 +4593,7 @@ impl Treasury {
         agent: Address,
         market_ids: Vec<u64>,
     ) -> Result<BatchResult, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         if market_ids.len() > Self::max_batch(env.clone()) {
@@ -4514,6 +4611,7 @@ impl Treasury {
     /// (`ROLE_SETTLE`). The LP portion accrues separately on market-core
     /// (see its `claim_lp_fees`).
     pub fn agent_claim_lp_fees(env: Env, agent: Address, market_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::AgentSettle)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_SETTLE)?;
         let amount = core_call(
@@ -4534,6 +4632,7 @@ impl Treasury {
     /// `agent_claim_lp_fees`. Fees raise NAV for every shareholder at the
     /// moment they arrive.
     pub fn collect_market_fees(env: Env, market_id: u64) -> Result<i128, Error> {
+        Self::gate(&env, Op::PermissionlessSettle)?;
         Self::require_admin(&env)?;
         let global = Self::load_global(&env)?;
         let amount =
@@ -4551,6 +4650,7 @@ impl Treasury {
         caller: Address,
         market_id: u64,
     ) -> Result<SettlementReport, Error> {
+        Self::gate(&env, Op::PermissionlessSettle)?;
         caller.require_auth();
         let global = Self::load_global(&env)?;
         Self::settle_on(&env, caller, &global.market_core, market_id)
@@ -4568,6 +4668,7 @@ impl Treasury {
         core: Address,
         market_id: u64,
     ) -> Result<SettlementReport, Error> {
+        Self::gate(&env, Op::PermissionlessSettle)?;
         caller.require_auth();
         let global = Self::load_global(&env)?;
         if core != global.market_core {
@@ -4828,7 +4929,7 @@ impl Treasury {
             return Err(Error::CoreRetired);
         }
         Self::require_legacy(&env, &core)?;
-        if Self::is_paused(&env) {
+        if Self::mode_paused(&env) {
             Self::drop_unreadable_entries(&env, &core)?;
         }
         let mut st = Self::core_state(&env, &core);
@@ -4929,6 +5030,7 @@ impl Treasury {
     }
 
     pub fn realize(env: Env, market_id: u64) -> Result<(), Error> {
+        Self::gate(&env, Op::PermissionlessSettle)?;
         let global = Self::load_global(&env)?;
         Self::try_realize(&env, &global.market_core, market_id)
     }
@@ -4947,11 +5049,7 @@ impl Treasury {
     pub fn drawdown_status(env: Env) -> Result<DrawdownStatus, Error> {
         let cfg = Self::load_drawdown_cfg(&env)?;
         let wpnl = Self::calc_window_pnl(&env)?;
-        let tripped = env
-            .storage()
-            .instance()
-            .get(&DataKey::DrawdownTripped)
-            .unwrap_or(false);
+        let tripped = Self::load_mode(&env).drawdown_halt.is_some();
         Ok(DrawdownStatus {
             tripped,
             window_pnl: wpnl,
@@ -4959,12 +5057,11 @@ impl Treasury {
         })
     }
 
+    /// No-op since #501, kept for ABI compatibility: a drawdown halt is
+    /// cleared by `resume_agents` once PnL has recovered, and unpausing no
+    /// longer needs an acknowledgement.
     pub fn acknowledge_drawdown(env: Env) -> Result<(), Error> {
         Self::require_admin(&env)?;
-        let storage = env.storage().instance();
-        if storage.get(&DataKey::DrawdownTripped).unwrap_or(false) {
-            storage.set(&DataKey::DrawdownAcknowledged, &true);
-        }
         Ok(())
     }
 
@@ -5207,6 +5304,7 @@ impl Treasury {
     /// only return part of the ask books the balance delta it actually
     /// delivered instead of failing (or stranding) the whole amount.
     pub fn recall_from_yield(env: Env, amount: i128) -> Result<i128, Error> {
+        Self::gate(&env, Op::YieldRecall)?;
         Self::require_admin(&env)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -5412,6 +5510,7 @@ impl Treasury {
     }
 
     pub fn migrate_markets(env: Env, market_ids: Vec<u64>) -> Result<(), Error> {
+        Self::gate(&env, Op::Migrate)?;
         Self::require_admin(&env)?;
         if market_ids.len() > MAX_OPEN_MARKETS {
             return Err(Error::MarkBatchTooLarge);
@@ -5699,24 +5798,6 @@ impl Treasury {
             .get(&DataKey::Admin)
             .ok_or(Error::NotInitialized)?;
         admin.require_auth();
-        Ok(())
-    }
-
-    fn is_paused(env: &Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false)
-    }
-
-    fn assert_not_paused(env: &Env) -> Result<(), Error> {
-        let storage = env.storage().instance();
-        if storage.get(&DataKey::Paused).unwrap_or(false) {
-            if storage.get(&DataKey::DrawdownTripped).unwrap_or(false) {
-                return Err(Error::DrawdownTripped);
-            }
-            return Err(Error::Paused);
-        }
         Ok(())
     }
 
@@ -6068,7 +6149,7 @@ impl Treasury {
         min_shares_out: i128,
         bound: Option<(u32, u64)>,
     ) -> Result<i128, Error> {
-        Self::assert_not_paused(&env)?;
+        Self::gate(&env, Op::AgentOpen)?;
         let global = Self::load_global(&env)?;
         let policy = Self::require_agent(&env, &agent, ROLE_TRADE)?;
         Self::check_trade_size(&global, &policy, collateral_in)?;
@@ -6135,15 +6216,7 @@ impl Treasury {
         max_shares_in: i128,
         bound: Option<(u32, u64)>,
     ) -> Result<i128, Error> {
-        let storage = env.storage().instance();
-        if storage.get(&DataKey::AdminPaused).unwrap_or(false) {
-            return Err(Error::Paused);
-        }
-        if storage.get(&DataKey::Paused).unwrap_or(false)
-            && !storage.get(&DataKey::DrawdownTripped).unwrap_or(false)
-        {
-            return Err(Error::Paused);
-        }
+        Self::gate(&env, Op::AgentReduce)?;
         let global = Self::load_global(&env)?;
         Self::require_agent(&env, &agent, ROLE_TRADE)?;
         let prices = Self::load_price_policy(&env);
@@ -7716,11 +7789,10 @@ impl Treasury {
             .unwrap_or(false)
     }
 
-    /// Whether the admin pause is on (`DataKey::Paused`, the live flag the
-    /// rest of the contract gates on; an emergency is only ever declared
-    /// from `Paused`, so this also covers the emergency state).
+    /// Whether the admin pause is on. An emergency is only ever declared
+    /// from `Paused`, so this also covers `Mode::Emergency`.
     fn mode_paused(env: &Env) -> bool {
-        Self::is_paused(env)
+        matches!(Self::load_mode(env).mode(), Mode::Paused | Mode::Emergency)
     }
 
     fn burn_shares(env: &Env, owner: &Address, shares: i128) -> Result<(), Error> {
@@ -7793,6 +7865,69 @@ impl Treasury {
             return Err(Error::InvalidConfig);
         }
         Ok(())
+    }
+
+    /// The mode reasons. `ModeState` is the source of truth; an instance
+    /// deployed before #501 has none and is migrated from the legacy flags
+    /// on read: a breaker trip (`Paused && DrawdownTripped && !AdminPaused`)
+    /// is `AgentsHalted`, not `Paused`. Every write goes through
+    /// `save_mode` with a state derived from this, so no reason is lost.
+    fn load_mode(env: &Env) -> ModeState {
+        let s = env.storage().instance();
+        if let Some(m) = s.get::<_, ModeState>(&DataKey::ModeState) {
+            return m;
+        }
+        let now = env.ledger().timestamp();
+        let tripped: bool = s.get(&DataKey::DrawdownTripped).unwrap_or(false);
+        let admin: bool = s.get(&DataKey::AdminPaused).unwrap_or(false);
+        let paused: bool = s.get(&DataKey::Paused).unwrap_or(false);
+        let mut m = ModeState::normal();
+        if tripped {
+            m.drawdown_halt = Some(now);
+        }
+        if admin || (paused && !tripped) {
+            m.admin_pause_at = Some(now);
+            m.admin_pause_reason = Some(Symbol::new(env, "legacy"));
+        }
+        m
+    }
+
+    /// Persists `next`, keeps the legacy `Paused` / `DrawdownTripped`
+    /// mirrors in step for existing readers (`drawdown_status`), and
+    /// publishes `ModeChanged` only when the effective mode changes.
+    fn save_mode(env: &Env, next: ModeState, reason: Symbol) {
+        let from = Self::load_mode(env).mode();
+        let to = next.mode();
+        let s = env.storage().instance();
+        s.set(&DataKey::Paused, &matches!(to, Mode::Paused | Mode::Emergency));
+        s.set(&DataKey::AdminPaused, &next.admin_pause_at.is_some());
+        s.set(&DataKey::DrawdownTripped, &next.drawdown_halt.is_some());
+        s.set(&DataKey::DrawdownAcknowledged, &false);
+        s.set(&DataKey::ModeState, &next);
+        if from != to {
+            ModeChanged {
+                from,
+                to,
+                reason,
+                at: env.ledger().timestamp(),
+            }
+            .publish(env);
+        }
+    }
+
+    /// The only mode check: `op` must be allowed in the effective mode.
+    fn gate(env: &Env, op: Op) -> Result<(), Error> {
+        let mode = Self::load_mode(env).mode();
+        if mode::allowed(mode, op) {
+            return Ok(());
+        }
+        Err(match mode {
+            Mode::Emergency => Error::EmergencyMode,
+            Mode::Paused => Error::Paused,
+            Mode::AgentsHalted => Error::DrawdownTripped,
+            Mode::Normal if op == Op::EmergencyWithdraw => Error::NotPaused,
+            Mode::Normal | Mode::Unwinding => Error::Paused,
+        })
     }
 
     /// Static checks for `propose_op`; live-state checks are in `apply_op`.
@@ -7879,7 +8014,6 @@ impl Treasury {
         if venue.pool != bound {
             return Err(Error::VenueChanged);
         }
-        Self::assert_not_paused(env)?;
         // Collateral reserved for queued withdrawal tickets never goes to yield.
         let global = Self::load_global(env)?;
         if Self::idle(env, &global).saturating_sub(amount) < Self::reserved(env) {
@@ -7928,12 +8062,7 @@ impl Treasury {
 
     fn apply_reset_pnl_window(env: &Env) -> Result<(), Error> {
         // A reset must not launder an active halt.
-        if env
-            .storage()
-            .instance()
-            .get(&DataKey::DrawdownTripped)
-            .unwrap_or(false)
-        {
+        if Self::load_mode(env).drawdown_halt.is_some() {
             return Err(Error::DrawdownTripped);
         }
         let cfg = Self::load_drawdown_cfg(env)?;
@@ -8172,11 +8301,13 @@ impl Treasury {
         let wpnl = Self::calc_window_pnl(env)?;
         let cfg = Self::load_drawdown_cfg(env)?;
         if wpnl < -cfg.max_drawdown {
-            let storage = env.storage().instance();
-            if !storage.get(&DataKey::DrawdownTripped).unwrap_or(false) {
-                storage.set(&DataKey::Paused, &true);
-                storage.set(&DataKey::DrawdownTripped, &true);
-                storage.set(&DataKey::DrawdownAcknowledged, &false);
+            let mut state = Self::load_mode(env);
+            if state.drawdown_halt.is_none() {
+                // Halts agent openings only (`Mode::AgentsHalted`); never
+                // touches the admin pause, so it cannot open
+                // `emergency_withdraw` (#501).
+                state.drawdown_halt = Some(env.ledger().timestamp());
+                Self::save_mode(env, state, Symbol::new(env, "drawdown"));
                 let now_day = env.ledger().timestamp() / DAY_SECONDS;
                 let window_start_day = now_day.saturating_sub((cfg.window_days - 1) as u64);
                 DrawdownPause {
@@ -8379,6 +8510,7 @@ impl Treasury {
     /// allocation cap, and the idle floor (`max_daily` and the policy's
     /// `min_idle`), so keeper supply stays strictly inside admin policy (#366).
     fn supply_to_yield(env: &Env, amount: i128) -> Result<(), Error> {
+        Self::gate(env, Op::YieldAllocate)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -12061,12 +12193,15 @@ mod test {
             f.treasury.try_cancel_withdraw(&alice, &99),
             Err(Ok(Error::TicketNotFound))
         );
+        // #501: cancelling is `Op::RequestWithdraw`, open while paused and
+        // closed only in an emergency.
         f.treasury.set_paused(&true);
+        f.treasury.declare_emergency(&Symbol::new(&f.env, "core"));
         assert_eq!(
             f.treasury.try_cancel_withdraw(&alice, &t),
-            Err(Ok(Error::Paused))
+            Err(Ok(Error::EmergencyMode))
         );
-        f.treasury.set_paused(&false);
+        f.treasury.end_emergency();
         assert!(f.treasury.cancel_withdraw(&alice, &t) > 0);
         assert_queue_consistent(&f);
     }
@@ -12353,6 +12488,12 @@ mod test {
             Err(Ok(Error::NotPaused))
         );
         f.treasury.set_paused(&true);
+        // #501: a pause alone does not open the exit; an emergency does.
+        assert_eq!(
+            f.treasury.try_emergency_withdraw(&alice, &shares),
+            Err(Ok(Error::Paused))
+        );
+        f.treasury.declare_emergency(&Symbol::new(&f.env, "core"));
         let supply = f.treasury.total_shares();
         let expected = shares * (10 * USDC) / (supply + VIRTUAL_SHARES);
         assert_eq!(f.treasury.emergency_withdraw(&alice, &shares), expected);
@@ -12360,7 +12501,7 @@ mod test {
         assert_eq!(f.treasury.shares_of(&alice), 0);
         assert_eq!(
             f.treasury.try_deposit(&alice, &MIN_DEPOSIT),
-            Err(Ok(Error::Paused))
+            Err(Ok(Error::EmergencyMode))
         );
     }
 
@@ -13336,7 +13477,7 @@ mod test {
     }
 
     #[test]
-    fn resume_requires_acknowledgement_after_drawdown() {
+    fn resume_agents_requires_recovery_after_drawdown() {
         let f = fixture();
         run_op(&f, AdminOp::SetDrawdownConfig(15 * USDC, 7u32));
         let cost = 20 * USDC;
@@ -13348,17 +13489,23 @@ mod test {
         let caller = Address::generate(&f.env);
         f.treasury.settle_market(&caller, &f.market_id);
 
-        // Attempting to set_paused(false) without acknowledging fails
-        assert_eq!(
-            f.treasury.try_set_paused(&false),
-            Err(Ok(Error::NotAcknowledged))
-        );
-
-        // Admin acknowledges drawdown
+        // #501: the halt is its own reason. Unpausing does not clear it and
+        // acknowledging is a no-op; only recovery plus `resume_agents` does.
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+        f.treasury.set_paused(&false);
         f.treasury.acknowledge_drawdown();
-
-        // Now resuming succeeds
-        assert!(f.treasury.try_set_paused(&false).is_ok());
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+        assert_eq!(
+            f.treasury.try_resume_agents(),
+            Err(Ok(Error::NotRecovered))
+        );
+        // The losing day rolls out of the window.
+        f.env
+            .ledger()
+            .set_timestamp(f.env.ledger().timestamp() + 8 * DAY_SECONDS);
+        f.treasury.resume_agents();
+        assert_eq!(f.treasury.mode(), Mode::Normal);
+        assert!(!f.treasury.drawdown_status().tripped);
     }
 
     #[test]
@@ -14107,6 +14254,323 @@ mod test {
     /// Queue one withdrawal ticket worth about `assets` of collateral by
     /// asking `owner` (the admin, whose shares cover the whole vault) to
     /// redeem while most idle capital sits in Blend.
+    // ----- operating modes (#501) ----------------------------------------------
+
+    fn treasury_events(f: &Fixture) -> u32 {
+        use soroban_sdk::testutils::Events as _;
+        f.env
+            .events()
+            .all()
+            .filter_by_contract(&f.treasury_id)
+            .events()
+            .len() as u32
+    }
+
+    /// Trips the breaker the way production does: a 20 USDC realized loss
+    /// against a 15 USDC `max_drawdown`. Returns a second market the agent
+    /// still holds YES shares in.
+    fn tripped_fixture() -> (Fixture, u64) {
+        let f = fixture_with_caps(200 * USDC, 500 * USDC, 600 * USDC);
+        run_op(&f, AdminOp::SetDrawdownConfig(15 * USDC, 7u32));
+        f.treasury
+            .agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        let market2 = f.treasury.agent_create_market(
+            &f.agent,
+            &BytesN::from_array(&f.env, &[33u8; 32]),
+            &BytesN::from_array(&f.env, &[34u8; 32]),
+            &String::from_str(&f.env, "ipfs://market2"),
+            &Category::Crypto,
+            &(MARKET_CLOSE + 1000),
+            &(100 * USDC),
+            &5000u32,
+        );
+        f.treasury
+            .agent_buy(&f.agent, &market2, &Outcome::Yes, &(10 * USDC), &0);
+        f.env.ledger().set_timestamp(MARKET_CLOSE + 1);
+        f.market_core.resolve(&f.market_id, &Outcome::No);
+        let caller = Address::generate(&f.env);
+        f.treasury.settle_market(&caller, &f.market_id);
+        (f, market2)
+    }
+
+    fn sym(f: &Fixture, s: &str) -> Symbol {
+        Symbol::new(&f.env, s)
+    }
+
+    #[test]
+    fn mode_drawdown_trip_halts_agents_and_never_opens_emergency_exit() {
+        let (f, _) = tripped_fixture();
+        assert!(has_event(
+            &f,
+            &ModeChanged {
+                from: Mode::Normal,
+                to: Mode::AgentsHalted,
+                reason: sym(&f, "drawdown"),
+                at: MARKET_CLOSE + 1,
+            }
+        ));
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+        let st = f.treasury.mode_state();
+        assert_eq!(st.drawdown_halt, Some(MARKET_CLOSE + 1));
+        assert_eq!(st.admin_pause_at, None);
+        assert!(f.treasury.drawdown_status().tripped);
+        let shares = f.treasury.shares_of(&f.admin);
+        assert!(shares > 0);
+        assert_eq!(
+            f.treasury.try_emergency_withdraw(&f.admin, &shares),
+            Err(Ok(Error::DrawdownTripped))
+        );
+        // The legacy `Paused` mirror stays false: old readers see no pause.
+        let paused: bool = f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().instance().get(&DataKey::Paused).unwrap()
+        });
+        assert!(!paused);
+    }
+
+    #[test]
+    fn mode_agents_halted_denies_openings_and_keeps_exits_open() {
+        let (f, market2) = tripped_fixture();
+        assert_eq!(
+            f.treasury
+                .try_agent_buy(&f.agent, &market2, &Outcome::Yes, &USDC, &0),
+            Err(Ok(Error::DrawdownTripped))
+        );
+        assert_eq!(
+            f.treasury.try_deposit(&f.admin, &MIN_DEPOSIT),
+            Err(Ok(Error::DrawdownTripped))
+        );
+        // Reducing, exiting and settling keep working.
+        let sold = f
+            .treasury
+            .agent_sell(&f.agent, &market2, &Outcome::Yes, &(2 * USDC), &i128::MAX);
+        assert!(sold > 0);
+        assert_ne!(
+            f.treasury.try_close_trade(&f.agent, &market2),
+            Err(Ok(Error::DrawdownTripped))
+        );
+        clear_holding(&f, &f.admin);
+        let (_, ticket) = f.treasury.request_withdraw(&f.admin, &(USDC / 100));
+        if ticket != 0 {
+            assert_ne!(
+                f.treasury.try_claim_withdraw(&ticket),
+                Err(Ok(Error::DrawdownTripped))
+            );
+        }
+        for op in [
+            Op::RequestWithdraw,
+            Op::ClaimWithdraw,
+            Op::AgentReduce,
+            Op::AgentSettle,
+            Op::PermissionlessSettle,
+            Op::YieldRecall,
+        ] {
+            assert!(f.treasury.allowed(&op), "{op:?}");
+        }
+        for op in [Op::Deposit, Op::AgentOpen, Op::YieldAllocate, Op::EmergencyWithdraw, Op::Migrate] {
+            assert!(!f.treasury.allowed(&op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn mode_pause_blocks_agents_but_not_withdraw_requests() {
+        let f = fixture();
+        f.treasury
+            .agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(10 * USDC), &0);
+        f.treasury.pause(&sym(&f, "ops"));
+        assert_eq!(f.treasury.mode(), Mode::Paused);
+        assert_eq!(
+            f.treasury.mode_state().admin_pause_reason,
+            Some(sym(&f, "ops"))
+        );
+        assert_eq!(
+            f.treasury
+                .try_agent_sell(&f.agent, &f.market_id, &Outcome::Yes, &USDC, &i128::MAX),
+            Err(Ok(Error::Paused))
+        );
+        let shares = f.treasury.shares_of(&f.admin);
+        assert_eq!(
+            f.treasury.try_emergency_withdraw(&f.admin, &shares),
+            Err(Ok(Error::Paused))
+        );
+        clear_holding(&f, &f.admin);
+        assert!(f.treasury.try_request_withdraw(&f.admin, &(USDC / 100)).is_ok());
+    }
+
+    #[test]
+    fn mode_emergency_only_from_a_pause() {
+        let f = fixture();
+        assert_eq!(
+            f.treasury.try_declare_emergency(&sym(&f, "core")),
+            Err(Ok(Error::NotPaused))
+        );
+        let shares = f.treasury.shares_of(&f.admin);
+        assert_eq!(
+            f.treasury.try_emergency_withdraw(&f.admin, &shares),
+            Err(Ok(Error::NotPaused))
+        );
+        f.treasury.pause(&sym(&f, "ops"));
+        f.treasury.declare_emergency(&sym(&f, "core"));
+        assert_eq!(f.treasury.mode(), Mode::Emergency);
+        clear_holding(&f, &f.admin);
+        assert_eq!(
+            f.treasury.try_request_withdraw(&f.admin, &(USDC / 100)),
+            Err(Ok(Error::EmergencyMode))
+        );
+        let before = balance(&f, &f.admin);
+        let paid = f.treasury.emergency_withdraw(&f.admin, &(shares / 2));
+        assert!(paid > 0);
+        assert_eq!(balance(&f, &f.admin), before + paid);
+    }
+
+    #[test]
+    fn mode_unpause_waits_for_end_of_emergency() {
+        let f = fixture();
+        f.treasury.pause(&sym(&f, "ops"));
+        f.treasury.declare_emergency(&sym(&f, "core"));
+        assert_eq!(f.treasury.try_unpause(), Err(Ok(Error::EmergencyMode)));
+        assert_eq!(f.treasury.try_set_paused(&false), Err(Ok(Error::EmergencyMode)));
+        f.treasury.end_emergency();
+        assert_eq!(f.treasury.mode(), Mode::Paused);
+        f.treasury.unpause();
+        assert_eq!(f.treasury.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn mode_reasons_are_independent() {
+        let (f, _) = tripped_fixture();
+        // A pause on top of a halt, then an unpause: still halted.
+        f.treasury.set_paused(&true);
+        assert_eq!(f.treasury.mode(), Mode::Paused);
+        f.treasury.set_paused(&false);
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+        // An emergency ended under a halt: back to the pause, then halted.
+        f.treasury.pause(&sym(&f, "ops"));
+        f.treasury.declare_emergency(&sym(&f, "core"));
+        f.treasury.end_emergency();
+        f.treasury.unpause();
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+        // Resuming agents while paused leaves the pause.
+        assert_eq!(f.treasury.try_resume_agents(), Err(Ok(Error::NotRecovered)));
+        f.env
+            .ledger()
+            .set_timestamp(f.env.ledger().timestamp() + 8 * DAY_SECONDS);
+        f.treasury.pause(&sym(&f, "ops"));
+        f.treasury.resume_agents();
+        assert_eq!(f.treasury.mode(), Mode::Paused);
+        assert_eq!(f.treasury.mode_state().drawdown_halt, None);
+        f.treasury.unpause();
+        assert_eq!(f.treasury.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn mode_resume_after_profitable_realization() {
+        let (f, _) = tripped_fixture();
+        // Book a gain that brings the window back within max_drawdown.
+        f.env.as_contract(&f.treasury_id, || {
+            Treasury::add_daily_pnl(&f.env, 10 * USDC).unwrap();
+        });
+        f.treasury.resume_agents();
+        assert_eq!(f.treasury.mode(), Mode::Normal);
+        assert!(!f.treasury.drawdown_status().tripped);
+    }
+
+    fn set_legacy_flags(f: &Fixture, paused: bool, admin: bool, tripped: bool) {
+        f.env.as_contract(&f.treasury_id, || {
+            let s = f.env.storage().instance();
+            s.remove(&DataKey::ModeState);
+            s.set(&DataKey::Paused, &paused);
+            s.set(&DataKey::AdminPaused, &admin);
+            s.set(&DataKey::DrawdownTripped, &tripped);
+        });
+    }
+
+    #[test]
+    fn mode_legacy_flags_migrate_on_read() {
+        let f = fixture();
+        // A breaker trip on a pre-#501 instance is AgentsHalted, not Paused.
+        set_legacy_flags(&f, true, false, true);
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+        let shares = f.treasury.shares_of(&f.admin);
+        assert_eq!(
+            f.treasury.try_emergency_withdraw(&f.admin, &shares),
+            Err(Ok(Error::DrawdownTripped))
+        );
+        // The first write persists the derived halt next to the new pause.
+        f.treasury.pause(&sym(&f, "x"));
+        let st = f.treasury.mode_state();
+        assert!(st.drawdown_halt.is_some());
+        assert!(st.admin_pause_at.is_some());
+        f.treasury.unpause();
+        assert_eq!(f.treasury.mode(), Mode::AgentsHalted);
+
+        set_legacy_flags(&f, true, true, false);
+        assert_eq!(f.treasury.mode(), Mode::Paused);
+        assert_eq!(
+            f.treasury.mode_state().admin_pause_reason,
+            Some(sym(&f, "legacy"))
+        );
+        set_legacy_flags(&f, true, true, true);
+        assert_eq!(f.treasury.mode(), Mode::Paused);
+        assert!(f.treasury.mode_state().drawdown_halt.is_some());
+        set_legacy_flags(&f, false, false, false);
+        assert_eq!(f.treasury.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn mode_changed_only_on_effective_change() {
+        let f = fixture();
+        f.treasury.pause(&sym(&f, "ops"));
+        assert!(has_event(
+            &f,
+            &ModeChanged {
+                from: Mode::Normal,
+                to: Mode::Paused,
+                reason: sym(&f, "ops"),
+                at: f.env.ledger().timestamp(),
+            }
+        ));
+        f.treasury.pause(&sym(&f, "again"));
+        assert_eq!(treasury_events(&f), 0);
+        f.treasury.end_emergency();
+        assert_eq!(treasury_events(&f), 0);
+        f.treasury.unpause();
+        assert_eq!(treasury_events(&f), 1);
+        f.treasury.unpause();
+        assert_eq!(treasury_events(&f), 0);
+    }
+
+    #[test]
+    fn mode_admin_entrypoints_require_admin() {
+        let f = fixture();
+        let bad = Address::generate(&f.env);
+        let reason = sym(&f, "x");
+        for (name, args) in [
+            ("pause", (reason.clone(),).into_val(&f.env)),
+            ("declare_emergency", (reason.clone(),).into_val(&f.env)),
+            ("resume_agents", soroban_sdk::Vec::<soroban_sdk::Val>::new(&f.env)),
+            ("unpause", soroban_sdk::Vec::<soroban_sdk::Val>::new(&f.env)),
+            ("end_emergency", soroban_sdk::Vec::<soroban_sdk::Val>::new(&f.env)),
+        ] {
+            f.env.set_auths(&[]);
+            f.env.mock_auths(&[MockAuth {
+                address: &bad,
+                invoke: &MockAuthInvoke {
+                    contract: &f.treasury_id,
+                    fn_name: name,
+                    args: args.clone(),
+                    sub_invokes: &[],
+                },
+            }]);
+            let r = f.env.try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(
+                &f.treasury_id,
+                &Symbol::new(&f.env, name),
+                args,
+            );
+            assert!(r.is_err(), "{name} accepted a non-admin");
+        }
+        assert_eq!(f.treasury.mode(), Mode::Normal);
+    }
+
     // ----- delayed admin ops (#500) ------------------------------------------
 
     fn propose(f: &Fixture, op: &AdminOp) -> (u64, PendingAdminOp) {
@@ -14253,7 +14717,9 @@ mod test {
         let f = fixture();
         f.env.as_contract(&f.treasury_id, || {
             Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
-            f.env.storage().instance().set(&DataKey::DrawdownTripped, &true);
+            let mut m = Treasury::load_mode(&f.env);
+            m.drawdown_halt = Some(f.env.ledger().timestamp());
+            Treasury::save_mode(&f.env, m, Symbol::new(&f.env, "drawdown"));
         });
         let before = pnl_days(&f);
         assert_eq!(
@@ -14339,7 +14805,9 @@ mod test {
         let f = fixture();
         f.env.as_contract(&f.treasury_id, || {
             Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
-            f.env.storage().instance().set(&DataKey::DrawdownTripped, &true);
+            let mut m = Treasury::load_mode(&f.env);
+            m.drawdown_halt = Some(f.env.ledger().timestamp());
+            Treasury::save_mode(&f.env, m, Symbol::new(&f.env, "drawdown"));
         });
         run_op(&f, AdminOp::SetDrawdownConfig(500 * USDC, 7));
         let status = f.treasury.drawdown_status();

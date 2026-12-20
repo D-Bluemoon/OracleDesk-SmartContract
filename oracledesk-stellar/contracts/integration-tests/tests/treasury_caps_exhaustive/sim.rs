@@ -13,7 +13,10 @@
 //! * I4 sliding 24h: observed spend in any `[t, t + 86_400)` is `<= max_daily`.
 //! * I5 pause: no successful buy / create / sell while the admin has paused;
 //!   `close_trade` (an agent reduction) is refused while paused, and
-//!   `redeem` / `claim_pool_remainder` stay callable.
+//!   `redeem` / `claim_pool_remainder` stay callable. A drawdown halt
+//!   (`Mode::AgentsHalted`, #501) is a separate reason: it refuses openings
+//!   (buy, create, data spend) with `DrawdownTripped` but leaves sells and
+//!   `close_trade` open. A pause outranks a halt (`Paused` is reported).
 //! * I6 accounting: treasury balance = initial - spends + sell proceeds.
 //! * I7 sell neutrality: `agent_sell` changes neither the window nor any
 //!   `MarketExposure`.
@@ -271,6 +274,8 @@ pub struct Observed {
     pub exposures: Vec<(i128, bool)>,
     pub net: i128,
     pub paused: bool,
+    /// The drawdown halt reason in `ModeState` (#501).
+    pub halted: bool,
 }
 
 pub struct Sim {
@@ -480,7 +485,7 @@ impl Sim {
     pub fn observe(&self) -> Observed {
         let w = self.tre().daily_usage_detail();
         // One contract frame for every storage read instead of one per value.
-        let (exposures, paused) = self.env.as_contract(&self.treasury, || {
+        let (exposures, paused, halted) = self.env.as_contract(&self.treasury, || {
             let p = self.env.storage().persistent();
             let exposures = (0..self.markets)
                 .map(|m| {
@@ -493,16 +498,22 @@ impl Sim {
                     (e.amount, e.open)
                 })
                 .collect();
-            // An admin pause is one of the independent reasons in `ModeState`
-            // (issue #272); a drawdown halt is not modelled by this search.
-            let paused = self
+            // The admin pause and the drawdown halt are independent reasons
+            // in `ModeState` (issues #272, #501).
+            let mode = self
                 .env
                 .storage()
                 .instance()
-                .get::<_, treasury::ModeState>(&DataKey::ModeState)
+                .get::<_, treasury::ModeState>(&DataKey::ModeState);
+            let paused = mode
+                .as_ref()
                 .map(|m| m.admin_pause_at.is_some())
                 .unwrap_or(false);
-            (exposures, paused)
+            let halted = mode
+                .as_ref()
+                .map(|m| m.drawdown_halt.is_some())
+                .unwrap_or(false);
+            (exposures, paused, halted)
         });
         Observed {
             treasury_bal: self.bal(&self.treasury),
@@ -511,6 +522,7 @@ impl Sim {
             exposures,
             net: self.tre().net_exposure(),
             paused,
+            halted,
         }
     }
 
@@ -588,8 +600,9 @@ impl Sim {
             .as_ref()
             .map(|b| b.paused)
             .unwrap_or_else(|| self.paused);
+        let halted = before.as_ref().map(|b| b.halted).unwrap_or(false);
         let expect_ok = if check {
-            self.expected_ok(op, paused)
+            self.expected_ok(op, paused || halted)
         } else {
             None
         };
@@ -810,7 +823,9 @@ impl Sim {
     /// I9 oracle: `Some(true)` when the op is within every *observable* cap
     /// and must therefore succeed. Reads only views and storage, never the
     /// window logic itself.
-    fn expected_ok(&self, op: Op, paused: bool) -> Option<bool> {
+    /// `blocked` is "agent openings are refused": paused or drawdown-halted.
+    fn expected_ok(&self, op: Op, blocked: bool) -> Option<bool> {
+        let paused = blocked;
         let bal = self.bal(&self.treasury);
         let headroom = self.tre().daily_headroom();
         let cfg = &self.cfg;
@@ -855,6 +870,14 @@ impl Sim {
     ) -> Result<(), Violation> {
         let v = |invariant: &'static str, detail: String| Err(Violation { invariant, detail });
         let cfg = self.cfg;
+        // Openings are refused under either reason; the pause is reported
+        // first because it outranks the halt in `ModeState::mode`.
+        let open_blocked = was_paused || before.halted;
+        let open_err = if was_paused {
+            treasury::Error::Paused as u32
+        } else {
+            treasury::Error::DrawdownTripped as u32
+        };
 
         // A1: atomicity. A failed treasury call changes nothing observable.
         if !res.is_ok() && before != after {
@@ -879,13 +902,13 @@ impl Sim {
                             format!("buy {amt} moved treasury balance by {delta}"),
                         );
                     }
-                    if was_paused {
-                        return v("I5 pause", "agent_buy succeeded while paused".into());
+                    if open_blocked {
+                        return v("I5 pause", "agent_buy succeeded while paused/halted".into());
                     }
-                } else if was_paused && res != Res::Err(treasury::Error::Paused as u32) {
+                } else if open_blocked && res != Res::Err(open_err) {
                     return v(
                         "I5 pause",
-                        format!("paused buy failed with {res:?}, expected Paused"),
+                        format!("blocked buy failed with {res:?}, expected {open_err}"),
                     );
                 }
                 let _ = m;
@@ -904,16 +927,16 @@ impl Sim {
                             format!("seed {seed} moved treasury balance by {delta}"),
                         );
                     }
-                    if was_paused {
+                    if open_blocked {
                         return v(
                             "I5 pause",
-                            "agent_create_market succeeded while paused".into(),
+                            "agent_create_market succeeded while paused/halted".into(),
                         );
                     }
-                } else if was_paused && res != Res::Err(treasury::Error::Paused as u32) {
+                } else if open_blocked && res != Res::Err(open_err) {
                     return v(
                         "I5 pause",
-                        format!("paused create failed with {res:?}, expected Paused"),
+                        format!("blocked create failed with {res:?}, expected {open_err}"),
                     );
                 }
             }
@@ -972,13 +995,13 @@ impl Sim {
                             format!("data spend {amt} moved treasury balance by {delta}"),
                         );
                     }
-                    if was_paused {
-                        return v("I5 pause", "fund_data_spend succeeded while paused".into());
+                    if open_blocked {
+                        return v("I5 pause", "fund_data_spend succeeded while paused/halted".into());
                     }
-                } else if was_paused && res != Res::Err(treasury::Error::Paused as u32) {
+                } else if open_blocked && res != Res::Err(open_err) {
                     return v(
                         "I5 pause",
-                        format!("paused data spend failed with {res:?}, expected Paused"),
+                        format!("blocked data spend failed with {res:?}, expected {open_err}"),
                     );
                 }
             }

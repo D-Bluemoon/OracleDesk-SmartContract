@@ -267,7 +267,9 @@ The treasury now stores each *reason* it is not running normally on its own
 (`ModeState`), and derives one effective `Mode` with the priority
 `Emergency > Paused > AgentsHalted > Unwinding > Normal` (`Unwinding`, from
 #150, is the admin's orderly wind-down: `set_mode(Unwinding)`; it is a reason like
-the others, cleared by `set_mode(Normal)`):
+the others, cleared by `set_mode(Normal)`. As of #501 no entrypoint sets it yet:
+`unwinding_at` stays `None` and the `Unwinding` column is unreachable until #150
+lands):
 
 | Reason | Set by | Cleared by | Auth |
 |---|---|---|---|
@@ -291,17 +293,24 @@ an emergency returns `NotPaused` when running normally.
 
 | Op (entrypoints) | Normal | AgentsHalted | Paused | Emergency | Unwinding |
 |---|---|---|---|---|---|
-| `Deposit` (`deposit`, `deposit_token`) | yes | no | no | no | yes |
-| `RequestWithdraw` (`request_withdraw`) | yes | yes | yes | no | yes |
-| `ClaimWithdraw` (`claim_withdraw`) | yes | yes | yes | yes | yes |
+| `Deposit` (`deposit`, `request_deposit`) | yes | no | no | no | yes |
+| `RequestWithdraw` (`request_withdraw`, `cancel_withdraw`, `request_redeem`) | yes | yes | yes | no | yes |
+| `ClaimWithdraw` (`claim_withdraw`, `settle_deposit`, `settle_redeem`) | yes | yes | yes | yes | yes |
 | `EmergencyWithdraw` (`emergency_withdraw`) | no | no | no | yes | no |
-| `AgentOpen` (`agent_create_market`, `agent_create_market_and_reveal`, `agent_create_market_reveal_v2`, `agent_buy`, `agent_buy_v2`, ...) | yes | no | no | no | no |
+| `AgentOpen` (`agent_create_market`, `agent_create_market_and_reveal`, `agent_create_market_reveal_v2`, `agent_buy`, `agent_buy_v2`, `agent_buy_traced`, `fund_data_spend`) | yes | no | no | no | no |
 | `AgentReduce` (`agent_sell`, `agent_sell_v2`, `close_trade`) | yes | yes | no | no | yes |
 | `AgentSettle` (`redeem`, `claim_pool_remainder`, `legacy_*`, `redeem_many`, `claim_pool_remainders`, `agent_claim_lp_fees`) | yes | yes | yes | yes | yes |
-| `PermissionlessSettle` (`settle_market`, `realize`, `collect_market_fees`) | yes | yes | yes | yes | yes |
-| `YieldAllocate` (`allocate_to_yield`, at queueing and at execution) | yes | no | no | no | yes |
+| `PermissionlessSettle` (`settle_market`, `settle_market_on`, `realize`, `collect_market_fees`) | yes | yes | yes | yes | yes |
+| `YieldAllocate` (`execute_op(AllocateToYield)` and the supply leg of `rebalance_yield`, checked when collateral would move) | yes | no | no | no | yes |
 | `YieldRecall` (`recall_from_yield`) | yes | yes | yes | yes | yes |
-| `Migrate` (`migrate_markets`, at queueing and at execution) | yes | no | no | yes | yes |
+| `Migrate` (`migrate_markets`) | yes | no | no | yes | yes |
+
+`exit_to_successor` is deliberately ungated: it only burns a holder's shares
+for successor shares the successor already minted, so blocking it in any mode
+would strand holders mid-migration without protecting anyone.
+`cancel_withdraw` is a `RequestWithdraw` since #501: before, it was refused
+while paused; it now stays open in `Paused` and `AgentsHalted` and closes only
+in `Emergency`.
 
 Depositor exit rights, mode by mode:
 
@@ -342,9 +351,12 @@ Depositor exit rights, mode by mode:
 pre-check (the agent runtime reads `mode()` once per tick and skips open-position
 tasks unless it is `Normal`). The pre-#272 flags are read as a fallback when
 `ModeState` is absent (`DrawdownTripped` becomes a halt; `Paused`, or a bare
-`Paused` from a pre-#46 deployment, becomes an admin pause with reason `legacy`)
-and are deleted on the first write; the treasury has no upgrade entrypoint, so
-existing deployments move by redeploying.
+`Paused` from a pre-#46 deployment, becomes an admin pause with reason `legacy`).
+Every write goes through one helper that persists `ModeState` derived from that
+read, so the first write after an upgrade keeps every reason. The flags are kept
+as mirrors rather than deleted: `Paused` is true in `Paused`/`Emergency`,
+`DrawdownTripped` follows the halt (it backs `drawdown_status().tripped`), so
+existing off-chain readers stay correct.
 
 ### Resolvability policy (#273)
 
