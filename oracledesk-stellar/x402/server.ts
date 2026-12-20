@@ -25,6 +25,7 @@ import {
   refundPolicyFromEnv,
   sweepRefunds,
 } from "./refunds.js";
+import { statusChallengeKeyFromEnv } from "./payment-status.js";
 
 /** Soroban RPC for a payment network; always chosen from the entry's network. */
 function rpcUrlFor(network: string): string {
@@ -267,6 +268,12 @@ async function main() {
       ).sequence;
     },
     adminToken: process.env.X402_ADMIN_TOKEN,
+    statusChallengeKey: statusChallengeKeyFromEnv(process.env, (msg) => logger.warn(msg)),
+    refundPolicy,
+    refundSweepMs: Number(process.env.X402_REFUND_SWEEP_MS ?? 60_000),
+    ...(process.env.X402_STATUS_RATE_PER_MIN
+      ? { statusRatePerMin: Number(process.env.X402_STATUS_RATE_PER_MIN) }
+      : {}),
     requireAllNetworks: process.env.X402_REQUIRE_ALL_NETWORKS !== "false",
     traceLoadTimeoutMs: Number(process.env.X402_TRACE_LOAD_TIMEOUT_MS ?? 10000),
     maxTimeoutSeconds: Number(process.env.X402_MAX_TIMEOUT_SECONDS ?? 60),
