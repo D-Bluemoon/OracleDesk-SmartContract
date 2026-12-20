@@ -24,9 +24,18 @@
 //! so a malformed reveal can never create an unresolvable market.
 //! [`Router::trade_and_publish_trace`] trades through `buy_v2`/`sell_v2` and
 //! records a reasoning trace in the same transaction, so a trace can't be
-//! skipped after a trade; [`Router::agent_trade_and_publish_trace`] does the
-//! same with the treasury's capital. [`Router::buy_and_publish_trace`] is a
-//! deprecated wrapper for the direct buy path.
+//! skipped after a trade. [`Router::agent_trade_and_publish_trace`] trades
+//! with the treasury's capital and orders the other way round (#503): for an
+//! unsigned trace it first publishes a *decision-bearing* trace bound to the
+//! exact trade bounds, then calls the treasury's `agent_buy_traced` /
+//! `agent_sell_traced` with that trace id, which consumes it before trading.
+//! That is what works under the treasury's `TracePolicy::Required`. Signed
+//! traces keep the legacy order (trade, then publish) because the signed
+//! message format carries no decision; under `Required` they fail with
+//! `UnsupportedTracePath` before any state change. The router also requires
+//! the treasury to consume against the router's own registry
+//! (`RegistryMismatch`). [`Router::buy_and_publish_trace`] is a deprecated
+//! wrapper for the direct buy path.
 
 #[cfg(test)]
 extern crate std;
@@ -81,6 +90,43 @@ const SPEC_DOMAIN: &[u8] = b"oracledesk:resolution-spec";
 const SPEC_V2_VERSION: u32 = 2;
 const MAX_CID_LEN: u32 = 128;
 
+/// Decision-hash domain. Must match the treasury's `DECISION_DOMAIN`: the
+/// router cannot link the treasury crate (ADR 0002), so it carries a copy of
+/// the preimage, pinned to `docs/vectors/decision-v1.json` by tests.
+const DECISION_DOMAIN: &[u8] = b"oracledesk.decision.v1";
+
+/// `sha256(DECISION_DOMAIN || market_id:u64be || action_tag:u32be ||
+/// outcome_tag:u32be || amount:i128be || bound:i128be ||
+/// limit_price_bps:u32be || deadline:u64be)`, byte for byte the treasury's
+/// `decision_hash_buy` / `decision_hash_sell`. Tags are explicit (never via
+/// XDR) because market-core's and the treasury's `Outcome` come from separate
+/// imports.
+fn decision_hash(
+    env: &Env,
+    market_id: u64,
+    side: &Side,
+    outcome: &Outcome,
+    b: &TradeBounds,
+) -> BytesN<32> {
+    let tag: u32 = match side {
+        Side::Buy => 2,
+        Side::Sell => 3,
+    };
+    let o: u32 = match outcome {
+        Outcome::Yes => 0,
+        Outcome::No => 1,
+    };
+    let mut pre = Bytes::from_slice(env, DECISION_DOMAIN);
+    pre.append(&Bytes::from_slice(env, &market_id.to_be_bytes()));
+    pre.append(&Bytes::from_slice(env, &tag.to_be_bytes()));
+    pre.append(&Bytes::from_slice(env, &o.to_be_bytes()));
+    pre.append(&Bytes::from_slice(env, &b.amount.to_be_bytes()));
+    pre.append(&Bytes::from_slice(env, &b.limit_shares.to_be_bytes()));
+    pre.append(&Bytes::from_slice(env, &b.limit_price_bps.to_be_bytes()));
+    pre.append(&Bytes::from_slice(env, &b.deadline.to_be_bytes()));
+    env.crypto().sha256(&pre).into()
+}
+
 /// Base discriminant for router error codes (ADR 0006: 4001..=4999).
 pub const ROUTER_ERROR_BASE: u32 = 4000;
 
@@ -107,6 +153,12 @@ pub enum Error {
     WiringMismatch = 4009,
     /// The resolver did not store the rule kind that was revealed.
     RuleMismatch = 4010,
+    /// The treasury consumes traces against a different reasoning registry
+    /// than the one this router publishes to (#503).
+    RegistryMismatch = 4011,
+    /// A signed trace cannot carry a decision, so it cannot satisfy a
+    /// treasury whose trace policy is `Required` (#503).
+    UnsupportedTracePath = 4012,
 }
 
 /// Mirrors the resolver's `RuleKind` view. The wasm import is built from the
@@ -487,11 +539,19 @@ impl Router {
     }
 
     /// Same atomic trade+trace flow, but the trade runs through the caller's
-    /// treasury (`agent_buy_v2`/`agent_sell_v2`) and the agent is the trace
-    /// author. The treasury is caller-supplied, so it is checked against the
-    /// router's market-core both ways before any call is made: a hostile
-    /// treasury could otherwise make the router publish a trace for a trade
-    /// that never happened.
+    /// treasury and the agent is the trace author. The treasury is
+    /// caller-supplied, so it is checked against the router's market-core
+    /// both ways before any call is made: a hostile treasury could otherwise
+    /// make the router publish a trace for a trade that never happened.
+    ///
+    /// Unsigned traces are published first, with a decision hash over the
+    /// exact bounds, and the trade then goes through `agent_buy_traced` /
+    /// `agent_sell_traced`, which consumes that trace (#503). If the trade
+    /// fails the whole invocation reverts, trace and chain head included.
+    /// Signed traces keep the legacy order (`agent_*_v2`, then publish) and
+    /// are refused with `UnsupportedTracePath` when the treasury's policy is
+    /// `Required`. The policy is read at execution time, never taken from
+    /// the caller.
     #[allow(clippy::too_many_arguments)]
     pub fn agent_trade_and_publish_trace(
         env: Env,
@@ -513,31 +573,59 @@ impl Router {
 
         agent.require_auth();
         let treasury_client = TreasuryClient::new(&env, &treasury);
+        let policy = treasury_client.trace_policy().policy;
+        if trace.signed {
+            if policy == treasury::TracePolicy::Required {
+                return Err(Error::UnsupportedTracePath);
+            }
+            return Self::legacy_agent_trade(
+                &env,
+                &treasury_client,
+                &registry,
+                agent,
+                market_id,
+                &outcome,
+                side,
+                &bounds,
+                &trace,
+            );
+        }
+        match treasury_client.trace_registry() {
+            Some(r) if r == registry => {}
+            None if policy == treasury::TracePolicy::Off => {}
+            _ => return Err(Error::RegistryMismatch),
+        }
+
+        let decision = decision_hash(&env, market_id, &side, &outcome, &bounds);
+        let trace_id =
+            Self::publish_with_decision(&env, &registry, &agent, market_id, &trace, decision);
+        let t_out = to_treasury_outcome(&outcome);
         let shares = match &side {
-            Side::Buy => treasury_client.agent_buy_v2(
+            Side::Buy => treasury_client.agent_buy_traced(
                 &agent,
                 &market_id,
-                &to_treasury_outcome(&outcome),
+                &t_out,
                 &bounds.amount,
                 &bounds.limit_shares,
                 &bounds.limit_price_bps,
                 &bounds.deadline,
+                &trace_id,
             ),
-            Side::Sell => treasury_client.agent_sell_v2(
+            Side::Sell => treasury_client.agent_sell_traced(
                 &agent,
                 &market_id,
-                &to_treasury_outcome(&outcome),
+                &t_out,
                 &bounds.amount,
                 &bounds.limit_shares,
                 &bounds.limit_price_bps,
                 &bounds.deadline,
+                &trace_id,
             ),
         };
         if shares <= 0 {
             return Err(Error::InvalidTradeResult);
         }
-
-        let trace_id = Self::publish(&env, &registry, &agent, market_id, &trace);
+        // Read after the trade: the head this invocation's publish advanced.
         let chain_seq = Self::chain_seq(&env, &registry, &agent, trace.chained);
         TradeTraced {
             market_id,
@@ -548,6 +636,62 @@ impl Router {
             chain_seq,
         }
         .publish(&env);
+        Ok(TradeTraceResult {
+            shares,
+            trace_id,
+            chain_seq,
+        })
+    }
+
+    /// The pre-#503 order, kept for signed traces only: untraced v2 trade,
+    /// then publish.
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_agent_trade(
+        env: &Env,
+        treasury_client: &TreasuryClient,
+        registry: &Address,
+        agent: Address,
+        market_id: u64,
+        outcome: &Outcome,
+        side: Side,
+        bounds: &TradeBounds,
+        trace: &TraceArgs,
+    ) -> Result<TradeTraceResult, Error> {
+        let shares = match &side {
+            Side::Buy => treasury_client.agent_buy_v2(
+                &agent,
+                &market_id,
+                &to_treasury_outcome(outcome),
+                &bounds.amount,
+                &bounds.limit_shares,
+                &bounds.limit_price_bps,
+                &bounds.deadline,
+            ),
+            Side::Sell => treasury_client.agent_sell_v2(
+                &agent,
+                &market_id,
+                &to_treasury_outcome(outcome),
+                &bounds.amount,
+                &bounds.limit_shares,
+                &bounds.limit_price_bps,
+                &bounds.deadline,
+            ),
+        };
+        if shares <= 0 {
+            return Err(Error::InvalidTradeResult);
+        }
+
+        let trace_id = Self::publish(env, registry, &agent, market_id, trace);
+        let chain_seq = Self::chain_seq(env, registry, &agent, trace.chained);
+        TradeTraced {
+            market_id,
+            trader: agent,
+            side,
+            shares,
+            trace_id,
+            chain_seq,
+        }
+        .publish(env);
         Ok(TradeTraceResult {
             shares,
             trace_id,
@@ -723,6 +867,36 @@ impl Router {
                 args.push_back(trace.signature.clone().into_val(env));
                 Self::invoke_publish(env, registry, "publish_chained_trace_signed", args)
             }
+        }
+    }
+
+    /// Decision-bearing publish (#502): `publish_decision_trace` or
+    /// `publish_chained_decision_trace`, with the decision appended after the
+    /// arguments of the plain twin.
+    fn publish_with_decision(
+        env: &Env,
+        registry: &Address,
+        author: &Address,
+        market_id: u64,
+        trace: &TraceArgs,
+        decision: BytesN<32>,
+    ) -> u64 {
+        let mut args: SorobanVec<Val> = soroban_sdk::vec![
+            env,
+            author.clone().into_val(env),
+            market_id.into_val(env),
+            trace.action.clone().into_val(env),
+            trace.trace_hash.clone().into_val(env),
+            trace.ipfs_cid.clone().into_val(env),
+        ];
+        if trace.chained {
+            args.push_back(trace.chain_expected_seq.into_val(env));
+            args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
+            args.push_back(decision.into_val(env));
+            Self::invoke_publish(env, registry, "publish_chained_decision_trace", args)
+        } else {
+            args.push_back(decision.into_val(env));
+            Self::invoke_publish(env, registry, "publish_decision_trace", args)
         }
     }
 

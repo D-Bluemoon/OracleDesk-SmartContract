@@ -4069,6 +4069,12 @@ impl Treasury {
         Self::load_trace_policy_config(&env)
     }
 
+    /// The reasoning registry traced trades are consumed against (#503), so
+    /// a caller such as the router can check it publishes to the same one.
+    pub fn trace_registry(env: Env) -> Option<Address> {
+        Self::get_registry(&env)
+    }
+
     pub fn propose_trace_policy(
         env: Env,
         policy: TracePolicy,

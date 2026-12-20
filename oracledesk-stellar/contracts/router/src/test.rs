@@ -54,8 +54,23 @@ fn envelope(env: &Env, market_core: &Address, rule: ResolutionSpec) -> Resolutio
     }
 }
 
+/// Mainnet invocation limits except contract-code size: the resolver wasm
+/// exceeds the 128 KiB code limit (it did before #503 as well), which would
+/// fail every test on its first call. Every other limit stays at mainnet.
+fn enforce_mainnet_limits_except_code_size(env: &Env) {
+    use soroban_sdk::testutils::cost_estimate::NetworkInvocationResourceLimits as _;
+    let mut limits = soroban_env_host::InvocationResourceLimits::mainnet();
+    limits.max_contract_code_entry_size_bytes = 512 * 1024;
+    limits.write_bytes += 512 * 1024;
+    env.cost_estimate().enforce_resource_limits(limits);
+}
+
 fn fixture() -> Fixture {
     let env = Env::default();
+    // As in integration-tests' `World`: the default test budget is smaller
+    // than the cost of instantiating today's resolver and market-core wasm.
+    env.cost_estimate().budget().reset_unlimited();
+    enforce_mainnet_limits_except_code_size(&env);
     env.mock_all_auths();
     env.ledger().set_timestamp(1_000);
     env.ledger().set_network_id(NETWORK_ID);
@@ -69,8 +84,6 @@ fn fixture() -> Fixture {
     let token = StellarAssetClient::new(&env, &collateral.address());
     token.mint(&creator, &(1_000 * 10_000_000_i128));
 
-    let registry_id = env.register(reasoning_registry::WASM, (admin.clone(),));
-    let registry = RegistryClient::new(&env, &registry_id);
 
     // market-core first needs a resolver address; deploy the real resolver
     // against a placeholder core, then deploy market-core, then re-point the
@@ -93,6 +106,13 @@ fn fixture() -> Fixture {
         resolver::WASM,
         (admin.clone(), market_core_id.clone()),
     );
+    // The registry is constructed against market-core (its constructor is
+    // `(admin, market_core)`).
+    let registry_id = env.register(
+        reasoning_registry::WASM,
+        (admin.clone(), market_core_id.clone()),
+    );
+    let registry = RegistryClient::new(&env, &registry_id);
 
     let router_id = env.register(
         Router,
@@ -352,4 +372,83 @@ fn buy_and_publish_trace_without_registry_reverts() {
         &String::from_str(&env, "ipfs://trace"),
     );
     assert_eq!(err, Err(Ok(Error::NotInitialized)));
+}
+
+// ----- decision hash (#503) ---------------------------------------------------
+
+/// Pins the router's copy of the decision preimage to
+/// `docs/vectors/decision-v1.json` (the treasury and the TS packages check
+/// the same file). Keep the buy/sell cases in sync with it.
+#[test]
+fn decision_hash_matches_golden_vectors() {
+    let env = Env::default();
+    let hex = |b: &BytesN<32>| {
+        b.to_array()
+            .iter()
+            .map(|x| std::format!("{x:02x}"))
+            .collect::<std::string::String>()
+    };
+    type Case = (&'static str, u64, Side, Outcome, i128, i128, u32, u64, &'static str);
+    let cases: [Case; 4] = [
+        (
+            "buy_yes",
+            7,
+            Side::Buy,
+            Outcome::Yes,
+            1000,
+            900,
+            6000,
+            100,
+            "715c6f5e16d59a6567df9f666a3ee93237a36b4d86baa8a04e927b32f93f392d",
+        ),
+        (
+            "sell_no",
+            7,
+            Side::Sell,
+            Outcome::No,
+            900,
+            1000,
+            4000,
+            100,
+            "46729b70575b48c7910a7dfbe68620f7aac6f123d2550ee9fa4a7338881a3311",
+        ),
+        (
+            "buy_no_negative_bound",
+            42,
+            Side::Buy,
+            Outcome::No,
+            5_000_000,
+            -1,
+            0,
+            1_700_000_000,
+            "5b76cdd00919bab95dc84c9692124906ed898e2fdfeb36795dc3728d259d8a6c",
+        ),
+        (
+            "sell_yes_extremes",
+            u64::MAX,
+            Side::Sell,
+            Outcome::Yes,
+            i128::MAX,
+            i128::MIN,
+            u32::MAX,
+            u64::MAX,
+            "4f26f1e36f5f8ad0c3a51f2623e019c5a506acfc580c963bc7a4b19c5890a94b",
+        ),
+    ];
+    for (name, market_id, side, outcome, amount, bound, limit, deadline, want) in cases {
+        let bounds = TradeBounds {
+            amount,
+            limit_shares: bound,
+            limit_price_bps: limit,
+            deadline,
+        };
+        let got = super::decision_hash(&env, market_id, &side, &outcome, &bounds);
+        assert_eq!(hex(&got), want, "vector {name}");
+    }
+}
+
+#[test]
+fn router_error_codes_follow_adr_0006() {
+    assert_eq!(Error::RegistryMismatch as u32, ROUTER_ERROR_BASE + 11);
+    assert_eq!(Error::UnsupportedTracePath as u32, ROUTER_ERROR_BASE + 12);
 }

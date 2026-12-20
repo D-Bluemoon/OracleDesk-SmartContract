@@ -59,12 +59,12 @@ need no per-call address arguments. `config()` exposes it.
   (`ActionMismatch`), and the CID is checked against the registry's 128-byte
   bound before any call.
 - `agent_trade_and_publish_trace(treasury, agent, market_id, outcome, side,
-  bounds, trace)` — the same atomic flow with the treasury's capital via
-  `agent_buy_v2`/`agent_sell_v2`, publishing the trace as `agent`. Because the
-  treasury address is caller-supplied, the router first checks
-  `treasury.get_global().market_core == cfg.market_core` and
-  `market_core.get_config().treasury == treasury`; a hostile treasury gets
-  `TreasuryMismatch` before any trade or trace.
+  bounds, trace)` — the same atomic flow with the treasury's capital, with the
+  agent as trace author. Because the treasury address is caller-supplied, the
+  router first checks `treasury.get_global().market_core == cfg.market_core`
+  and `market_core.get_config().treasury == treasury`; a hostile treasury gets
+  `TreasuryMismatch` before any trade or trace. The order depends on the trace
+  (see "Trace-first agent trades (#503)" below).
 - `buy_and_publish_trace` — deprecated one-release wrapper over the direct
   buy path. It drops the old `action: String` argument (breaking change, see
   `packages/bindings/router/CHANGELOG.md`), uses `TraceAction::Buy`, an
@@ -85,10 +85,18 @@ trader → router.trade_and_publish_trace
          ├─ market_core.buy_v2 → token.transfer(trader → core)
          └─ registry.publish_*
 
-agent → router.agent_trade_and_publish_trace
-        ├─ treasury.agent_buy_v2
-        └─ registry.publish_*
+agent → router.agent_trade_and_publish_trace        (unsigned trace, #503)
+        ├─ registry.publish_decision_trace | publish_chained_decision_trace
+        └─ treasury.agent_buy_traced | agent_sell_traced
+
+agent → router.agent_trade_and_publish_trace        (signed trace, legacy)
+        ├─ treasury.agent_buy_v2 | agent_sell_v2
+        └─ registry.publish_trace_signed | publish_chained_trace_signed
 ```
+
+On the traced path, the treasury's own `consume_trace_for` call authorizes
+the treasury as the direct invoker and the market-core transfer uses
+`authorize_as_current_contract`, so neither appears in the agent's tree.
 
 The treasury's token pull is pre-authorized inside treasury
 (`authorize_token_pull` with `authorize_as_current_contract`), so no extra
@@ -100,6 +108,37 @@ a concurrent publish by the same agent reverts the whole call with
 
 `reasoning_registry` is optional: if it is `None`, all trade+trace entrypoints
 return `NotInitialized`.
+
+### Trace-first agent trades (#503)
+
+The treasury's trace-before-action entrypoints need the trace id *before*
+the trade, and under `TracePolicy::Required` they are the only way an agent
+can trade. So for an unsigned trace the router:
+
+1. reads `treasury.trace_policy()` at execution time (never a caller flag);
+2. requires `treasury.trace_registry() == Some(router's registry)`, or `None`
+   only while the policy is `Off` (then the treasury does not consume), else
+   `RegistryMismatch` (4011);
+3. computes the decision hash over the exact bounds, the same preimage as
+   the treasury's `decision_hash_buy`/`decision_hash_sell`
+   (`sha256("oracledesk.decision.v1" || market_id:u64be || tag:u32be ||
+   outcome:u32be || amount:i128be || bound:i128be || limit_price_bps:u32be ||
+   deadline:u64be)`, tag 2 buy / 3 sell, outcome 0 Yes / 1 No). The router
+   cannot link the treasury crate (ADR 0002), so it keeps its own copy,
+   pinned to `docs/vectors/decision-v1.json` by its unit tests;
+4. publishes through `publish_decision_trace` or
+   `publish_chained_decision_trace` (#502) with that decision;
+5. trades through `agent_buy_traced`/`agent_sell_traced` with the new trace
+   id; the treasury consumes the trace (age 0, same ledger) before trading;
+6. reads `chain_seq` after the trade.
+
+If the trade fails, the host reverts the whole invocation: no trace, no
+consumption, no chain-head change. No compensating logic exists or is needed.
+
+Signed traces keep the legacy order (untraced v2 trade, then the signed
+publish) because the signed message format carries no decision. Under
+`Required` they fail with `UnsupportedTracePath` (4012) before any call that
+writes state. Decision-bearing signed publishes are a separate change.
 
 ## Consequences
 
