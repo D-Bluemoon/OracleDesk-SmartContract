@@ -116,18 +116,19 @@ gap.
 
 ## Treasury error numbering (#302)
 
-The treasury's `Error` enum currently uses `1..=999` with literal discriminants
-(no base-offset prefix). The ADR table above targets `2001..=2999` as the
-eventual stable range; that migration is a one-time ABI break that will happen
-when treasury is first deployed to mainnet from this branch. Until then, guard
-tests enforce:
+The treasury's `Error` enum uses explicit literal discriminants in the
+`2001..=2999` range reserved by the table above, anchored by
+`TREASURY_ERROR_BASE = 2000`. `docs/errors-migration.md` lists every
+variant's old → new code. The guard test
+`treasury_error_codes_are_unique_and_in_range` parses the enum out of the
+source and enforces:
 
-1. Every variant lies in `1..=999`.
+1. Every variant lies in `2001..=2999`.
 2. All discriminants are unique.
 3. `map_market_core_error` and `map_market_core_code` produce the correct
    `MarketCore*` variant for each market-core failure.
 
-The `MarketCore*` remapping variants occupy `29..=40`. They surface a
+The `MarketCore*` remapping variants occupy `2029..=2040`. They surface a
 market-core failure under a treasury-owned code so callers never observe a
 raw market-core number. The semantic aliasing rules are:
 

@@ -16,6 +16,7 @@
 //! | `Index`         | `max(existing TTL, target of the referenced trace)`     |
 //! | `Batch`         | `long_lived_target`                                     |
 //! | `Instance`      | `ttl::bump_instance` on every mutating entrypoint       |
+//! |                 | (admin, counters, core address, reporter allow-list)   |
 //!
 //! `ttl.rs` stays byte-identical to the other contract crates; everything
 //! registry-specific lives here.
@@ -65,6 +66,9 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::ConsumerScoping
         | DataKey::ActionGrace
         | DataKey::OtherActions
+        // The reporter allow-list lives in instance storage
+        // (`set_availability_reporter`), so it must take the instance class.
+        | DataKey::AvailabilityReporter(_) => RetentionClass::Instance,
         | DataKey::MissedRevealLimit => RetentionClass::Instance,
 
         DataKey::Agent(_)
@@ -81,8 +85,7 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::AgentConsumerSlot(_, _)
         | DataKey::AgentDefaultConsumer(_)
         | DataKey::AgentMissedRevealCount(_)
-        | DataKey::AllowedOther(_)
-        | DataKey::AvailabilityReporter(_) => RetentionClass::Identity,
+        | DataKey::AllowedOther(_) => RetentionClass::Identity,
 
         DataKey::Trace(_)
         | DataKey::TraceLedger(_)
