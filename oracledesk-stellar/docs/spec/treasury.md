@@ -147,6 +147,30 @@ Agent buys shares in a market.
 
 ---
 
+### `fund_data_spend` (Issue #478)
+
+Moves `amount` of collateral to an active `DataBudget`'s fixed `account` to pay for a data signal identified by `purpose_hash` (x402 purchases). "Daily" windows are sliding 25-bucket hourly windows (~24-25 hours), not calendar days.
+
+**TR-FUND_DATA_SPEND-AUTH-1** `auth(agent)` with `ROLE_TRADE`; the budget `account` does not sign.
+
+**TR-FUND_DATA_SPEND-PRE-1** `amount > 0` else `InvalidAmount`.
+**TR-FUND_DATA_SPEND-PRE-2** Treasury not paused and not drawdown-tripped else `Paused` / `DrawdownTripped`.
+**TR-FUND_DATA_SPEND-PRE-3** `DataBudget(agent)` exists and `active` else `Unauthorized`.
+**TR-FUND_DATA_SPEND-PRE-4** Per-agent window: `DataBudgetWindow(agent)` sum + `amount <= budget.max_daily` else `AgentDailyCapExceeded`.
+**TR-FUND_DATA_SPEND-PRE-5** Global window: `DataGlobalWindow` sum + `amount <= DataGlobalCap` (when set; unset means unbounded) else `DataGlobalCapExceeded`.
+**TR-FUND_DATA_SPEND-PRE-6** Spendable capital: idle collateral covers `amount` after any yield recall and stays at or above `QueueReserved` else `InsufficientBalance` / `CapitalReserved`.
+
+**TR-FUND_DATA_SPEND-POST-1** `DataBudgetWindow(agent)` and `DataGlobalWindow` are persisted only after both cap checks pass (a failure on either consumes neither).
+**TR-FUND_DATA_SPEND-POST-2** `collateral.transfer(treasury, budget.account, amount)` executed.
+**TR-FUND_DATA_SPEND-POST-3** `add_daily_pnl(-amount)` books the outflow as a realized loss, then `check_drawdown` may trip the breaker; the crossing spend itself still succeeds.
+
+**TR-FUND_DATA_SPEND-EVT-1** `DataSpendFunded { agent, account, amount, purpose_hash, agent_window_used, global_window_used }`.
+
+**TR-FUND_DATA_SPEND-ERR-1** `DataGlobalCapExceeded` when the aggregate window would exceed `DataGlobalCap`.
+**TR-FUND_DATA_SPEND-ERR-2** `AgentDailyCapExceeded` when the per-agent window would exceed `budget.max_daily`.
+
+---
+
 ### `close_trade`
 
 Closes an agent's position in a market (bookkeeping; exposure not freed).

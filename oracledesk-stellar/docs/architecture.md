@@ -1054,10 +1054,10 @@ Every `DataKey` variant maps to exactly one class in
 | Class | Keys | Target |
 | --- | --- | --- |
 | `Identity` | `Agent`, `AgentHead`, `AgentSigningKeys`, `KeyToAgent`, `SigningKeyHistory*`, `KeyRevocation`, `Consumer`, `AgentConsumer*`, `AgentDefaultConsumer`, `AgentMissedRevealCount` | `long_lived_target` (365 d, clamped to `max_ttl`) |
-| `Audit` | `Trace`, `TraceLedger`, `TraceDecision`, `TraceLink`, `TraceSignature`, `TraceConsumer`, `Consumed`, `Flag`, `FlagHistory*`, `AgentTrace(seq)`, `MarketClose` | `audit_target(close_time)`; `long_lived_target` for `NO_MARKET` traces |
+| `Audit` | `Trace`, `TraceLedger`, `TraceDecision`, `TraceLink`, `TraceSignature`, `TraceConsumer`, `Consumed`, `Flag`, `FlagHistory*` (16-slot ring), `AvailState`, `AvailHistory*` (8-slot ring), `AvailabilityFlag`, `AvailabilityToggle`, `TraceLate`, `TraceRevealedLate`, `AgentTrace(seq)`, `MarketClose` | `audit_target(close_time)`; `long_lived_target` for `NO_MARKET` traces |
 | `Index` | `MarketTrace*`, `AgentTraceAt`/`Count`, `MarketActionTrace*`, `KeyTraceAt`/`Count`, `AgentBatch*`, `AgentCommit*` | `max(existing TTL, target of the trace written)` |
-| `Batch` | `Batch`, `BatchConsumer`, `TraceCommit` | `long_lived_target` |
-| `Instance` | `Admin`, `PendingAdmin`, `NextId`, `NextBatchId`, `MarketCore`, `ConsumerScoping` | `ttl::bump_instance` on every mutating entrypoint |
+| `Batch` | `Batch`, `BatchConsumer`, `TraceCommit`, `CommitMissed`, `CommitChained` | `long_lived_target` |
+| `Instance` | `Admin`, `PendingAdmin`, `NextId`, `NextBatchId`, `MarketCore`, `ConsumerScoping`, `ActionGrace`, `OtherActions`, `MissedRevealLimit` | `ttl::bump_instance` on every mutating entrypoint |
 
 `audit_target(close_time) = (close_time − now + SETTLEMENT_HORIZON_SECS +
 AUDIT_MARGIN_SECS) / 5 s`, clamped to `max_ttl()`, with `AUDIT_MARGIN_SECS =
@@ -1701,4 +1701,44 @@ hash and flags are otherwise valid. The resolver is read as market-core's
 current `get_config().resolver`. Committee membership is checked against the
 market's bound epoch at publish time. Batched (Merkle) traces are not checked
 per leaf.
+
+### Commit-reveal traces (#316, #505, #506)
+
+An agent can commit to a trace before acting (`commit_trace` /
+`commit_chained_trace`, `commitment = sha256("oracledesk.trace.commit.v1" ||
+trace_hash || salt)`) and reveal it later. A commit carries a
+`reveal_deadline` (default 24 h after commit, at most
+`MAX_REVEAL_DEADLINE_SECS` = 182.5 days, so the long-lived `TraceCommit` entry
+is still live for at least half a year after its deadline).
+
+**Missed reveals (#505).** Anyone may call the permissionless
+`mark_reveal_missed(commit_id)` once `now > reveal_deadline` on an unrevealed
+commit; it increments `AgentMissedRevealCount(agent)` and sets
+`CommitMissed(commit_id)`, so each commit is counted at most once. A late
+reveal is still accepted (publishing late beats never), counts the commit
+only if it was not marked, and sets `TraceRevealedLate(trace_id)`. Keepers
+find candidates from `TraceCommitted` events (which carry the deadline) or by
+paging `AgentCommitAt`; there is no on-chain sweep.
+
+When `agent_missed_reveal_count(agent) >= missed_reveal_limit()` and the limit
+is non-zero (default 3, admin `set_missed_reveal_limit`, 0 disables), the agent
+can no longer commit (`RevealPenaltyActive`) and none of its traces can be
+consumed. Late-revealed traces are never consumable (`TraceRevealedLate`).
+Direct publishes stay open so the agent can complete its audit log. The admin
+lowers the count with `forgive_missed_reveals` (never raises it). Lowering the
+limit penalises agents already at or above it immediately, by design. The
+count lives outside `AgentRecord`, so it survives `retire`/`reactivate`.
+
+**Chain position (#506).** Chain position is taken at *reveal* time, not at
+commit time: reserving `seq = head + 1` at commit would freeze the chain
+behind any reveal that never comes. `commit_chained_trace` records
+`CommitChained(id)`; such commits, and every commit of an agent whose chain has
+started (`agent_chain_head(agent).seq > 0`), can only be revealed through
+`reveal_chained_trace(…, expected_seq, prev_trace_hash)`, which runs the same
+head check, writes and `TraceChained` event as `publish_chained_trace` (all
+three share `advance_chain`). A stale head fails with `ChainHeadMismatch`
+before any write, so the commit stays retryable; clients read
+`agent_chain_head` right before revealing. Both reveal entrypoints require an
+`Active` agent. The commit record (and #505's missed marker) is the evidence
+that a decision was withheld.
 

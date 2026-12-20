@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { hostname, uptime } from "node:os";
 import { dirname } from "node:path";
+import { StrKey } from "@stellar/stellar-sdk";
 
 export interface Lease {
   acquire(): Promise<void>;
@@ -221,6 +222,70 @@ export class FileLease implements FencedLease {
     const current = await this.read().catch(() => undefined);
     if (current?.token === this.record.token) await unlink(this.path).catch(() => {});
     this.record = undefined;
+  }
+}
+
+/**
+ * Lease name for one treasury agent address (#487). Two agentd processes on
+ * one source account race on the account sequence even when they act as
+ * different agents, so the shared (Postgres) lease row is keyed by the agent
+ * address, not by process or role.
+ */
+export function leaseName(agentAddress: string): string {
+  if (!StrKey.isValidEd25519PublicKey(agentAddress)) {
+    throw new Error(`invalid agent address for lease name: ${agentAddress}`);
+  }
+  return `treasury-agent:${agentAddress}`;
+}
+
+export interface MultiLeaseMember {
+  /** Sort key; members are acquired in ascending name order. */
+  name: string;
+  lease: Lease;
+}
+
+/**
+ * Holds several per-agent leases at once (#487): agentd runs maker and
+ * trader tasks under different agent addresses but shares one source
+ * account, so exclusivity is per agent address AND per account. Members are
+ * acquired in sorted order and released in reverse; a member's `onLost`
+ * aborts the whole runtime.
+ */
+export class MultiLease implements Lease {
+  onLost?: (reason: string) => void;
+  private readonly members: MultiLeaseMember[];
+
+  constructor(members: MultiLeaseMember[]) {
+    this.members = [...members].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const m of this.members) {
+      m.lease.onLost = (reason) => this.onLost?.(`${m.name}: ${reason}`);
+    }
+  }
+
+  get names(): string[] {
+    return this.members.map((m) => m.name);
+  }
+
+  async acquire(): Promise<void> {
+    const held: Lease[] = [];
+    try {
+      for (const m of this.members) {
+        await m.lease.acquire();
+        held.push(m.lease);
+      }
+    } catch (err) {
+      for (const lease of [...held].reverse()) await lease.release().catch(() => {});
+      throw err;
+    }
+  }
+
+  async release(): Promise<void> {
+    for (const m of [...this.members].reverse()) await m.lease.release().catch(() => {});
+  }
+
+  /** Lets the process exit even if member heartbeats are still scheduled. */
+  unref(): void {
+    for (const m of this.members) (m.lease as { unref?: () => void }).unref?.();
   }
 }
 

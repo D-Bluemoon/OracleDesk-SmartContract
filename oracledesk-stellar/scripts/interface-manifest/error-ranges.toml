@@ -1,0 +1,18 @@
+# ADR 0006 error ranges, checked by `make error-ranges` (#480). Each contract
+# owns a disjoint numeric range so `Error(Contract, #N)` identifies the
+# emitter. Ranges are pairwise disjoint by construction; the checker fails on
+# any overlap, any case outside its contract's range, or a missing wasm.
+#
+# `treasury` is reserved for 2001..=2999 but still emits 1..=110 until #498
+# renumbers it, so it is deliberately absent here — listing it would fail
+# every run. Add it back with that issue.
+[ranges]
+market-core = [1, 999]
+resolver = [1001, 1999]
+reasoning-registry = [3001, 3999]
+router = [4001, 4999]
+timelock = [5001, 5999]
+signer-stake = [6001, 6999]
+outcome-token = [7001, 7999]
+outcome-token-factory = [8001, 8999]
+test-oracle = [9001, 9999]

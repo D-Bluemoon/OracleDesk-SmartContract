@@ -135,7 +135,6 @@ async function limitsFor(adapter: ArbAdapter, cfg: ArbConfig, plan: Parameters<t
 export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void> {
   const journal = d.journal ?? new FileArbJournal(d.cfg.journalFile);
   const live = d.adapter.mode === "live";
-  const chain = adapterChain(d.adapter);
   const executor: ExecutorDeps = {
     chain: adapterChain(d.adapter, ctx),
     journal,
@@ -159,7 +158,7 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
   };
   const defaultLimits: LegLimits = { leg1Bps: BPS, leg2Bps: BPS };
   if (live) {
-    for (const r of await ctx.submit(() => recoverArbitrage(executor), "arb:recover")) ctx.log.info("ARB_RECOVERED", { ...r });
+    for (const r of await ctx.submit(() => recoverArbitrage(executor, defaultLimits), "arb:recover")) ctx.log.info("ARB_RECOVERED", { ...r });
     await publishChain(ctx, d.adapter, d.traceChain);
   }
 

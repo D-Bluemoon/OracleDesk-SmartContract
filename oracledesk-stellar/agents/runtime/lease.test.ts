@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Keypair } from "@stellar/stellar-sdk";
 import test from "node:test";
-import { FileLease, LeaseHeldError, type LeaseRecord } from "./lease.js";
+import { FileLease, LeaseHeldError, MultiLease, leaseName, type Lease, type LeaseRecord } from "./lease.js";
 
 async function dir(t: test.TestContext) {
   const d = await mkdtemp(join(tmpdir(), "lease-"));
@@ -73,4 +74,52 @@ test("FileLease: stale lock from another host, or from before the last boot, is 
   const d = new FileLease(path, { ...opts, pid: 4, now: () => 10_000, isAlive: () => true });
   await d.acquire();
   await d.release();
+});
+
+test("leaseName keys the lease by agent address (#487)", () => {
+  const address = Keypair.generate().publicKey();
+  assert.equal(leaseName(address), `treasury-agent:${address}`);
+  assert.throws(() => leaseName("not-an-address"), /invalid agent address/);
+});
+
+test("MultiLease acquires in sorted order, releases in reverse, forwards onLost once (#487)", async () => {
+  const events: string[] = [];
+  const members = ["G-b", "G-a"].map((name) => {
+    const lease: Lease & { lost?: (r: string) => void } = {
+      acquire: async () => void events.push(`acquire:${name}`),
+      release: async () => void events.push(`release:${name}`),
+    };
+    return { name, lease };
+  });
+  const multi = new MultiLease(members);
+  const lost: string[] = [];
+  multi.onLost = (reason) => lost.push(reason);
+  await multi.acquire();
+  assert.deepEqual(events, ["acquire:G-a", "acquire:G-b"]);
+  // A member losing its lease aborts the whole runtime through the single onLost.
+  members[0]!.lease.onLost?.("taken over");
+  assert.deepEqual(lost, ["G-b: taken over"]);
+  await multi.release();
+  assert.deepEqual(events.slice(2), ["release:G-b", "release:G-a"]);
+});
+
+test("MultiLease releases already-held members when a later acquire fails (#487)", async () => {
+  const events: string[] = [];
+  const ok: Lease = {
+    acquire: async () => void events.push("acquire:ok"),
+    release: async () => void events.push("release:ok"),
+  };
+  const bad: Lease = {
+    acquire: async () => {
+      events.push("acquire:bad");
+      throw new LeaseHeldError({ pid: 1, host: "h", startedAt: 0, heartbeatAt: 0, token: "t" });
+    },
+    release: async () => void events.push("release:bad"),
+  };
+  const multi = new MultiLease([
+    { name: "a", lease: ok },
+    { name: "b", lease: bad },
+  ]);
+  await assert.rejects(multi.acquire(), LeaseHeldError);
+  assert.deepEqual(events, ["acquire:ok", "acquire:bad", "release:ok"]);
 });

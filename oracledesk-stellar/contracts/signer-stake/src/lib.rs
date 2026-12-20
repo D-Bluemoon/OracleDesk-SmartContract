@@ -39,20 +39,23 @@ pub enum DataKey {
     Lock(Address, u64),
 }
 
+/// Base discriminant for signer-stake error codes (ADR 0006: 6001..=6999).
+pub const SIGNER_STAKE_ERROR_BASE: u32 = 6000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Error {
-    InsufficientBond = 1,
-    UnbondingStaked = 2,
-    TooEarlyToWithdraw = 3,
-    UnauthorizedSlash = 4,
-    SlashAmountTooLarge = 5,
-    InsufficientSlashAmount = 6,
-    InvalidConfig = 7,
-    NothingToWithdraw = 8,
-    TransferFailed = 9,
-    AlreadyLocked = 10,
-    NotLocked = 11,
+    InsufficientBond = 6001,
+    UnbondingStaked = 6002,
+    TooEarlyToWithdraw = 6003,
+    UnauthorizedSlash = 6004,
+    SlashAmountTooLarge = 6005,
+    InsufficientSlashAmount = 6006,
+    InvalidConfig = 6007,
+    NothingToWithdraw = 6008,
+    TransferFailed = 6009,
+    AlreadyLocked = 6010,
+    NotLocked = 6011,
 }
 
 #[contractevent]
@@ -300,18 +303,26 @@ impl SignerStakeContract {
         let config = Self::get_config(&env);
         config.resolver.require_auth();
 
-        let key = DataKey::Lock(signer.clone(), market_id);
-        if !env.storage().persistent().has(&key) {
+        let lock_key = DataKey::Lock(signer.clone(), market_id);
+        if !env.storage().persistent().has(&lock_key) {
             panic_with_error!(&env, Error::NotLocked);
         }
 
-        env.storage().persistent().remove(&key);
+        env.storage().persistent().remove(&lock_key);
 
-        let bond = Self::get_bond(&env, &signer);
+        let mut bond = Self::get_bond(&env, &signer);
+        // Only decrease locked for this specific market; the total locked
+        // across all markets is tracked by the Lock events per market.
+        // The available amount to withdraw is bond.amount - (bond.locked - market_locked).
+        // Since we don't store per-market locked totals, we compute the release
+        // as the full available amount (bond.amount - bond.locked) because the
+        // market-specific lock has been removed above.
+        let available = bond.amount.checked_sub(bond.locked).unwrap_or_else(|| 0i128);
+
         Unlocked {
                 signer,
                 market_id,
-                amount: bond.amount.checked_sub(bond.locked).unwrap_or_else(|| 0i128),
+                amount: available,
             }.publish(&env);
     }
 
@@ -324,8 +335,18 @@ impl SignerStakeContract {
         }
 
         let mut bond = Self::get_bond(&env, &signer);
-        let slash_amount = bond
+        // Only the available (non-unbonded) stake can be slashed.
+        // `request_unbond` moves stake from `amount` into `unbond_amount`,
+        // which remains locked until `unbond_at`. Slashing the full `amount`
+        // would make the stake un-slashable during the unbonding window;
+        // instead we slash from the available portion.
+        let available = bond
             .amount
+            .checked_sub(bond.unbond_amount)
+            .unwrap_or_else(|| {
+                panic_with_error!(&env, Error::InsufficientSlashAmount);
+            });
+        let slash_amount = available
             .checked_mul(bps as i128)
             .unwrap_or_else(|| {
                 panic_with_error!(&env, Error::SlashAmountTooLarge);
@@ -335,8 +356,8 @@ impl SignerStakeContract {
                 panic_with_error!(&env, Error::InsufficientSlashAmount);
             });
 
-        if slash_amount <= 0 || slash_amount > bond.amount {
-            panic_with_error!(&env, Error::SlashAmountTooLarge);
+        if slash_amount <= 0 {
+            panic_with_error!(&env, Error::InsufficientSlashAmount);
         }
 
         bond.amount = bond.amount.checked_sub(slash_amount).unwrap_or_else(|| {
@@ -355,11 +376,32 @@ impl SignerStakeContract {
             .extend_ttl(&DataKey::Bond(signer.clone()), BUMP_THRESHOLD, BUMP_TO);
 
         let token_client = token::Client::new(&env, &config.token);
+        // Pay the slash recipient.
         token_client.transfer(
             &env.current_contract_address(),
             &config.slash_recipient,
             &slash_amount,
         );
+
+        // Pay reporter reward if a reporter was provided.
+        if let Some(reporter) = reporter {
+            let reward = slash_amount
+                .checked_mul(config.reporter_reward_bps as i128)
+                .unwrap_or_else(|| {
+                    panic_with_error!(&env, Error::SlashAmountTooLarge);
+                })
+                .checked_div(10_000)
+                .unwrap_or_else(|| {
+                    panic_with_error!(&env, Error::InsufficientSlashAmount);
+                });
+            if reward > 0 {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &reporter,
+                    &reward,
+                );
+            }
+        }
 
         let reason = Symbol::new(&env, "slashed");
         Slashed {

@@ -367,4 +367,12 @@ fn every_key_class_is_mapped() {
     assert_eq!(class_of(&DataKey::AvailabilityReporter(a)), Instance);
     assert_eq!(class_of(&DataKey::AvailabilityToggle(0)), Audit);
     assert_eq!(class_of(&DataKey::AvailabilityFlag(0)), Audit);
+    // #505 / #506 / #509 keys.
+    assert_eq!(class_of(&DataKey::MissedRevealLimit), Instance);
+    assert_eq!(class_of(&DataKey::CommitMissed(0)), Batch);
+    assert_eq!(class_of(&DataKey::CommitChained(0)), Batch);
+    assert_eq!(class_of(&DataKey::TraceRevealedLate(0)), Audit);
+    assert_eq!(class_of(&DataKey::AvailState(0)), Audit);
+    assert_eq!(class_of(&DataKey::AvailHistoryCount(0)), Audit);
+    assert_eq!(class_of(&DataKey::AvailHistory(0, 0)), Audit);
 }

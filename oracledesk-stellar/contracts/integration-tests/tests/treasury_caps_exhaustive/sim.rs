@@ -196,6 +196,10 @@ pub enum Op {
     /// Market `m` resolves YES, nobody redeems, its redemption window ends,
     /// an outsider finalizes it and then sweeps the treasury's closed markets.
     Finalize { m: usize },
+    /// `fund_data_spend` (#478): real collateral to the agent's data-budget
+    /// account. The per-agent window is set far above anything the search
+    /// reaches, so only the capital/reservation bounds apply.
+    DataSpend { amt: i128 },
 }
 
 impl Op {
@@ -210,6 +214,7 @@ impl Op {
             Op::Pause => "f.pause(true);".into(),
             Op::Unpause => "f.pause(false);".into(),
             Op::Finalize { m } => format!("f.finalize({m});"),
+            Op::DataSpend { amt } => format!("f.data_spend({});", fmt_u(amt)),
         }
     }
 }
@@ -283,6 +288,10 @@ pub struct Sim {
     pub initial_balance: i128,
     /// Σ observed returns (sell proceeds, redeems, claims).
     pub returns: i128,
+    /// Σ successful `fund_data_spend` amounts (#478); a pure outflow, so it
+    /// joins `spends` only in the I6 balance equation, never in the trade
+    /// window or per-market exposure accounting.
+    pub data_spent: i128,
     pub paused: bool,
     /// Observation after the most recent `apply`, reused by `key`.
     pub last: Option<Observed>,
@@ -387,6 +396,15 @@ impl Sim {
                 .instance()
                 .set(&DataKey::PricePolicy, &PERMISSIVE);
         });
+        // #478: an always-active data budget so `fund_data_spend` moves real
+        // collateral. `max_daily` is far above anything the search reaches,
+        // leaving capital/reservation as the only binding constraints.
+        let data_account = Address::generate(&env);
+        let tre_client = TreasuryClient::new(&env, &treasury);
+        tre_client.set_data_budget(&agent, &(1_000 * U), &data_account);
+        env.ledger().set_timestamp(T0 + DAY);
+        tre_client.execute_data_budget(&agent);
+        env.ledger().set_timestamp(T0);
         let initial_balance = TokenClient::new(&env, &token).balance(&treasury);
         Sim {
             env,
@@ -402,6 +420,7 @@ impl Sim {
             spends: Vec::new(),
             initial_balance,
             returns: 0,
+            data_spent: 0,
             paused: false,
             last: None,
         }
@@ -423,6 +442,7 @@ impl Sim {
             spends: Vec::new(),
             initial_balance: self.initial_balance,
             returns: self.returns,
+            data_spent: self.data_spent,
             paused: self.paused,
             last: None,
         }
@@ -540,6 +560,25 @@ impl Sim {
         }
     }
 
+    /// `fund_data_spend` returns `()`, so it cannot go through `invoke`
+    /// (which decodes `i128`); decode the raw `Val` instead.
+    fn invoke_data_spend(&self, amt: i128) -> Res {
+        let e = &self.env;
+        let args: SVec<Val> = soroban_sdk::vec![
+            e,
+            self.agent.into_val(e),
+            amt.into_val(e),
+            BytesN::from_array(e, &[0xD6; 32]).into_val(e),
+        ];
+        let sym = Symbol::new(e, "fund_data_spend");
+        match e.try_invoke_contract::<Val, soroban_sdk::Error>(&self.treasury, &sym, args) {
+            Ok(Ok(_)) => Res::Ok(0),
+            Ok(Err(_)) => Res::Trap,
+            Err(Ok(err)) => contract_code(err),
+            Err(Err(_)) => Res::Trap,
+        }
+    }
+
     /// Applies `op`; with `check` it also asserts the invariants.
     pub fn apply(&mut self, op: Op, check: bool) -> Result<Res, Violation> {
         // Clock and pause ops cannot fail, so they need no before-image.
@@ -600,6 +639,7 @@ impl Sim {
                 Res::Ok(0)
             }
             Op::Finalize { m } => Res::Ok(self.finalize_and_sweep(m, check)?),
+            Op::DataSpend { amt } => self.invoke_data_spend(amt),
         };
 
         // Bookkeeping from observed flows.
@@ -622,6 +662,7 @@ impl Sim {
                 }
                 Op::Sell { out, .. } => self.returns += out,
                 Op::Finalize { .. } => self.returns += v,
+                Op::DataSpend { amt } => self.data_spent += amt,
                 _ => {}
             }
         }
@@ -713,7 +754,7 @@ impl Sim {
 
     pub fn expected_balance(&self) -> i128 {
         let spent: i128 = self.spends.iter().map(|s| s.amount).sum();
-        self.initial_balance - spent + self.returns
+        self.initial_balance - spent - self.data_spent + self.returns
     }
 
     pub fn balance(&self) -> i128 {
@@ -761,6 +802,11 @@ impl Sim {
         self.step(if on { Op::Pause } else { Op::Unpause });
     }
 
+    #[allow(dead_code)] // part of the printed-counterexample API
+    pub fn data_spend(&mut self, amt: i128) {
+        self.step(Op::DataSpend { amt });
+    }
+
     /// I9 oracle: `Some(true)` when the op is within every *observable* cap
     /// and must therefore succeed. Reads only views and storage, never the
     /// window logic itself.
@@ -791,6 +837,7 @@ impl Sim {
                     && seed <= headroom
                     && seed <= bal,
             ),
+            Op::DataSpend { amt } => Some(!paused && amt <= bal),
             _ => None,
         }
     }
@@ -917,6 +964,24 @@ impl Sim {
                     );
                 }
             }
+            Op::DataSpend { amt } => {
+                if res.is_ok() {
+                    if delta != -amt {
+                        return v(
+                            "I6 accounting",
+                            format!("data spend {amt} moved treasury balance by {delta}"),
+                        );
+                    }
+                    if was_paused {
+                        return v("I5 pause", "fund_data_spend succeeded while paused".into());
+                    }
+                } else if was_paused && res != Res::Err(treasury::Error::Paused as u32) {
+                    return v(
+                        "I5 pause",
+                        format!("paused data spend failed with {res:?}, expected Paused"),
+                    );
+                }
+            }
             Op::Advance { .. } | Op::Pause | Op::Unpause | Op::Finalize { .. } => {}
         }
 
@@ -1005,7 +1070,7 @@ impl Sim {
 
         // I6: whole-run accounting from the operation parameters.
         let spent: i128 = self.spends.iter().map(|s| s.amount).sum();
-        let expected_bal = self.initial_balance - spent + self.returns;
+        let expected_bal = self.initial_balance - spent - self.data_spent + self.returns;
         if after.treasury_bal != expected_bal {
             return v(
                 "I6 accounting",
@@ -1097,6 +1162,9 @@ impl Sim {
             for &seed in seeds {
                 ops.push(Op::Create { seed });
             }
+        }
+        for &amt in amounts {
+            ops.push(Op::DataSpend { amt });
         }
         for &dt in advances {
             ops.push(Op::Advance { dt });

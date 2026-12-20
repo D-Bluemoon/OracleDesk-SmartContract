@@ -11,10 +11,20 @@
 //! * `agent_trace_count(a)` equals the reference model's count for agent `a`.
 //! * `batch_count()` equals the reference model's `next_batch_id`.
 //! * Merkle inclusion proofs for leaf 0 of every published batch verify correctly.
+//!
+//! #505 / #506 add commit / reveal / mark-missed / forgive / chained-publish
+//! ops, and after every op assert:
+//!
+//! * `agent_missed_reveal_count(a)` equals the model (a commit is never
+//!   counted twice; the model panics if it would be).
+//! * every commit's `revealed` flag matches the model.
+//! * `agent_chain_head(a).seq` equals the model, `AgentTrace(a, 1..=seq)` is
+//!   dense with consecutive `TraceLink`s, and every trace the model wrote as
+//!   chained has a `TraceLink`.
 
 use fpmm_fuzz::registry_model::RegistryModel;
 use libfuzzer_sys::fuzz_target;
-use reasoning_registry::{ReasoningRegistry, ReasoningRegistryClient, TraceAction};
+use reasoning_registry::{ReasoningRegistry, ReasoningRegistryClient, TraceAction, NO_MARKET};
 use soroban_sdk::{
     testutils::{Address as _, EnvTestConfig, Ledger as _},
     Address, Bytes, BytesN, Env, String,
@@ -54,11 +64,19 @@ impl<'a> Reader<'a> {
 enum Op {
     RegisterAgent { agent: u8 },
     RetireAgent { agent: u8 },
-    PublishTrace { agent: u8, market_id: u64 },
+    /// The market id is still parsed so existing corpus inputs keep their
+    /// layout, but the harness publishes `NO_MARKET` proposals only.
+    PublishTrace { agent: u8, _market_id: u64 },
     PublishBatch { agent: u8, leaf_count: u32 },
     CheckPageByMarket { market_id: u64 },
     CheckInclusion { batch_id: u64 },
     Advance { secs: u32 },
+    // #505 / #506
+    Commit { agent: u8, chained: bool },
+    Reveal { commit: u8, chained: bool },
+    MarkMissed { commit: u8 },
+    Forgive { agent: u8, count: u8 },
+    PublishChained { agent: u8 },
 }
 
 fn parse(data: &[u8]) -> std::vec::Vec<Op> {
@@ -67,7 +85,7 @@ fn parse(data: &[u8]) -> std::vec::Vec<Op> {
     let mut ops: std::vec::Vec<Op> = std::vec::Vec::new();
     for _ in 0..(count as usize).min(MAX_OPS) {
         let Some(tag) = r.u8() else { break };
-        let op = match tag % 7 {
+        let op = match tag % 12 {
             0 => {
                 let Some(agent) = r.u8() else { break };
                 Op::RegisterAgent { agent: agent % NUM_AGENTS }
@@ -78,7 +96,7 @@ fn parse(data: &[u8]) -> std::vec::Vec<Op> {
             }
             2 => {
                 let (Some(agent), Some(market_id)) = (r.u8(), r.u64()) else { break };
-                Op::PublishTrace { agent: agent % NUM_AGENTS, market_id: market_id % 8 }
+                Op::PublishTrace { agent: agent % NUM_AGENTS, _market_id: market_id % 8 }
             }
             3 => {
                 let (Some(agent), Some(leaf_count)) = (r.u8(), r.u32()) else { break };
@@ -95,9 +113,29 @@ fn parse(data: &[u8]) -> std::vec::Vec<Op> {
                 let Some(batch_id) = r.u64() else { break };
                 Op::CheckInclusion { batch_id }
             }
-            _ => {
+            6 => {
                 let Some(secs) = r.u32() else { break };
                 Op::Advance { secs }
+            }
+            7 => {
+                let Some(b) = r.u8() else { break };
+                Op::Commit { agent: b % NUM_AGENTS, chained: b & 0x80 != 0 }
+            }
+            8 => {
+                let Some(b) = r.u8() else { break };
+                Op::Reveal { commit: b & 0x7f, chained: b & 0x80 != 0 }
+            }
+            9 => {
+                let Some(b) = r.u8() else { break };
+                Op::MarkMissed { commit: b }
+            }
+            10 => {
+                let (Some(agent), Some(count)) = (r.u8(), r.u8()) else { break };
+                Op::Forgive { agent: agent % NUM_AGENTS, count: count % 4 }
+            }
+            _ => {
+                let Some(agent) = r.u8() else { break };
+                Op::PublishChained { agent: agent % NUM_AGENTS }
             }
         };
         ops.push(op);
@@ -113,10 +151,20 @@ struct Harness {
     model: RegistryModel,
     /// track_batch[batch_id] = (leaf_count, root)
     batches: std::vec::Vec<(u32, BytesN<32>)>,
+    /// Commit ids in creation order, with the preimage seed used for each.
+    commits: std::vec::Vec<(u64, u8)>,
 }
 
 fn make_hash(env: &Env, seed: u8) -> BytesN<32> {
     BytesN::from_array(env, &[seed; 32])
+}
+
+/// `sha256(COMMIT_DOMAIN_TAG || make_hash(seed) || make_hash(seed + 100))`.
+fn commitment(env: &Env, seed: u8) -> BytesN<32> {
+    let mut pre = Bytes::from_slice(env, reasoning_registry::COMMIT_DOMAIN_TAG);
+    pre.append(&make_hash(env, seed).into());
+    pre.append(&make_hash(env, seed.wrapping_add(100)).into());
+    env.crypto().sha256(&pre).into()
 }
 
 impl Harness {
@@ -150,6 +198,7 @@ impl Harness {
             agents,
             model: RegistryModel::default(),
             batches: std::vec::Vec::new(),
+            commits: std::vec::Vec::new(),
         }
     }
 
@@ -163,6 +212,7 @@ impl Harness {
                 let addr = self.agent(*agent).clone();
                 let ok = self.client.try_register_agent(&addr).is_ok();
                 let model_ok = self.model.register_agent(*agent as u64);
+                // The registry never re-registers a retired agent.
                 assert_eq!(ok, model_ok, "register_agent disagreement for agent {agent}");
             }
             Op::RetireAgent { agent } => {
@@ -170,26 +220,131 @@ impl Harness {
                 let _ = self.client.try_retire_agent(&addr);
                 self.model.retire_agent(*agent as u64);
             }
-            Op::PublishTrace { agent, market_id } => {
+            Op::PublishTrace { agent, .. } => {
+                // The harness has no market-core, so only `NO_MARKET`
+                // proposals validate; that keeps model and contract in step.
                 let addr = self.agent(*agent).clone();
                 let hash = make_hash(&self.env, *agent);
                 let cid = String::from_str(&self.env, "ipfs://fuzz");
-                // market_id u64::MAX is NO_MARKET in the registry
                 let result = self.client.try_publish_trace(
                     &addr,
-                    market_id,
-                    &TraceAction::Buy,
+                    &NO_MARKET,
+                    &TraceAction::ProposeMarket,
                     &hash,
                     &cid,
                 );
-                let model_id = self.model.publish_trace(*agent as u64, *market_id);
-                match (result.is_ok(), model_id.is_some()) {
-                    (true, true) | (false, false) => {}
-                    _ => {
-                        // Model says agent is registered but contract disagreed —
-                        // this can happen when market validation fails; don't panic.
-                    }
+                let model_id = self.model.publish_trace(*agent as u64, NO_MARKET);
+                assert_eq!(
+                    result.ok().and_then(|r| r.ok()),
+                    model_id,
+                    "publish_trace disagreement for agent {agent}"
+                );
+            }
+            Op::PublishChained { agent } => {
+                let addr = self.agent(*agent).clone();
+                let head = self.client.agent_chain_head(&addr);
+                let result = self.client.try_publish_chained_trace(
+                    &addr,
+                    &NO_MARKET,
+                    &TraceAction::ProposeMarket,
+                    &make_hash(&self.env, 200u8.wrapping_add(*agent)),
+                    &String::from_str(&self.env, "ipfs://fuzz-chain"),
+                    &(head.seq + 1),
+                    &head.head_hash,
+                );
+                let model_id = self.model.publish_chained(*agent as u64, NO_MARKET);
+                assert_eq!(
+                    result.ok().and_then(|r| r.ok()),
+                    model_id,
+                    "publish_chained_trace disagreement for agent {agent}"
+                );
+            }
+            Op::Commit { agent, chained } => {
+                let addr = self.agent(*agent).clone();
+                let seed = self.commits.len() as u8;
+                let commitment = commitment(&self.env, seed);
+                let result = if *chained {
+                    self.client.try_commit_chained_trace(
+                        &addr,
+                        &NO_MARKET,
+                        &TraceAction::ProposeMarket,
+                        &commitment,
+                        &0,
+                    )
+                } else {
+                    self.client.try_commit_trace(
+                        &addr,
+                        &NO_MARKET,
+                        &TraceAction::ProposeMarket,
+                        &commitment,
+                        &0,
+                    )
+                };
+                let now = self.env.ledger().timestamp();
+                let model_id = self.model.commit(*agent as u64, *chained, now);
+                let id = result.ok().and_then(|r| r.ok());
+                assert_eq!(id, model_id, "commit disagreement for agent {agent}");
+                if let Some(id) = id {
+                    self.commits.push((id, seed));
                 }
+            }
+            Op::Reveal { commit, chained } => {
+                let Some(&(commit_id, seed)) =
+                    self.commits.get(*commit as usize % self.commits.len().max(1))
+                else {
+                    return;
+                };
+                let owner = self.model.commits[&commit_id].agent_idx as u8;
+                let addr = self.agent(owner).clone();
+                let trace_hash = make_hash(&self.env, seed);
+                let salt = make_hash(&self.env, seed.wrapping_add(100));
+                let cid = String::from_str(&self.env, "ipfs://fuzz-reveal");
+                let result = if *chained {
+                    let head = self.client.agent_chain_head(&addr);
+                    self.client.try_reveal_chained_trace(
+                        &addr,
+                        &commit_id,
+                        &trace_hash,
+                        &salt,
+                        &cid,
+                        &(head.seq + 1),
+                        &head.head_hash,
+                    )
+                } else {
+                    self.client
+                        .try_reveal_trace(&addr, &commit_id, &trace_hash, &salt, &cid)
+                };
+                let now = self.env.ledger().timestamp();
+                let model_id = self.model.reveal(commit_id, *chained, now);
+                assert_eq!(
+                    result.ok().and_then(|r| r.ok()),
+                    model_id,
+                    "reveal disagreement for commit {commit_id}"
+                );
+            }
+            Op::MarkMissed { commit } => {
+                let Some(&(commit_id, _)) =
+                    self.commits.get(*commit as usize % self.commits.len().max(1))
+                else {
+                    return;
+                };
+                let result = self.client.try_mark_reveal_missed(&commit_id);
+                let now = self.env.ledger().timestamp();
+                let model_total = self.model.mark_missed(commit_id, now);
+                assert_eq!(
+                    result.ok().and_then(|r| r.ok()),
+                    model_total,
+                    "mark_reveal_missed disagreement for commit {commit_id}"
+                );
+            }
+            Op::Forgive { agent, count } => {
+                let addr = self.agent(*agent).clone();
+                let ok = self
+                    .client
+                    .try_forgive_missed_reveals(&addr, &(*count as u64))
+                    .is_ok();
+                let model_ok = self.model.forgive(*agent as u64, *count as u64);
+                assert_eq!(ok, model_ok, "forgive disagreement for agent {agent}");
             }
             Op::PublishBatch { agent, leaf_count } => {
                 let addr = self.agent(*agent).clone();
@@ -265,6 +420,43 @@ impl Harness {
             self.model.batch_count(),
             "batch_count mismatch"
         );
+        for idx in 0..NUM_AGENTS {
+            let addr = self.agent(idx);
+            let agent = idx as u64;
+            assert_eq!(
+                self.client.agent_missed_reveal_count(addr),
+                self.model.missed_count(agent),
+                "missed-reveal count mismatch for agent {idx}"
+            );
+            // The chain is dense and linked from genesis to the head.
+            let head = self.client.agent_chain_head(addr);
+            assert_eq!(head.seq, self.model.head(agent), "chain head mismatch for agent {idx}");
+            let mut prev = BytesN::from_array(&self.env, &[0u8; 32]);
+            for seq in 1..=head.seq {
+                let id = self
+                    .client
+                    .try_agent_chain_trace_at(addr, &seq)
+                    .expect("dense chain")
+                    .expect("dense chain");
+                let link = self.client.get_trace_link(&id).expect("chained trace has a link");
+                assert_eq!(link.seq, seq);
+                assert_eq!(link.prev_trace_hash, prev, "chain link broken at seq {seq}");
+                prev = self.client.get_trace(&id).trace_hash;
+            }
+            assert_eq!(prev, head.head_hash);
+        }
+        for t in &self.model.traces {
+            assert_eq!(
+                self.client.get_trace_link(&t.id).is_some(),
+                t.chained,
+                "TraceLink presence mismatch for trace {}",
+                t.id
+            );
+        }
+        for (id, c) in &self.model.commits {
+            let on_chain = self.client.get_trace_commit(id).expect("commit stored");
+            assert_eq!(on_chain.revealed, c.revealed, "revealed mismatch for commit {id}");
+        }
     }
 }
 
@@ -302,6 +494,29 @@ mod tests {
         // PublishTrace { agent: 0, market_id: u64::MAX (NO_MARKET) }
         data.push(2); data.push(0);
         data.extend_from_slice(&u64::MAX.to_le_bytes());
+        run(&data);
+    }
+
+    #[test]
+    fn commit_reveal_mark_forgive_sequence() {
+        let mut data = std::vec![0u8];
+        let mut push = |bytes: &[u8]| data.extend_from_slice(bytes);
+        push(&[0, 0]); // RegisterAgent 0
+        push(&[7, 0]); // Commit, unchained
+        push(&[7, 0x80]); // Commit, chained
+        push(&[11, 0]); // PublishChained
+        push(&[8, 0]); // Reveal commit 0 unchained: refused (agent now chains)
+        push(&[8, 0x81]); // Reveal commit 1 chained
+        push(&[9, 0]); // MarkMissed commit 0: window still open
+        push(&[6]);
+        push(&99_999u32.to_le_bytes()); // Advance past the deadline
+        push(&[9, 0]); // MarkMissed commit 0: counted
+        push(&[9, 0]); // MarkMissed commit 0 again: refused
+        push(&[8, 0x80]); // Late chained reveal of commit 0: not re-counted
+        push(&[7, 0]); // Commit
+        push(&[10, 0, 0]); // Forgive to 0
+        push(&[10, 0, 3]); // Forgive upward: refused
+        data[0] = 14;
         run(&data);
     }
 }

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { runAgentd } from "../bin/agentd.js";
-import { KillSwitch } from "./kill-switch.js";
+import { KillSwitch, type KillReason } from "./kill-switch.js";
 import { memoryLogger } from "./log.js";
 import { MemoryStateStore } from "./state.js";
 
@@ -66,6 +66,58 @@ test("a tripped marker refuses to start and never acquires the lease", async () 
     assert.equal(code, 3);
     assert.equal(runs, 0);
     assert.equal(acquires, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("external source: transient reasons refuse sends without persisting, permanent ones trip (#487)", async () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, "KILLED");
+    const state = new MemoryStateStore();
+    const log = memoryLogger();
+    let ext: KillReason | undefined = { code: "external", detail: "timed backend pause", at: 1, transient: true };
+    const ks = new KillSwitch({ state, file, log, external: { check: async () => ext } });
+
+    const transient = await ks.check();
+    assert.equal(transient?.code, "external");
+    assert.equal(transient?.transient, true);
+    assert.equal(ks.tripped(), undefined, "transient reasons leave no marker");
+    assert.equal(existsSync(file), false);
+
+    ext = { code: "external", detail: "backend paused ALL", at: 2 };
+    const permanent = await ks.check();
+    assert.equal(permanent?.code, "external");
+    assert.equal(ks.tripped()?.detail, "backend paused ALL", "permanent external pauses persist like operator kills");
+    assert.ok(existsSync(file));
+
+    // A fresh switch sees the persisted external reason without the source.
+    const restarted = new KillSwitch({ state: new MemoryStateStore(), file, log });
+    assert.equal(restarted.tripped()?.code, "external");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rearm refuses while the external source still reports a pause (#487)", async () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, "KILLED");
+    const log = memoryLogger();
+    let paused = true;
+    const ks = new KillSwitch({
+      state: new MemoryStateStore(),
+      file,
+      log,
+      external: {
+        check: async () =>
+          paused ? { code: "external" as const, detail: "backend paused TRADER", at: 1 } : undefined,
+      },
+    });
+    await assert.rejects(ks.rearm("alice"), /still paused/);
+    paused = false;
+    await ks.rearm("alice");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

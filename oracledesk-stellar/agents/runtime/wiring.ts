@@ -26,7 +26,7 @@ import { BondBudget } from "../core/bond-budget.js";
 import { DEFAULT_POLICY } from "../core/dispute-policy.js";
 import { EvidenceTraceSource, ManualSource, PriceRuleSource, parsePriceQuestion, type OutcomeSource } from "../core/outcomes/index.js";
 import { ConfigError, assertNever, intEnv, parseAgentMode, type AgentMode } from "./config.js";
-import { FileLease, NoLease, type Lease } from "./lease.js";
+import { FileLease, NoLease, leaseName, type Lease } from "./lease.js";
 import { PostgresLease } from "./lease-pg.js";
 import type { RuntimeOptions } from "./runtime.js";
 import { FileStateStore, MemoryStateStore, type StateStore } from "./state.js";
@@ -55,10 +55,13 @@ export const demoSignalSource: SignalSource = {
   },
 };
 
-/** The adapter for a validated config. Only live mode is handed the secret. */
+/** The adapter for a validated config. Only live mode is handed the secret.
+ * `requireSubmitScope` (#479) is set by agentd: its adapters may only send
+ * inside a `Runtime.submit` scope. One-shot CLIs leave it off. */
 export function buildAdapter(
   cfg: AgentConfig,
   sendGuard?: { check?: () => void | Promise<void> },
+  opts?: { requireSubmitScope?: boolean },
 ): StellarAdapter {
   const common = {
     networkPassphrase: cfg.networkPassphrase,
@@ -66,6 +69,7 @@ export function buildAdapter(
     agentAddress: cfg.agentAddress,
     deployments: cfg.deployments,
     beforeSend: () => sendGuard?.check?.(),
+    requireSubmitScope: opts?.requireSubmitScope,
   };
   switch (cfg.mode) {
     case "live":
@@ -95,8 +99,9 @@ export function buildReporterAdapter(
   cfg: AgentConfig,
   env: NodeJS.ProcessEnv,
   sendGuard?: { check?: () => void | Promise<void> },
+  opts?: { requireSubmitScope?: boolean },
 ): StellarAdapter {
-  if (cfg.mode !== "live") return buildAdapter(cfg, sendGuard);
+  if (cfg.mode !== "live") return buildAdapter(cfg, sendGuard, opts);
   const secret = env.AVAIL_REPORTER_SECRET;
   if (!secret) throw new ConfigError("the availability task needs AVAIL_REPORTER_SECRET=S... in live mode");
   let reporter: string;
@@ -109,7 +114,7 @@ export function buildReporterAdapter(
   if ([agent, maker, trader].includes(reporter)) {
     throw new ConfigError("AVAIL_REPORTER_SECRET must be distinct from the treasury agent keys");
   }
-  return buildAdapter({ ...cfg, mode: "live", agentSecret: secret, agentAddress: reporter }, sendGuard);
+  return buildAdapter({ ...cfg, mode: "live", agentSecret: secret, agentAddress: reporter }, sendGuard, opts);
 }
 
 function stateReader(rpcUrl: string, deployments: Deployments) {
@@ -327,15 +332,24 @@ export function traderRiskCheck(
  * a dedicated key (TRACE_SIGNING_SECRET) or a remote signer, never the
  * transaction key. Absent `traceChain` (older test tunables) means legacy.
  */
-export function traceChainFor(t: Pick<Tunables, "traceChain"> | Partial<Pick<Tunables, "traceChain">>): TraceChainConfig {
+export function traceChainFor(t: Pick<Tunables, "traceChain" | "tracePublish"> | Partial<Pick<Tunables, "traceChain" | "tracePublish">>): TraceChainConfig {
   const c = t.traceChain;
-  if (!c) return { mode: "legacy" };
+  // #482: per-trace isolation knobs ride along on the chain config so every
+  // publishing task shares them.
+  const publish = t.tracePublish
+    ? {
+        maxAttempts: t.tracePublish.maxAttempts,
+        backoffBaseMs: t.tracePublish.backoffBaseMs,
+        backoffMaxMs: t.tracePublish.backoffMaxMs,
+      }
+    : undefined;
+  if (!c) return { mode: "legacy", ...(publish ? { publish } : {}) };
   const signer = c.signingSecret
     ? localTraceSigner(c.signingSecret)
     : c.signerUrl && c.signerPubkey
       ? remoteTraceSigner({ url: c.signerUrl, publicKey: c.signerPubkey })
       : undefined;
-  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch };
+  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch, ...(publish ? { publish } : {}) };
 }
 
 export function makerDeps(t: Tunables, adapter: StellarAdapter, deployments: Deployments, store?: TraceStore): MakerDeps {
@@ -473,24 +487,35 @@ export async function createStateStore(mode: AgentMode, env: NodeJS.ProcessEnv, 
   return new FileStateStore(statePath(env), { scope, debounceMs: intEnv(env, "STATE_FLUSH_DEBOUNCE_MS", 250) }).load();
 }
 
-/** `AGENT_LEASE=none` disables the lease (only when exclusivity is guaranteed elsewhere). */
-export function createLease(env: NodeJS.ProcessEnv): Lease {
+/**
+ * `AGENT_LEASE=none` disables the lease (only when exclusivity is guaranteed
+ * elsewhere). With `agentAddress` (#487) the lease is keyed by the treasury
+ * agent: `treasury-agent:<address>` for Postgres, `agent-<address>.lock` for
+ * the file lease, so two agentd processes sharing a source account but acting
+ * as different agents still exclude each other per address.
+ */
+export function createLease(env: NodeJS.ProcessEnv, agentAddress?: string): Lease {
   if (env.AGENT_LEASE === "none") return new NoLease();
+  const name = agentAddress ? leaseName(agentAddress) : undefined;
   if (env.AGENT_LEASE === "pg") {
     if (!env.AGENT_LEASE_PG_URL) throw new Error("AGENT_LEASE_PG_URL is required when AGENT_LEASE=pg");
     return new PostgresLease({
       connectionString: env.AGENT_LEASE_PG_URL,
       ttlMs: intEnv(env, "LEASE_TTL_MS", 60_000, 1),
       heartbeatMs: intEnv(env, "LEASE_HEARTBEAT_MS", 10_000, 1),
+      ...(name ? { name } : {}),
     });
   }
   if (env.AGENT_LEASE !== undefined && env.AGENT_LEASE !== "file") {
     throw new Error(`AGENT_LEASE must be one of none, file, pg; got ${env.AGENT_LEASE}`);
   }
-  return new FileLease(env.AGENT_LEASE_PATH || join(dirname(statePath(env)), "agent.lock"), {
-    ttlMs: intEnv(env, "LEASE_TTL_MS", 60_000, 1),
-    heartbeatMs: intEnv(env, "LEASE_HEARTBEAT_MS", 10_000, 1),
-  });
+  return new FileLease(
+    env.AGENT_LEASE_PATH || join(dirname(statePath(env)), agentAddress ? `agent-${agentAddress}.lock` : "agent.lock"),
+    {
+      ttlMs: intEnv(env, "LEASE_TTL_MS", 60_000, 1),
+      heartbeatMs: intEnv(env, "LEASE_HEARTBEAT_MS", 10_000, 1),
+    },
+  );
 }
 
 export function runtimeOptions(env: NodeJS.ProcessEnv): Omit<RuntimeOptions, "tasks" | "state" | "lease"> {

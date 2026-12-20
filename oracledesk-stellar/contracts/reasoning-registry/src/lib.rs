@@ -98,6 +98,15 @@ pub const MAX_PAGE_SIZE: u32 = 25;
 pub const AVAILABILITY_REASON: &str = "unavail";
 /// Minimum interval between two availability toggles for the same trace.
 pub const AVAIL_MIN_TOGGLE_SECS: u64 = 24 * 3_600;
+/// #509: the admin flag history is a ring of this many slots, indexed by a
+/// monotonic sequence number (`FlagHistoryCount`), so admin moderation can
+/// never run out of room.
+pub const FLAG_HISTORY_SLOTS: u32 = 16;
+/// #509: availability toggles keep their own, smaller ring, so a reporter can
+/// never consume the admin history.
+pub const AVAIL_HISTORY_SLOTS: u32 = 8;
+/// #505: missed reveals that trigger the penalty when no limit was set.
+pub const DEFAULT_MISSED_REVEAL_LIMIT: u32 = 3;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,6 +191,16 @@ pub enum SignatureVerdict {
     WrongAgent,
     Valid,
     KeyCompromised(u64),
+}
+
+/// #509: the retained window of a trace's admin flag history. Sequence
+/// numbers are absolute; `[oldest_seq, next_seq)` is what `trace_flags` can
+/// still return.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FlagWindow {
+    pub oldest_seq: u32,
+    pub next_seq: u32,
 }
 
 #[contractevent]
@@ -399,6 +418,23 @@ pub enum DataKey {
     /// Marks a flag as reporter-owned so `clear_unavailable` cannot touch an
     /// admin flag that happens to use the same reason.
     AvailabilityFlag(u64),
+    // ── #509 separate availability state and history (appended) ─────────────
+    /// Reporter-owned availability state; never shares a key with the admin flag.
+    AvailState(u64),
+    /// Monotonic count of availability toggles; slot = count % AVAIL_HISTORY_SLOTS.
+    AvailHistoryCount(u64),
+    /// Availability history ring entry `(trace_id, slot)`.
+    AvailHistory(u64, u32),
+    // ── #505 missed-reveal penalty (appended) ───────────────────────────────
+    /// Missed-reveal penalty: set once a commit's missed deadline has been counted.
+    CommitMissed(u64),
+    /// Missed-reveal penalty: side flag for a trace revealed after its commit's deadline.
+    TraceRevealedLate(u64),
+    /// Missed-reveal penalty: instance; missed reveals that trigger the penalty (0 = off).
+    MissedRevealLimit,
+    // ── #506 commit-reveal chaining (appended) ───────────────────────────────
+    /// Commit-reveal chaining: the commit was made through `commit_chained_trace`.
+    CommitChained(u64),
 }
 
 /// Which secondary index `extend_index` walks (#329).
@@ -442,6 +478,11 @@ pub struct PendingAdmin {
 
 /// Default reveal deadline: 24 hours after commit.
 pub const DEFAULT_REVEAL_DEADLINE_SECS: u64 = 86_400;
+/// #505: longest reveal window `commit_trace` accepts. A commit is stored
+/// with the long-lived target (`ttl::LONG_LIVED_SECS`, 365 days) and never
+/// re-bumped; capping the window at half of that leaves at least half a year
+/// after the deadline in which anyone can call `mark_reveal_missed`.
+pub const MAX_REVEAL_DEADLINE_SECS: u64 = ttl::LONG_LIVED_SECS / 2;
 
 /// A pending trace commitment stored before the reveal.
 #[contracttype]
@@ -487,6 +528,24 @@ pub struct RevealDeadlineMissed {
     #[topic]
     pub agent: Address,
     pub missed_total: u64,
+}
+
+/// #505: the admin lowered an agent's missed-reveal count.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissedRevealsForgiven {
+    #[topic]
+    pub agent: Address,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// #505: the admin changed the missed-reveal penalty limit (0 = off).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissedRevealLimitSet {
+    pub from: u32,
+    pub to: u32,
 }
 
 #[contracterror]
@@ -581,6 +640,23 @@ pub enum Error {
     NotAvailabilityFlag = 3058,
     /// The same trace was toggled again before `AVAIL_MIN_TOGGLE_SECS` elapsed (#325).
     AvailabilityToggleTooSoon = 3059,
+    // 3060 is reserved for #502 (`consume_trace_for`).
+    // ── #504 consumption preconditions ────────────────────────────────────
+    /// The trace was published at or after its agent's revocation `effective_from`.
+    TraceAgentRevoked = 3061,
+    /// The trace's signing key was reported compromised at or before `published_at`.
+    TraceKeyCompromised = 3062,
+    // ── #505 missed-reveal penalty ─────────────────────────────────────────
+    /// The agent's missed reveals reached `missed_reveal_limit` (> 0): it may
+    /// not open commits and its traces cannot back actions until forgiven.
+    RevealPenaltyActive = 3063,
+    /// The trace was revealed after its commit's deadline and can never back
+    /// an action.
+    TraceRevealedLate = 3064,
+    /// `mark_reveal_missed` before the commit's `reveal_deadline` has passed.
+    RevealWindowOpen = 3065,
+    /// `mark_reveal_missed` on a commit whose missed deadline was already counted.
+    AlreadyMarkedMissed = 3066,
 }
 
 #[contractevent]
@@ -667,6 +743,57 @@ pub struct BatchPublished {
     pub leaf_count: u32,
     pub manifest_cid: String,
     pub published_at: u64,
+}
+
+/// One reason a trace is not (fully) valid evidence (#504). A private Rust
+/// enum, not a `contracttype`, so the contract spec does not change.
+/// Variants are produced by `evaluate_trace` in precedence order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TraceProblem {
+    /// Active admin flag (any reason, including an admin `unavail`).
+    Flagged(Symbol),
+    /// Active reporter-owned availability flag: bytes unreachable, not bad.
+    Unavailable(Symbol),
+    /// Agent record missing (archived or never registered): fail closed.
+    AgentMissing,
+    /// Published at or after the agent's revocation `effective_from`.
+    AgentRevoked(u64),
+    /// Signed by a key compromised at or before `published_at`.
+    KeyCompromised(u64),
+    /// The agent is not `Active` now (retired, or revoked after publication).
+    AgentInactive,
+    /// #505: revealed after its commit's deadline.
+    RevealedLate,
+    /// #505: the agent's missed reveals reached the limit.
+    RevealPenalty,
+    /// #322: Buy/Sell published after close, inside the grace window.
+    Late,
+}
+
+/// Which caller evaluates a trace: each reports a different subset of
+/// `TraceProblem`, from the same evaluation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TraceUse {
+    /// `trace_verdict`: everything it reported before #504, nothing new.
+    Verdict,
+    /// `consume_trace` (and #502's `consume_trace_for`): blocking problems only.
+    Consume,
+}
+
+impl TraceProblem {
+    fn reported_for(&self, usage: TraceUse) -> bool {
+        match usage {
+            TraceUse::Verdict => matches!(
+                self,
+                TraceProblem::Flagged(_)
+                    | TraceProblem::Unavailable(_)
+                    | TraceProblem::AgentRevoked(_)
+                    | TraceProblem::KeyCompromised(_)
+                    | TraceProblem::Late
+            ),
+            TraceUse::Consume => !matches!(self, TraceProblem::Unavailable(_) | TraceProblem::Late),
+        }
+    }
 }
 
 #[contract]
@@ -870,11 +997,7 @@ impl ReasoningRegistry {
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
-        let head = Self::read_head(&env, &agent);
-        if expected_seq != head.seq + 1 || prev_trace_hash != head.head_hash {
-            return Err(Error::ChainHeadMismatch);
-        }
-
+        Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
         let (id, target) = Self::write_trace(
             &env,
             agent.clone(),
@@ -883,41 +1006,15 @@ impl ReasoningRegistry {
             trace_hash.clone(),
             ipfs_cid,
         )?;
-
-        let link_key = DataKey::TraceLink(id);
-        Self::put_class(
+        Self::advance_chain(
             &env,
-            &link_key,
-            &ChainLink {
-                seq: expected_seq,
-                prev_trace_hash: prev_trace_hash.clone(),
-            },
+            &agent,
+            id,
             target,
-        );
-        Self::put_class(
-            &env,
-            &DataKey::AgentTrace(agent.clone(), expected_seq),
-            &id,
-            target,
-        );
-        Self::put(
-            &env,
-            &DataKey::AgentHead(agent.clone()),
-            &ChainHead {
-                seq: expected_seq,
-                head_hash: trace_hash.clone(),
-                head_trace_id: Some(id),
-            },
-        );
-
-        TraceChained {
-            agent,
-            seq: expected_seq,
-            trace_id: id,
+            expected_seq,
             prev_trace_hash,
             trace_hash,
-        }
-        .publish(&env);
+        );
         Ok(id)
     }
 
@@ -1044,6 +1141,12 @@ impl ReasoningRegistry {
     /// Marks a trace as having backed an action, exactly once (#50). Only an
     /// allow-listed consumer contract can call it; the treasury passes its own
     /// address, which satisfies `require_auth` as the direct invoker.
+    ///
+    /// #504: the trace must still be valid evidence (`check_consumable`):
+    /// not admin-flagged, its agent active and not revoked at or before
+    /// publication, its signing key not compromised, and (#505) not revealed
+    /// late nor from a penalised agent. Validity is checked before replay, so
+    /// a flagged trace that was also consumed reports `TraceFlagged`.
     pub fn consume_trace(env: Env, consumer: Address, trace_id: u64) -> Result<Trace, Error> {
         consumer.require_auth();
         if !env
@@ -1054,6 +1157,7 @@ impl ReasoningRegistry {
             return Err(Error::Unauthorized);
         }
         let trace = Self::get_trace(env.clone(), trace_id)?;
+        Self::check_consumable(&env, trace_id, &trace)?;
         let key = DataKey::Consumed(trace_id);
         if env.storage().persistent().has(&key) {
             return Err(Error::TraceAlreadyConsumed);
@@ -1090,25 +1194,12 @@ impl ReasoningRegistry {
             .ok_or(Error::TraceNotFound)
     }
 
+    /// Admin moderation flag. Never fails on history size (#509): the admin
+    /// history is a ring of `FLAG_HISTORY_SLOTS` entries.
     pub fn flag_trace(env: Env, trace_id: u64, reason: Symbol) -> Result<(), Error> {
         Self::require_admin(&env)?;
         ttl::bump_instance(&env);
-        let trace = Self::get_trace(env.clone(), trace_id)?;
-        let target = Self::market_target(&env, trace.market_id);
-        let count_key = DataKey::FlagHistoryCount(trace_id);
-        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        if count >= 16 {
-            return Err(Error::FlagHistoryFull);
-        }
-        let now = env.ledger().timestamp();
-        let flag = TraceFlag {
-            reason: reason.clone(),
-            flagged_at: now,
-            active: true,
-        };
-        Self::put_class(&env, &DataKey::Flag(trace_id), &flag, target);
-        Self::put_class(&env, &DataKey::FlagHistory(trace_id, count), &flag, target);
-        Self::put_class(&env, &count_key, &(count + 1), target);
+        Self::write_admin_flag(&env, trace_id, reason.clone(), true)?;
         TraceFlagged { trace_id, reason }.publish(&env);
         Ok(())
     }
@@ -1116,22 +1207,7 @@ impl ReasoningRegistry {
     pub fn unflag_trace(env: Env, trace_id: u64, reason: Symbol) -> Result<(), Error> {
         Self::require_admin(&env)?;
         ttl::bump_instance(&env);
-        let trace = Self::get_trace(env.clone(), trace_id)?;
-        let target = Self::market_target(&env, trace.market_id);
-        let count_key = DataKey::FlagHistoryCount(trace_id);
-        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        if count >= 16 {
-            return Err(Error::FlagHistoryFull);
-        }
-        let now = env.ledger().timestamp();
-        let flag = TraceFlag {
-            reason: reason.clone(),
-            flagged_at: now,
-            active: false,
-        };
-        Self::put_class(&env, &DataKey::Flag(trace_id), &flag, target);
-        Self::put_class(&env, &DataKey::FlagHistory(trace_id, count), &flag, target);
-        Self::put_class(&env, &count_key, &(count + 1), target);
+        Self::write_admin_flag(&env, trace_id, reason.clone(), false)?;
         TraceUnflagged { trace_id, reason }.publish(&env);
         Ok(())
     }
@@ -1179,11 +1255,7 @@ impl ReasoningRegistry {
 
     /// Clears only a flag this reporter previously raised. Admin flags are
     /// never removable through this entrypoint, even with reason `unavail`.
-    pub fn clear_unavailable(
-        env: Env,
-        reporter: Address,
-        trace_id: u64,
-    ) -> Result<(), Error> {
+    pub fn clear_unavailable(env: Env, reporter: Address, trace_id: u64) -> Result<(), Error> {
         reporter.require_auth();
         Self::require_availability_reporter(&env, &reporter)?;
         let owner: Address = env
@@ -1194,36 +1266,42 @@ impl ReasoningRegistry {
         if owner != reporter {
             return Err(Error::NotAvailabilityFlag);
         }
-        let flag: TraceFlag = env
+        // #509: availability lives in `AvailState`. A pre-upgrade reporter flag
+        // was stored in the shared `Flag`; it stays clearable by its owner
+        // (`set_availability_flag` migrates it).
+        let flag = match env
             .storage()
             .persistent()
-            .get(&DataKey::Flag(trace_id))
-            .ok_or(Error::NotAvailabilityFlag)?;
+            .get::<_, TraceFlag>(&DataKey::AvailState(trace_id))
+        {
+            Some(f) => f,
+            None => Self::legacy_avail_flag(&env, trace_id).ok_or(Error::NotAvailabilityFlag)?,
+        };
         if !flag.active || flag.reason != Symbol::new(&env, AVAILABILITY_REASON) {
             return Err(Error::NotAvailabilityFlag);
         }
         Self::set_availability_flag(&env, trace_id, &reporter, false, flag.reason)
     }
 
+    /// Pages the admin flag history (#509). `start` is an absolute sequence
+    /// number; it is clamped up to `trace_flag_window().oldest_seq`, because
+    /// older entries were overwritten in the `FLAG_HISTORY_SLOTS` ring, and
+    /// up to `limit` retained entries from there are returned.
     pub fn trace_flags(
         env: Env,
         trace_id: u64,
         start: u32,
         limit: u32,
     ) -> Result<Vec<TraceFlag>, Error> {
-        Self::get_trace(env.clone(), trace_id)?;
-        let count: u32 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FlagHistoryCount(trace_id))
-            .unwrap_or(0);
+        let window = Self::trace_flag_window(env.clone(), trace_id)?;
         let mut list = Vec::new(&env);
-        let end = (start + limit).min(count);
-        for i in start..end {
+        let from = start.max(window.oldest_seq);
+        let end = from.saturating_add(limit).min(window.next_seq);
+        for seq in from..end {
             if let Some(flag) = env
                 .storage()
                 .persistent()
-                .get::<_, TraceFlag>(&DataKey::FlagHistory(trace_id, i))
+                .get::<_, TraceFlag>(&DataKey::FlagHistory(trace_id, seq % FLAG_HISTORY_SLOTS))
             {
                 list.push_back(flag);
             }
@@ -1231,8 +1309,67 @@ impl ReasoningRegistry {
         Ok(list)
     }
 
+    /// Retained admin flag history window `[oldest_seq, next_seq)` (#509).
+    pub fn trace_flag_window(env: Env, trace_id: u64) -> Result<FlagWindow, Error> {
+        Self::get_trace(env.clone(), trace_id)?;
+        let next_seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::FlagHistoryCount(trace_id))
+            .unwrap_or(0);
+        Ok(FlagWindow {
+            oldest_seq: next_seq.saturating_sub(FLAG_HISTORY_SLOTS),
+            next_seq,
+        })
+    }
+
+    /// The at most `AVAIL_HISTORY_SLOTS` retained availability toggles,
+    /// oldest first (#509).
+    pub fn trace_availability_flags(env: Env, trace_id: u64) -> Result<Vec<TraceFlag>, Error> {
+        Self::get_trace(env.clone(), trace_id)?;
+        let next: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AvailHistoryCount(trace_id))
+            .unwrap_or(0);
+        let mut list = Vec::new(&env);
+        for seq in next.saturating_sub(AVAIL_HISTORY_SLOTS)..next {
+            if let Some(flag) = env
+                .storage()
+                .persistent()
+                .get::<_, TraceFlag>(&DataKey::AvailHistory(trace_id, seq % AVAIL_HISTORY_SLOTS))
+            {
+                list.push_back(flag);
+            }
+        }
+        Ok(list)
+    }
+
+    /// The flag that currently applies (#509): an active admin flag, else an
+    /// active availability flag, else the last (inactive) admin flag, else
+    /// the last availability state.
     pub fn get_trace_flag(env: Env, trace_id: u64) -> Option<TraceFlag> {
-        env.storage().persistent().get(&DataKey::Flag(trace_id))
+        let persistent = env.storage().persistent();
+        let admin = persistent.get::<_, TraceFlag>(&DataKey::Flag(trace_id));
+        if let Some(f) = &admin {
+            if f.active {
+                return admin;
+            }
+        }
+        let avail = persistent.get::<_, TraceFlag>(&DataKey::AvailState(trace_id));
+        if let Some(f) = &avail {
+            if f.active {
+                return avail;
+            }
+        }
+        admin.or(avail)
+    }
+
+    /// Reporter-owned availability state of a trace, if any (#509).
+    pub fn get_availability_flag(env: Env, trace_id: u64) -> Option<TraceFlag> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AvailState(trace_id))
     }
 
     pub fn trace_verdict(
@@ -1244,47 +1381,21 @@ impl ReasoningRegistry {
         if trace.trace_hash != received_hash {
             return Ok(TraceVerdict::HashMismatch);
         }
-        if let Some(flag) = env
-            .storage()
-            .persistent()
-            .get::<_, TraceFlag>(&DataKey::Flag(trace_id))
-        {
-            if flag.active {
-                return Ok(TraceVerdict::Flagged(flag.reason));
-            }
-        }
-        if let Some(record) = Self::load_agent(&env, &trace.agent) {
-            if let AgentStatus::Revoked(effective_from, _) = record.status {
-                if trace.published_at >= effective_from {
-                    return Ok(TraceVerdict::AgentRevokedAfter(effective_from));
+        // #504: shares `evaluate_trace` with the consume path, so the two
+        // cannot drift. Precedence: admin flag > availability flag >
+        // AgentRevokedAfter > KeyCompromised > Late > Valid.
+        Ok(
+            match Self::evaluate_trace(&env, trace_id, &trace, TraceUse::Verdict) {
+                Some(TraceProblem::Flagged(reason)) | Some(TraceProblem::Unavailable(reason)) => {
+                    TraceVerdict::Flagged(reason)
                 }
-            }
-        }
-        // #299: check per-key revocation. Precedence: AgentRevokedAfter >
-        // KeyCompromised > Valid.
-        if let Some((signing_key, _)) = env
-            .storage()
-            .persistent()
-            .get::<_, (BytesN<32>, BytesN<64>)>(&DataKey::TraceSignature(trace_id))
-        {
-            if let Some(revocation) = env
-                .storage()
-                .persistent()
-                .get::<_, KeyRevocation>(&DataKey::KeyRevocation(signing_key))
-            {
-                if trace.published_at >= revocation.compromised_since {
-                    return Ok(TraceVerdict::KeyCompromised(revocation.compromised_since));
-                }
-            }
-        }
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::TraceLate(trace_id))
-        {
-            return Ok(TraceVerdict::Late);
-        }
-        Ok(TraceVerdict::Valid)
+                Some(TraceProblem::AgentRevoked(at)) => TraceVerdict::AgentRevokedAfter(at),
+                Some(TraceProblem::KeyCompromised(since)) => TraceVerdict::KeyCompromised(since),
+                Some(TraceProblem::Late) => TraceVerdict::Late,
+                // Consume-only problems are never reported by the verdict.
+                Some(_) | None => TraceVerdict::Valid,
+            },
+        )
     }
 
     pub fn verify_trace(env: Env, trace_id: u64, received_hash: BytesN<32>) -> Result<bool, Error> {
@@ -1530,6 +1641,8 @@ impl ReasoningRegistry {
         }
     }
 
+    /// Writes the reporter-owned availability state (#509). Never touches the
+    /// admin `Flag` or its history: toggles go to their own ring.
     fn set_availability_flag(
         env: &Env,
         trace_id: u64,
@@ -1548,20 +1661,28 @@ impl ReasoningRegistry {
                 return Err(Error::AvailabilityToggleTooSoon);
             }
         }
-        let count_key = DataKey::FlagHistoryCount(trace_id);
-        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        if count >= 16 {
-            return Err(Error::FlagHistoryFull);
-        }
+        let trace = Self::get_trace(env.clone(), trace_id)?;
+        let target = Self::market_target(env, trace.market_id);
         let flag = TraceFlag {
             reason: reason.clone(),
             flagged_at: env.ledger().timestamp(),
             active,
         };
-        let flag_key = DataKey::Flag(trace_id);
-        let history_key = DataKey::FlagHistory(trace_id, count);
+        let count_key = DataKey::AvailHistoryCount(trace_id);
+        let seq: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
         let owner_key = DataKey::AvailabilityFlag(trace_id);
-        Self::put(env, &flag_key, &flag);
+        // A pre-#509 reporter flag still sits in the shared `Flag`: retire it
+        // on the trace's first availability write, so from then on `Flag` is
+        // admin-only and `AvailState` is the single availability source.
+        if let Some(legacy) = Self::legacy_avail_flag(env, trace_id) {
+            let retired = TraceFlag {
+                active: false,
+                flagged_at: env.ledger().timestamp(),
+                ..legacy
+            };
+            Self::put_class(env, &DataKey::Flag(trace_id), &retired, target);
+        }
+        Self::put_class(env, &DataKey::AvailState(trace_id), &flag, target);
         if active {
             Self::put_class(env, &owner_key, reporter, target);
         } else {
@@ -1569,12 +1690,65 @@ impl ReasoningRegistry {
         }
         Self::put(env, &history_key, &flag);
         Self::put(env, &count_key, &(count + 1));
+        Self::put_class(
+            env,
+            &DataKey::AvailHistory(trace_id, seq % AVAIL_HISTORY_SLOTS),
+            &flag,
+            target,
+        );
+        Self::put_class(env, &count_key, &seq.saturating_add(1), target);
         Self::put_class(env, &toggle_key, &env.ledger().timestamp(), target);
         if active {
             TraceFlagged { trace_id, reason }.publish(env);
         } else {
             TraceUnflagged { trace_id, reason }.publish(env);
         }
+        Ok(())
+    }
+
+    /// A pre-#509 reporter flag: an active `unavail` `Flag` with a reporter
+    /// owner and no `AvailState` yet. Admin writes always remove the owner,
+    /// so this can never match an admin flag.
+    fn legacy_avail_flag(env: &Env, trace_id: u64) -> Option<TraceFlag> {
+        let persistent = env.storage().persistent();
+        if persistent.has(&DataKey::AvailState(trace_id))
+            || !persistent.has(&DataKey::AvailabilityFlag(trace_id))
+        {
+            return None;
+        }
+        let flag = persistent.get::<_, TraceFlag>(&DataKey::Flag(trace_id))?;
+        (flag.active && flag.reason == Symbol::new(env, AVAILABILITY_REASON)).then_some(flag)
+    }
+
+    /// Shared body of `flag_trace` / `unflag_trace` (#509). Writes the admin
+    /// flag and the next slot of the admin history ring, and drops any
+    /// reporter ownership so `clear_unavailable` can never clear it.
+    fn write_admin_flag(
+        env: &Env,
+        trace_id: u64,
+        reason: Symbol,
+        active: bool,
+    ) -> Result<(), Error> {
+        let trace = Self::get_trace(env.clone(), trace_id)?;
+        let target = Self::market_target(env, trace.market_id);
+        let count_key = DataKey::FlagHistoryCount(trace_id);
+        let seq: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let flag = TraceFlag {
+            reason,
+            flagged_at: env.ledger().timestamp(),
+            active,
+        };
+        Self::put_class(env, &DataKey::Flag(trace_id), &flag, target);
+        Self::put_class(
+            env,
+            &DataKey::FlagHistory(trace_id, seq % FLAG_HISTORY_SLOTS),
+            &flag,
+            target,
+        );
+        Self::put_class(env, &count_key, &seq.saturating_add(1), target);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AvailabilityFlag(trace_id));
         Ok(())
     }
 
@@ -1905,10 +2079,7 @@ impl ReasoningRegistry {
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
-        let head = Self::read_head(&env, &agent);
-        if expected_seq != head.seq + 1 || prev_trace_hash != head.head_hash {
-            return Err(Error::ChainHeadMismatch);
-        }
+        Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
 
         let keys: Vec<BytesN<32>> = env
             .storage()
@@ -1943,31 +2114,14 @@ impl ReasoningRegistry {
             trace_hash.clone(),
             ipfs_cid,
         )?;
-
-        let link_key = DataKey::TraceLink(id);
-        Self::put_class(
+        Self::advance_chain(
             &env,
-            &link_key,
-            &ChainLink {
-                seq: expected_seq,
-                prev_trace_hash: prev_trace_hash.clone(),
-            },
+            &agent,
+            id,
             target,
-        );
-        Self::put_class(
-            &env,
-            &DataKey::AgentTrace(agent.clone(), expected_seq),
-            &id,
-            target,
-        );
-        Self::put(
-            &env,
-            &DataKey::AgentHead(agent.clone()),
-            &ChainHead {
-                seq: expected_seq,
-                head_hash: trace_hash.clone(),
-                head_trace_id: Some(id),
-            },
+            expected_seq,
+            prev_trace_hash,
+            trace_hash,
         );
 
         let sig_key = DataKey::TraceSignature(id);
@@ -1983,15 +2137,6 @@ impl ReasoningRegistry {
             target,
         );
         Self::put_class(&env, &count_key, &(count + 1), target);
-
-        TraceChained {
-            agent: agent.clone(),
-            seq: expected_seq,
-            trace_id: id,
-            prev_trace_hash,
-            trace_hash,
-        }
-        .publish(&env);
 
         TraceSigned {
             trace_id: id,
@@ -2395,14 +2540,277 @@ impl ReasoningRegistry {
         }
         Ok(())
     }
+
+    // ── #316 Commit-reveal trace storage ─────────────────────────────────────
+
+    /// Stores a commitment for a future unchained trace. Returns the commit id.
+    /// The agent must reveal within `reveal_deadline_secs` (capped to
+    /// `DEFAULT_REVEAL_DEADLINE_SECS` when zero).
+    pub fn commit_trace(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        commitment: BytesN<32>,
+        reveal_deadline_secs: u64,
+    ) -> Result<u64, Error> {
+        ttl::bump_instance(&env);
+        agent.require_auth();
+        let record = Self::load_agent(&env, &agent).ok_or(Error::AgentNotRegistered)?;
+        if !matches!(record.status, AgentStatus::Active) {
+            return Err(Error::AgentNotActive);
+        }
+        // #505: an agent past the missed-reveal limit may not hide more
+        // decisions behind commitments until the admin forgives the count.
+        if Self::reveal_penalty_active(&env, &agent) {
+            return Err(Error::RevealPenaltyActive);
+        }
+        Self::validate_action(&env, &action)?;
+        Self::validate_action_state(&env, &agent, market_id, &action)?;
+
+        let deadline_secs = if reveal_deadline_secs == 0 {
+            DEFAULT_REVEAL_DEADLINE_SECS
+        } else {
+            reveal_deadline_secs
+        };
+        // #505: the commit is written with the long-lived target and never
+        // re-bumped, so its deadline must fall well inside that lifetime;
+        // otherwise it could archive before anyone can `mark_reveal_missed`.
+        if deadline_secs > MAX_REVEAL_DEADLINE_SECS {
+            return Err(Error::LimitExceeded);
+        }
+        let now = env.ledger().timestamp();
+        let commit_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .ok_or(Error::NotInitialized)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::NextId, &(commit_id + 1));
+
+        let commit = TraceCommit {
+            agent: agent.clone(),
+            market_id,
+            action,
+            commitment: commitment.clone(),
+            committed_at: now,
+            reveal_deadline: now.saturating_add(deadline_secs),
+            revealed: false,
+        };
+        Self::put(&env, &DataKey::TraceCommit(commit_id), &commit);
+
+        let count_key = DataKey::AgentCommitCount(agent.clone());
+        let idx: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        Self::put(
+            &env,
+            &DataKey::AgentCommitAt(agent.clone(), idx),
+            &commit_id,
+        );
+        Self::put(&env, &count_key, &(idx + 1));
+
+        TraceCommitted {
+            commit_id,
+            agent,
+            market_id: commit.market_id,
+            commitment,
+            reveal_deadline: commit.reveal_deadline,
+        }
+        .publish(&env);
+        Ok(commit_id)
+    }
+
+    /// Stores a commitment for a future chained trace (#506). Same checks as
+    /// `commit_trace`; the intent is recorded in `CommitChained(id)` (a side
+    /// key, so the `TraceCommit` XDR is unchanged) and enforced at reveal:
+    /// the commit can only be revealed through `reveal_chained_trace`.
+    pub fn commit_chained_trace(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        commitment: BytesN<32>,
+        reveal_deadline_secs: u64,
+    ) -> Result<u64, Error> {
+        let id = Self::commit_trace(
+            env.clone(),
+            agent,
+            market_id,
+            action,
+            commitment,
+            reveal_deadline_secs,
+        )?;
+        Self::put(&env, &DataKey::CommitChained(id), &true);
+        Ok(id)
+    }
+
+    /// Reveals a previously committed unchained trace. Verifies the
+    /// commitment and publishes the trace through the normal `write_trace`
+    /// path. Refused with `ChainedAgentMustChain` for a chained commit or an
+    /// agent that already keeps a chain (#506): use `reveal_chained_trace`.
+    ///
+    /// A reveal after the deadline is still accepted, counted once as a
+    /// missed reveal unless `mark_reveal_missed` already counted it, and the
+    /// trace is marked `TraceRevealedLate` so it can never back an action
+    /// (#505).
+    pub fn reveal_trace(
+        env: Env,
+        agent: Address,
+        commit_id: u64,
+        trace_hash: BytesN<32>,
+        salt: BytesN<32>,
+        ipfs_cid: String,
+    ) -> Result<u64, Error> {
+        ttl::bump_instance(&env);
+        agent.require_auth();
+        let commit = Self::open_commit(&env, &agent, commit_id, &trace_hash, &salt, &ipfs_cid)?;
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::CommitChained(commit_id))
+            || Self::read_head(&env, &agent).seq > 0
+        {
+            return Err(Error::ChainedAgentMustChain);
+        }
+        Self::complete_reveal(&env, agent, commit_id, commit, trace_hash, ipfs_cid, None)
+    }
+
+    /// Reveals a commit into the agent's hash chain (#506): the chain position
+    /// is taken at reveal time, with the same head check, writes and
+    /// `TraceChained` event as `publish_chained_trace`. A stale
+    /// `expected_seq`/`prev_trace_hash` fails with `ChainHeadMismatch` before
+    /// any write, so the commit stays unrevealed and retryable. Unchained
+    /// commits may be revealed here too (an agent that started chaining after
+    /// committing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reveal_chained_trace(
+        env: Env,
+        agent: Address,
+        commit_id: u64,
+        trace_hash: BytesN<32>,
+        salt: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        ttl::bump_instance(&env);
+        agent.require_auth();
+        let commit = Self::open_commit(&env, &agent, commit_id, &trace_hash, &salt, &ipfs_cid)?;
+        Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
+        Self::complete_reveal(
+            &env,
+            agent,
+            commit_id,
+            commit,
+            trace_hash,
+            ipfs_cid,
+            Some((expected_seq, prev_trace_hash)),
+        )
+    }
+
+    /// Records a missed reveal deadline without the agent's cooperation
+    /// (#505). Permissionless: the inputs are on-chain facts and the caller
+    /// pays the fee. Succeeds only for an unrevealed commit strictly after its
+    /// `reveal_deadline`, at most once per commit. Returns the agent's new
+    /// missed-reveal total.
+    pub fn mark_reveal_missed(env: Env, commit_id: u64) -> Result<u64, Error> {
+        ttl::bump_instance(&env);
+        // Commit ids share `NextId` with trace ids: only a `TraceCommit` counts.
+        let commit: TraceCommit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TraceCommit(commit_id))
+            .ok_or(Error::TraceNotFound)?;
+        if commit.revealed {
+            return Err(Error::TraceAlreadyConsumed);
+        }
+        if env.ledger().timestamp() <= commit.reveal_deadline {
+            return Err(Error::RevealWindowOpen);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::CommitMissed(commit_id))
+        {
+            return Err(Error::AlreadyMarkedMissed);
+        }
+        Ok(Self::record_missed(&env, commit_id, &commit))
+    }
+
+    /// Sets the missed-reveal penalty limit (#505); 0 disables the penalty.
+    /// Lowering it immediately penalises agents already at or above the new
+    /// limit; that is intended. Admin only.
+    pub fn set_missed_reveal_limit(env: Env, limit: u32) -> Result<(), Error> {
+        ttl::bump_instance(&env);
+        Self::require_admin(&env)?;
+        let from = Self::read_missed_reveal_limit(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::MissedRevealLimit, &limit);
+        MissedRevealLimitSet { from, to: limit }.publish(&env);
+        Ok(())
+    }
+
+    /// Missed reveals that trigger the penalty (default 3, 0 = off).
+    pub fn missed_reveal_limit(env: Env) -> u32 {
+        Self::read_missed_reveal_limit(&env)
+    }
+
+    /// Lowers an agent's missed-reveal count (#505). Fails with
+    /// `LimitExceeded` if `new_count` is above the current count. Admin only.
+    pub fn forgive_missed_reveals(env: Env, agent: Address, new_count: u64) -> Result<(), Error> {
+        ttl::bump_instance(&env);
+        Self::require_admin(&env)?;
+        let from = Self::agent_missed_reveal_count(env.clone(), agent.clone());
+        if new_count > from {
+            return Err(Error::LimitExceeded);
+        }
+        Self::put(
+            &env,
+            &DataKey::AgentMissedRevealCount(agent.clone()),
+            &new_count,
+        );
+        MissedRevealsForgiven {
+            agent,
+            from,
+            to: new_count,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether a trace was revealed after its commit's deadline (#505).
+    pub fn is_trace_revealed_late(env: Env, trace_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::TraceRevealedLate(trace_id))
+    }
+
+    /// Whether a commit was made through `commit_chained_trace` (#506).
+    pub fn is_commit_chained(env: Env, commit_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::CommitChained(commit_id))
+    }
+
+    /// Returns a pending commitment record by its id.
+    pub fn get_trace_commit(env: Env, commit_id: u64) -> Option<TraceCommit> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TraceCommit(commit_id))
+    }
+
+    /// Number of traces an agent missed the reveal deadline for.
+    pub fn agent_missed_reveal_count(env: Env, agent: Address) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AgentMissedRevealCount(agent))
+            .unwrap_or(0)
+    }
 }
 
 impl ReasoningRegistry {
-    pub fn key_bind_message(
-        env: &Env,
-        agent: &Address,
-        public_key: &BytesN<32>,
-    ) -> Bytes {
+    pub fn key_bind_message(env: &Env, agent: &Address, public_key: &BytesN<32>) -> Bytes {
         let mut message = Bytes::from_slice(env, AGENT_KEY_BIND_DOMAIN);
         message.append(&env.ledger().network_id().into());
         message.append(&env.current_contract_address().to_xdr(env));
@@ -2754,182 +3162,316 @@ impl ReasoningRegistry {
         bytes.append(&salt.clone().into());
         env.crypto().sha256(&bytes).into()
     }
+}
 
-    // ── #316 Commit-reveal trace storage ─────────────────────────────────────
+impl ReasoningRegistry {
+    /// Evaluates a trace's validity (#504) and returns the first problem, in
+    /// precedence order, that `usage` reports. Problems a caller ignores are
+    /// skipped, so later checks still run (an availability flag does not
+    /// hide a key compromise from the consume path). Reads are lazy: a
+    /// verdict never reads the consume-only keys.
+    fn evaluate_trace(
+        env: &Env,
+        trace_id: u64,
+        trace: &Trace,
+        usage: TraceUse,
+    ) -> Option<TraceProblem> {
+        let persistent = env.storage().persistent();
+        let report = |p: TraceProblem| p.reported_for(usage).then_some(p);
 
-    /// Stores a commitment for a future unchained trace. Returns the commit id.
-    /// The agent must reveal within `reveal_deadline_secs` (capped to
-    /// `DEFAULT_REVEAL_DEADLINE_SECS` when zero).
-    pub fn commit_trace(
-        env: Env,
-        agent: Address,
-        market_id: u64,
-        action: TraceAction,
-        commitment: BytesN<32>,
-        reveal_deadline_secs: u64,
-    ) -> Result<u64, Error> {
-        ttl::bump_instance(&env);
-        agent.require_auth();
-        let record = Self::load_agent(&env, &agent).ok_or(Error::AgentNotRegistered)?;
-        if !matches!(record.status, AgentStatus::Active) {
-            return Err(Error::AgentNotActive);
+        if let Some(flag) = persistent.get::<_, TraceFlag>(&DataKey::Flag(trace_id)) {
+            if flag.active {
+                // A pre-#509 reporter flag sat in `Flag`; it still means
+                // "unavailable", never "bad".
+                let problem = if Self::legacy_avail_flag(env, trace_id).is_some() {
+                    TraceProblem::Unavailable(flag.reason)
+                } else {
+                    TraceProblem::Flagged(flag.reason)
+                };
+                if let Some(p) = report(problem) {
+                    return Some(p);
+                }
+            }
         }
-        Self::validate_action(&env, &action)?;
-        Self::validate_action_state(&env, &agent, market_id, &action)?;
+        if let Some(flag) = persistent.get::<_, TraceFlag>(&DataKey::AvailState(trace_id)) {
+            if flag.active {
+                if let Some(p) = report(TraceProblem::Unavailable(flag.reason)) {
+                    return Some(p);
+                }
+            }
+        }
 
-        let deadline_secs = if reveal_deadline_secs == 0 {
-            DEFAULT_REVEAL_DEADLINE_SECS
-        } else {
-            reveal_deadline_secs
-        };
-        let now = env.ledger().timestamp();
-        let commit_id: u64 = env
-            .storage()
+        let record = Self::load_agent(env, &trace.agent);
+        match &record {
+            None => {
+                if let Some(p) = report(TraceProblem::AgentMissing) {
+                    return Some(p);
+                }
+            }
+            Some(AgentRecord {
+                status: AgentStatus::Revoked(effective_from, _),
+                ..
+            }) if trace.published_at >= *effective_from => {
+                if let Some(p) = report(TraceProblem::AgentRevoked(*effective_from)) {
+                    return Some(p);
+                }
+            }
+            _ => {}
+        }
+
+        // #299: per-key revocation. Time is `published_at` (ledger seconds)
+        // against `compromised_since` (seconds), never `TraceLedger`.
+        if let Some((signing_key, _)) =
+            persistent.get::<_, (BytesN<32>, BytesN<64>)>(&DataKey::TraceSignature(trace_id))
+        {
+            if let Some(revocation) =
+                persistent.get::<_, KeyRevocation>(&DataKey::KeyRevocation(signing_key))
+            {
+                if trace.published_at >= revocation.compromised_since {
+                    if let Some(p) =
+                        report(TraceProblem::KeyCompromised(revocation.compromised_since))
+                    {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+
+        if usage == TraceUse::Consume {
+            // A pre-revocation trace of a revoked agent is authentic, but the
+            // agent is not active now, so it must not back a new action.
+            if let Some(r) = &record {
+                if !matches!(r.status, AgentStatus::Active) {
+                    return Some(TraceProblem::AgentInactive);
+                }
+            }
+            if persistent.has(&DataKey::TraceRevealedLate(trace_id)) {
+                return Some(TraceProblem::RevealedLate);
+            }
+            if Self::reveal_penalty_active(env, &trace.agent) {
+                return Some(TraceProblem::RevealPenalty);
+            }
+        }
+
+        if persistent.has(&DataKey::TraceLate(trace_id)) {
+            if let Some(p) = report(TraceProblem::Late) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// Consumption precondition (#504), shared by `consume_trace` and #502's
+    /// `consume_trace_for`. Runs before `Consumed` is written.
+    fn check_consumable(env: &Env, trace_id: u64, trace: &Trace) -> Result<(), Error> {
+        match Self::evaluate_trace(env, trace_id, trace, TraceUse::Consume) {
+            None | Some(TraceProblem::Unavailable(_)) | Some(TraceProblem::Late) => Ok(()),
+            Some(TraceProblem::Flagged(_)) => Err(Error::TraceFlagged),
+            Some(TraceProblem::AgentMissing) => Err(Error::AgentNotRegistered),
+            Some(TraceProblem::AgentRevoked(_)) => Err(Error::TraceAgentRevoked),
+            Some(TraceProblem::KeyCompromised(_)) => Err(Error::TraceKeyCompromised),
+            Some(TraceProblem::AgentInactive) => Err(Error::AgentNotActive),
+            Some(TraceProblem::RevealedLate) => Err(Error::TraceRevealedLate),
+            Some(TraceProblem::RevealPenalty) => Err(Error::RevealPenaltyActive),
+        }
+    }
+
+    /// #505: the agent's missed reveals reached a non-zero limit.
+    fn reveal_penalty_active(env: &Env, agent: &Address) -> bool {
+        let limit = Self::read_missed_reveal_limit(env);
+        limit > 0 && Self::agent_missed_reveal_count(env.clone(), agent.clone()) >= limit as u64
+    }
+
+    fn read_missed_reveal_limit(env: &Env) -> u32 {
+        env.storage()
             .instance()
-            .get(&DataKey::NextId)
-            .ok_or(Error::NotInitialized)?;
-        env.storage().instance().set(&DataKey::NextId, &(commit_id + 1));
-
-        let commit = TraceCommit {
-            agent: agent.clone(),
-            market_id,
-            action,
-            commitment: commitment.clone(),
-            committed_at: now,
-            reveal_deadline: now.saturating_add(deadline_secs),
-            revealed: false,
-        };
-        Self::put(&env, &DataKey::TraceCommit(commit_id), &commit);
-
-        let count_key = DataKey::AgentCommitCount(agent.clone());
-        let idx: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        Self::put(&env, &DataKey::AgentCommitAt(agent.clone(), idx), &commit_id);
-        Self::put(&env, &count_key, &(idx + 1));
-
-        TraceCommitted {
-            commit_id,
-            agent,
-            market_id: commit.market_id,
-            commitment,
-            reveal_deadline: commit.reveal_deadline,
-        }
-        .publish(&env);
-        Ok(commit_id)
+            .get(&DataKey::MissedRevealLimit)
+            .unwrap_or(DEFAULT_MISSED_REVEAL_LIMIT)
     }
 
-    /// Stores a commitment for a future chained trace. Same semantics as
-    /// `commit_trace` but records the expected chain head for consistency.
-    pub fn commit_chained_trace(
-        env: Env,
-        agent: Address,
-        market_id: u64,
-        action: TraceAction,
-        commitment: BytesN<32>,
-        reveal_deadline_secs: u64,
-    ) -> Result<u64, Error> {
-        ttl::bump_instance(&env);
-        // Validation identical to commit_trace; chaining is enforced at reveal.
-        Self::commit_trace(env, agent, market_id, action, commitment, reveal_deadline_secs)
-    }
-
-    /// Reveals a previously committed trace. Verifies the commitment and
-    /// publishes the trace through the normal `write_trace` path.
-    /// If the reveal deadline has passed, increments the agent's missed-reveal
-    /// counter and emits `RevealDeadlineMissed` before continuing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn reveal_trace(
-        env: Env,
-        agent: Address,
-        commit_id: u64,
-        trace_hash: BytesN<32>,
-        salt: BytesN<32>,
-        ipfs_cid: String,
-    ) -> Result<u64, Error> {
-        ttl::bump_instance(&env);
-        agent.require_auth();
-        let commit_key = DataKey::TraceCommit(commit_id);
-        let mut commit: TraceCommit = env
+    /// #505: counts one missed deadline for `commit_id`, at most once per
+    /// commit (`CommitMissed`). Returns the agent's new missed total.
+    fn record_missed(env: &Env, commit_id: u64, commit: &TraceCommit) -> u64 {
+        let missed_key = DataKey::AgentMissedRevealCount(commit.agent.clone());
+        let total: u64 = env
             .storage()
             .persistent()
-            .get(&commit_key)
-            .ok_or(Error::TraceNotFound)?;
+            .get::<_, u64>(&missed_key)
+            .unwrap_or(0)
+            .saturating_add(1);
+        Self::put(env, &missed_key, &total);
+        Self::put(env, &DataKey::CommitMissed(commit_id), &true);
+        RevealDeadlineMissed {
+            commit_id,
+            agent: commit.agent.clone(),
+            missed_total: total,
+        }
+        .publish(env);
+        total
+    }
 
-        if commit.agent != agent {
+    /// Shared prelude of `reveal_trace` / `reveal_chained_trace` (#506):
+    /// commit lookup, owner, not yet revealed, commitment, CID, and an
+    /// `Active` agent at reveal time (matching `check_publish`). Writes
+    /// nothing, so a later failed check leaves the commit retryable.
+    fn open_commit(
+        env: &Env,
+        agent: &Address,
+        commit_id: u64,
+        trace_hash: &BytesN<32>,
+        salt: &BytesN<32>,
+        ipfs_cid: &String,
+    ) -> Result<TraceCommit, Error> {
+        let commit: TraceCommit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TraceCommit(commit_id))
+            .ok_or(Error::TraceNotFound)?;
+        if commit.agent != *agent {
             return Err(Error::TraceAgentMismatch);
         }
         if commit.revealed {
             return Err(Error::TraceAlreadyConsumed);
         }
-
-        let expected = Self::commitment_for(&env, &trace_hash, &salt);
-        if expected != commit.commitment {
+        if Self::commitment_for(env, trace_hash, salt) != commit.commitment {
             return Err(Error::TraceMismatch);
         }
-
-        let now = env.ledger().timestamp();
-        if now > commit.reveal_deadline {
-            let missed_key = DataKey::AgentMissedRevealCount(agent.clone());
-            let missed: u64 = env.storage().persistent().get(&missed_key).unwrap_or(0);
-            let new_missed = missed + 1;
-            Self::put(&env, &missed_key, &new_missed);
-            RevealDeadlineMissed {
-                commit_id,
-                agent: agent.clone(),
-                missed_total: new_missed,
-            }
-            .publish(&env);
-        }
-
         if ipfs_cid.is_empty() {
             return Err(Error::EmptyCid);
+        }
+        let record = Self::load_agent(env, agent).ok_or(Error::AgentNotRegistered)?;
+        if !matches!(record.status, AgentStatus::Active) {
+            return Err(Error::AgentNotActive);
+        }
+        Ok(commit)
+    }
+
+    /// Shared tail of both reveal entrypoints: counts a late reveal once
+    /// (#505), writes the trace, optionally extends the chain (#506), marks a
+    /// late trace, and closes the commit. Callers run every check first.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_reveal(
+        env: &Env,
+        agent: Address,
+        commit_id: u64,
+        mut commit: TraceCommit,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        chain: Option<(u64, BytesN<32>)>,
+    ) -> Result<u64, Error> {
+        let late = env.ledger().timestamp() > commit.reveal_deadline;
+        if late
+            && !env
+                .storage()
+                .persistent()
+                .has(&DataKey::CommitMissed(commit_id))
+        {
+            Self::record_missed(env, commit_id, &commit);
         }
 
         // Bump the agent's TTL (mirrors publish_trace).
         ttl::bump_persistent(
-            &env,
+            env,
             &DataKey::Agent(agent.clone()),
-            ttl::long_lived_target(&env),
+            ttl::long_lived_target(env),
         );
 
-        let (trace_id, _) = Self::write_trace(
-            &env,
+        let (trace_id, target) = Self::write_trace(
+            env,
             agent.clone(),
             commit.market_id,
             commit.action.clone(),
-            trace_hash,
+            trace_hash.clone(),
             ipfs_cid,
         )?;
+        if let Some((expected_seq, prev_trace_hash)) = chain {
+            Self::advance_chain(
+                env,
+                &agent,
+                trace_id,
+                target,
+                expected_seq,
+                prev_trace_hash,
+                trace_hash,
+            );
+        }
+        if late {
+            Self::put_class(env, &DataKey::TraceRevealedLate(trace_id), &true, target);
+        }
 
         commit.revealed = true;
-        Self::put(&env, &commit_key, &commit);
+        Self::put(env, &DataKey::TraceCommit(commit_id), &commit);
 
         TraceRevealed {
             commit_id,
             trace_id,
             agent,
         }
-        .publish(&env);
+        .publish(env);
         Ok(trace_id)
     }
 
-    /// Returns a pending commitment record by its id.
-    pub fn get_trace_commit(env: Env, commit_id: u64) -> Option<TraceCommit> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::TraceCommit(commit_id))
+    /// Extends `agent`'s hash chain with trace `id` (#506). Shared by
+    /// `publish_chained_trace`, `publish_chained_trace_signed` and
+    /// `reveal_chained_trace`; each checks the head before `write_trace`.
+    fn advance_chain(
+        env: &Env,
+        agent: &Address,
+        id: u64,
+        target: u32,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        trace_hash: BytesN<32>,
+    ) {
+        Self::put_class(
+            env,
+            &DataKey::TraceLink(id),
+            &ChainLink {
+                seq: expected_seq,
+                prev_trace_hash: prev_trace_hash.clone(),
+            },
+            target,
+        );
+        Self::put_class(
+            env,
+            &DataKey::AgentTrace(agent.clone(), expected_seq),
+            &id,
+            target,
+        );
+        Self::put(
+            env,
+            &DataKey::AgentHead(agent.clone()),
+            &ChainHead {
+                seq: expected_seq,
+                head_hash: trace_hash.clone(),
+                head_trace_id: Some(id),
+            },
+        );
+        TraceChained {
+            agent: agent.clone(),
+            seq: expected_seq,
+            trace_id: id,
+            prev_trace_hash,
+            trace_hash,
+        }
+        .publish(env);
     }
 
-    /// Number of traces an agent missed the reveal deadline for.
-    pub fn agent_missed_reveal_count(env: Env, agent: Address) -> u64 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::AgentMissedRevealCount(agent))
-            .unwrap_or(0)
+    /// `ChainHeadMismatch` unless `(expected_seq, prev_trace_hash)` extends
+    /// the agent's current head (#52).
+    fn check_head(
+        env: &Env,
+        agent: &Address,
+        expected_seq: u64,
+        prev_trace_hash: &BytesN<32>,
+    ) -> Result<(), Error> {
+        let head = Self::read_head(env, agent);
+        if expected_seq != head.seq.saturating_add(1) || *prev_trace_hash != head.head_hash {
+            return Err(Error::ChainHeadMismatch);
+        }
+        Ok(())
     }
 
-}
-
-impl ReasoningRegistry {
     /// A market's `close_time`, cached in `DataKey::MarketClose` on the
     /// market's first trace so later publishes skip the market-core call.
     fn market_close(env: &Env, market_id: u64) -> u64 {
@@ -2982,7 +3524,9 @@ impl ReasoningRegistry {
         ext(DataKey::TraceConsumer(trace_id));
         ext(DataKey::Consumed(trace_id));
         ext(DataKey::TraceLate(trace_id));
+        ext(DataKey::TraceRevealedLate(trace_id));
         ext(DataKey::Flag(trace_id));
+        ext(DataKey::AvailState(trace_id));
         ext(DataKey::AvailabilityFlag(trace_id));
         ext(DataKey::AvailabilityToggle(trace_id));
         if trace.market_id != NO_MARKET {
@@ -3001,10 +3545,24 @@ impl ReasoningRegistry {
             .persistent()
             .get(&DataKey::FlagHistoryCount(trace_id))
             .unwrap_or(0);
+        // #509: both histories are rings, so the loops are bounded at
+        // FLAG_HISTORY_SLOTS + AVAIL_HISTORY_SLOTS entries however many
+        // writes a trace has had.
         if flags > 0 {
             ext(DataKey::FlagHistoryCount(trace_id));
-            for i in 0..flags {
-                ext(DataKey::FlagHistory(trace_id, i));
+            for slot in 0..flags.min(FLAG_HISTORY_SLOTS) {
+                ext(DataKey::FlagHistory(trace_id, slot));
+            }
+        }
+        let avail: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AvailHistoryCount(trace_id))
+            .unwrap_or(0);
+        if avail > 0 {
+            ext(DataKey::AvailHistoryCount(trace_id));
+            for slot in 0..avail.min(AVAIL_HISTORY_SLOTS) {
+                ext(DataKey::AvailHistory(trace_id, slot));
             }
         }
         n
@@ -3037,6 +3595,21 @@ mod retention_tests;
 mod action_state_tests;
 
 #[cfg(test)]
+mod test_fixture;
+
+#[cfg(test)]
+mod trace_consume_tests;
+
+#[cfg(test)]
+mod reveal_penalty_tests;
+
+#[cfg(test)]
+mod chained_reveal_tests;
+
+#[cfg(test)]
+mod flag_history_tests;
+
+#[cfg(test)]
 mod test {
     use super::*;
     use soroban_sdk::{
@@ -3056,10 +3629,32 @@ mod test {
             Error::NoPendingAdmin as u32,
             Error::PendingAdminExpired as u32,
             Error::AlreadyRevoked as u32,
+            Error::AvailabilityToggleTooSoon as u32,
+            Error::TraceAgentRevoked as u32,
+            Error::TraceKeyCompromised as u32,
+            Error::RevealPenaltyActive as u32,
+            Error::TraceRevealedLate as u32,
+            Error::RevealWindowOpen as u32,
+            Error::AlreadyMarkedMissed as u32,
         ];
         for code in codes {
             assert!(code > REGISTRY_ERROR_BASE && code <= 3999);
         }
+        let mut sorted = codes;
+        sorted.sort_unstable();
+        assert!(
+            sorted.windows(2).all(|w| w[0] != w[1]),
+            "duplicate registry error code"
+        );
+        // Appended codes are pinned: they are part of the ABI (ADR 0006).
+        assert_eq!(Error::TraceFlagged as u32, 3032);
+        assert_eq!(Error::AgentNotActive as u32, 3028);
+        assert_eq!(Error::TraceAgentRevoked as u32, 3061);
+        assert_eq!(Error::TraceKeyCompromised as u32, 3062);
+        assert_eq!(Error::RevealPenaltyActive as u32, 3063);
+        assert_eq!(Error::TraceRevealedLate as u32, 3064);
+        assert_eq!(Error::RevealWindowOpen as u32, 3065);
+        assert_eq!(Error::AlreadyMarkedMissed as u32, 3066);
     }
 
     fn register_market_core(env: &Env, admin: &Address) -> (Address, market_core::Client<'static>) {
