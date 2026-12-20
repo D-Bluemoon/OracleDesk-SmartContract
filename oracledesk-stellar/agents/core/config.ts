@@ -696,6 +696,21 @@ export interface StateReadConfig {
   readConcurrency: number;
 }
 
+
+/** Parsed channel-account settings from AGENT_CHANNEL_* env vars. */
+export interface ChannelConfig {
+  /** Parsed keypair secrets for channel accounts. */
+  secrets: string[];
+  /** Minimum native balance in stroops; top up when below this. */
+  minXlmStroops: bigint;
+  /** Target native balance in stroops after a top-up. */
+  topupXlmStroops: bigint;
+  /** Ledgers ahead of latestLedger that agent auth entries expire. */
+  authExpiryLedgers: number;
+  /** Channel addresses to retire after their last lease. */
+  retire: string[];
+}
+
 /** The settings a trader or maker run needs that do not depend on a deployment. */
 export interface Tunables {
   /** The first of `rpcUrls`, kept for callers that use one endpoint. */
@@ -713,6 +728,8 @@ export interface Tunables {
   restore: RestoreConfig;
   traceChain: TraceChainSettings;
   state: StateReadConfig;
+  /** #546: optional; absent when AGENT_CHANNEL_SECRETS is not set. */
+  channels?: ChannelConfig;
   /** #482: optional so test-built Tunables need not set it. */
   tracePublish?: TracePublishSettings;
   /** Runtime knobs (lease, state file, backoff, trace store selection) still
@@ -868,11 +885,23 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
       rpcTimeoutMs: e.AGENT_RPC_TIMEOUT_MS!,
       keysPerCall: e.STATE_KEYS_PER_CALL!,
       readConcurrency: e.STATE_READ_CONCURRENCY!,
+    },
     tracePublish: {
       maxAttempts: e.TRACE_MAX_ATTEMPTS!,
       backoffBaseMs: e.TRACE_BACKOFF_BASE_MS!,
       backoffMaxMs: e.TRACE_BACKOFF_MAX_MS!,
     },
+    channels: e.AGENT_CHANNEL_SECRETS
+      ? {
+          secrets: e.AGENT_CHANNEL_SECRETS.split(",").map((s) => s.trim()).filter(Boolean),
+          minXlmStroops: e.AGENT_CHANNEL_MIN_XLM,
+          topupXlmStroops: e.AGENT_CHANNEL_TOPUP_XLM,
+          authExpiryLedgers: e.AGENT_AUTH_EXPIRY_LEDGERS!,
+          retire: e.AGENT_CHANNEL_RETIRE
+            ? e.AGENT_CHANNEL_RETIRE.split(",").map((s) => s.trim()).filter(Boolean)
+            : [],
+        }
+      : undefined,
     env,
   };
 }
