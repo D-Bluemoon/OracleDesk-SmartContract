@@ -4,6 +4,8 @@ Sells access to agent reasoning traces through x402 (verify → settle →
 deliver), backed by a durable payment ledger. Architecture, payment states and
 reconciliation: [`docs/architecture.md`](../docs/architecture.md#x402-payment-preparation-settlement-and-replay).
 
+Buyer-authenticated payment status (interrupted-purchase recovery): [`docs/x402-api.md`](docs/x402-api.md).
+
 ```bash
 cd oracledesk-stellar/x402
 npm ci && npm run build && npm test

@@ -66,6 +66,17 @@ import {
 import { createMetrics, since, type X402Metrics } from "./metrics.js";
 import { KEYS_PATH, type ReceiptSigner } from "./receipt-keys.js";
 import { decodeReceipt, normalizeHex } from "./receipt.js";
+import {
+  issueChallenge,
+  checkChallenge,
+  verifyPayerSignature,
+  toStatusView,
+  statusChallengeKeyFromEnv,
+  normalizeAuthAddress,
+  STATUS_DOMAIN,
+  type PaymentStatusView,
+} from "./payment-status.js";
+import { MemoryRateLimitStore, RateLimiter } from "./rate-limit.js";
 export type { TraceRecord };
 export interface TraceRepository {
   get(traceId: string): Promise<TraceRecord | undefined>;
@@ -188,6 +199,17 @@ export interface TraceApiOptions {
   leases?: PaymentLeases;
   /** #343: this replica's id, recorded as the entry `owner`. */
   instanceId?: string;
+  /**
+   * #536: HMAC key for stateless payment-status challenges.
+   * When unset a random per-process key is used (challenges do not survive restarts).
+   */
+  statusChallengeKey?: Buffer;
+  /** #536: redelivery policy for status view ETA calculations. */
+  refundPolicy?: Pick<import("./refunds.js").RefundPolicy, "redeliveryWindowMs">;
+  /** #536: refund sweep interval in ms (used for `refundEta` calculation). */
+  refundSweepMs?: number;
+  /** #536: per-paymentId rate limit for GET /payments/:paymentId/status (default 10). */
+  statusRatePerMin?: number;
   /** #535: entitlement verifier for X-OracleDesk-Entitlement tokens. */
   entitlement?: EntitlementVerifier;
 }
@@ -529,6 +551,19 @@ export function createTraceApi(options: TraceApiOptions): Express {
     if (!Number.isSafeInteger(traces.fetch[key]) || traces.fetch[key] <= 0)
       throw new Error(`Trace gateway ${key} must be a positive integer`);
   const signer = options.receiptSigner;
+  // #536: stateless payment-status challenge key and rate limiter.
+  const statusKey =
+    options.statusChallengeKey ??
+    statusChallengeKeyFromEnv(process.env, (msg) => log.warn(msg));
+  const statusRefundPolicy = options.refundPolicy ?? { redeliveryWindowMs: (options.redeliveryWindowSecs ?? 900) * 1000 };
+  const statusSweepMs = options.refundSweepMs ?? 60_000;
+  const statusRatePerMin = options.statusRatePerMin ?? 10;
+  const statusLimiter = new RateLimiter({
+    unpaidPerMinute: statusRatePerMin,
+    unpaidBurst: statusRatePerMin,
+    paidPerMinute: statusRatePerMin,
+    store: new MemoryRateLimitStore(),
+  });
   const app = express();
   const cursorKeys = options.cursorKeys ?? parseCursorKeys() ?? {
     current: { kid: "default", secret: "x402-development-cursor-key" },
@@ -812,6 +847,63 @@ export function createTraceApi(options: TraceApiOptions): Express {
       req.log.error({ err }, "x402 receipt lookup failed");
       fail(res, "ledger_unavailable");
     }
+  });
+
+  // #536: stateless challenge for buyer-authenticated payment status.
+  // No ledger read; identical response for real and unknown ids.
+  app.post("/payments/:paymentId/challenge", (req, res) => {
+    const id = String(req.params.paymentId);
+    if (!/^[0-9a-f]{64}$/.test(id))
+      return res.status(404).json({ error: "not_found", message: "Payment not found" });
+    res.set("Cache-Control", "no-store").json(issueChallenge(statusKey, id));
+  });
+
+  // #536: buyer-authenticated payment status.
+  app.get("/payments/:paymentId/status", async (req, res) => {
+    const id = String(req.params.paymentId);
+    if (!/^[0-9a-f]{64}$/.test(id))
+      return res.status(404).json({ error: "not_found", message: "Payment not found" });
+
+    const limitResult = await statusLimiter.checkUnpaid(req as unknown as Parameters<typeof statusLimiter.checkUnpaid>[0]);
+    if (!limitResult.allowed) {
+      res.set("Retry-After", String(limitResult.retryAfterSecs));
+      return res.status(429).json({ error: "rate_limited" });
+    }
+
+    const payer = req.get("x-oracledesk-payer") ?? "";
+    const ch = req.get("x-oracledesk-challenge") ?? "";
+    const sig = req.get("x-oracledesk-payer-signature") ?? "";
+
+    const statusNotFound = () =>
+      res.status(404).json({ error: "not_found", message: "Payment not found" });
+
+    // Validate challenge and signature first; always read the ledger anyway to
+    // equalise timing so the response time does not reveal whether the id exists.
+    const sigOk =
+      checkChallenge(statusKey, id, ch) &&
+      verifyPayerSignature(payer, `${STATUS_DOMAIN}\n${id}\n${ch}`, sig);
+
+    let entry: Awaited<ReturnType<typeof ledger.get>>;
+    try {
+      entry = await ledger.get(id);
+    } catch (err) {
+      req.log.error({ err }, "x402 payment status ledger lookup failed");
+      return fail(res, "ledger_unavailable");
+    }
+
+    if (!sigOk) return statusNotFound();
+    if (!entry) return statusNotFound();
+    // payer must be one of the auth credentials; normalise both sides to G… keys.
+    const normalizedPayer = normalizeAuthAddress(payer);
+    const matchedAuth = entry.auths?.some(
+      (a) => normalizeAuthAddress(a.address) === normalizedPayer,
+    );
+    if (!matchedAuth) return statusNotFound();
+
+    const view: PaymentStatusView = toStatusView(entry, statusRefundPolicy, statusSweepMs);
+    return res
+      .set("Cache-Control", "private, no-store")
+      .json(view);
   });
 
   app.get("/traces/:traceId", async (req, res) => {
