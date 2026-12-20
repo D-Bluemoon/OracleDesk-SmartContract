@@ -20,7 +20,7 @@ npm run trader                         # unchanged: the trader task, once
 |---|---|
 | **Overlapping runs**, e.g. cron firing again before the previous run finished | Each task loops as *run, then sleep* (`intervalMs` ± `jitterMs`), so a slow tick delays the next one instead of stacking. |
 | **Two copies on one key**, which race on the sequence number and double-spend the daily budget | A single-instance lease: `.agent-state/agent.lock` holds `{pid, host, startedAt, heartbeatAt}`. It is created exclusively and heartbeated every `LEASE_HEARTBEAT_MS`. A second instance exits with **75** (EX_TEMPFAIL). The lock is taken over only when it is **stale**: its heartbeat is older than `LEASE_TTL_MS` and its owner is gone (a dead PID on this host, a PID started before the last boot, or any host for a stale heartbeat from another machine). A holder that loses the lease stops with exit 1. |
-| **Maker and trader sharing a source account** | Every adapter submission goes through `ctx.submit`, one FIFO mutex for the whole process, so at most one transaction is ever in flight. |
+| **Maker and trader sharing a source account** | Every adapter submission goes through `ctx.submit`, scheduled per source account (#479): submissions on the same account serialize on its sequence number, different accounts run concurrently. Queued work is ordered by priority (`protective` > `trade` > `normal` > `background`), then earliest deadline, then FIFO; a submission whose `deadlineMs` passed before reaching the lane head is dropped with `DeadlineMissedError` (logged `SUBMIT_DEADLINE_MISSED`, never counted as a task failure). Tasks default to the `"default"` lane; agentd sets `sourceAccount` to the agent address, so the watcher and the availability reporter get their own lanes. |
 | **The trader buying into a market the maker hasn't revealed** | The maker marks the question *creating* before submitting the create, then the market *created* once the id is known, then *revealed* after its spec reveal. The trader skips our own markets (creator = our treasury) until they are *revealed*. It also takes a per-market advisory lock while it decides and trades. Other creators' markets follow the chain-state rules only. |
 | **Killed mid-submission** | `SIGTERM`/`SIGINT` stop scheduling and wake sleeping loops. Abort reaches only pre-submit steps: a submission already handed to the adapter is never interrupted. The runtime waits up to `SHUTDOWN_GRACE_MS`, flushes state and releases the lease. If a submission is *still* in flight at the deadline, it logs `SHUTDOWN_WITH_INFLIGHT` with the pending intents, **keeps** the lease (so no replacement can double-submit before the TTL proves this process gone) and exits 1. A second `SIGINT` forces exit 130. |
 | **Trade with no published trace** | Before every submission the state records an *intent*, and *done* after. Each trace is queued as *pending* before `publish_trace` and marked *published* after, and every tick retries pending traces first. Processed signals are deduplicated by `sha256(source, observedAt, question)`. |
@@ -42,6 +42,13 @@ stay *created*, and the trader correctly leaves them alone.
 
 Each task run logs one JSON line (`TASK_OK` / `TASK_FAILED` with the task
 name and duration), plus decision and submission events.
+
+Every live send must happen inside a `ctx.submit` call: agentd-built
+adapters set `requireSubmitScope`, and the adapter throws `NotSubmittedError`
+(wrapping `OutsideSubmitError`) if a send is attempted outside a submission —
+for example a task calling an adapter method directly instead of scheduling
+it. One-shot CLIs (`bin/trader.ts`, `bin/unwind.ts`, …) have no runtime and
+leave the check off.
 
 ## Kill switch
 
@@ -582,7 +589,11 @@ it simulates, detects a restore requirement and prices it before signing.
 
 In live mode the adapter reads `getFeeStats` before each submission and sets
 the generated binding's `fee` / `timeoutInSeconds` from the configured
-percentile for the action class (`trade`, `create`, `trace`, `maintenance`).
+percentile for the action class (`trade`, `create`, `trace`, `maintenance`,
+`protective`). `protective` covers deadline-critical calls that defend the
+treasury — `dispute`, `expire_dispute`, `unwind_sell` — and any submission
+queued with `priority: "protective"` (e.g. the watcher's dispute and its
+trace).
 The simulated Soroban resource fee is increased by `resourceMarginBps` before
 signing. Per-transaction and rolling daily caps are enforced; a JSON
 `FEE_POLICY_FILE` can override any class, and `AGENT_FEE_PAYER_SECRET` names the

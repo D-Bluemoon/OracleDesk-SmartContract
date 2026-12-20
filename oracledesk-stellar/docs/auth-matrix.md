@@ -161,6 +161,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `cancel_withdraw` | Signer | Holder |
 | `treasury` | `core_accounting_initialized` | View | spec-verified pure read |
 | `treasury` | `core_status` | View | spec-verified pure read |
+| `treasury` | `data_budget` | View | spec-verified pure read |
+| `treasury` | `data_spend_usage` | View | spec-verified pure read |
 | `treasury` | `estimated_unlock` | View | spec-verified pure read |
 | `treasury` | `execute_data_budget` | Permissionless | executable only after the pending-config timelock |
 | `treasury` | `exit_to_successor` | Signer | Holder |
@@ -404,6 +406,21 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `reasoning-registry` | `affected_traces` | View | spec-verified pure read |
 | `reasoning-registry` | `key_bind_message` | View | spec-verified pure read |
 | `reasoning-registry` | `trace_attestation_message` | View | spec-verified pure read |
+| `reasoning-registry` | `commit_trace` | Signer | Agent |
+| `reasoning-registry` | `commit_chained_trace` | Signer | Agent |
+| `reasoning-registry` | `reveal_trace` | Signer | Agent |
+| `reasoning-registry` | `reveal_chained_trace` | Signer | Agent |
+| `reasoning-registry` | `get_trace_commit` | View | spec-verified pure read |
+| `reasoning-registry` | `agent_missed_reveal_count` | View | spec-verified pure read |
+| `reasoning-registry` | `mark_reveal_missed` | Permissionless | deadline facts are on-chain |
+| `reasoning-registry` | `set_missed_reveal_limit` | Signer | Admin |
+| `reasoning-registry` | `missed_reveal_limit` | View | spec-verified pure read |
+| `reasoning-registry` | `forgive_missed_reveals` | Signer | Admin |
+| `reasoning-registry` | `is_trace_revealed_late` | View | spec-verified pure read |
+| `reasoning-registry` | `is_commit_chained` | View | spec-verified pure read |
+| `reasoning-registry` | `trace_flag_window` | View | spec-verified pure read |
+| `reasoning-registry` | `trace_availability_flags` | View | spec-verified pure read |
+| `reasoning-registry` | `get_availability_flag` | View | spec-verified pure read |
 | `router` | `__constructor` | Permissionless | deployment only |
 | `router` | `create_and_reveal` | Signer | Creator |
 | `router` | `agent_create_and_reveal` | Signer | Agent |

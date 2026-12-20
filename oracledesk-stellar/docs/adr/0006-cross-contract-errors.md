@@ -23,17 +23,32 @@ Each contract owns a reserved range. Numeric codes are never reused across a
 boundary, so `Error(Contract, #N)` identifies the emitting contract even before
 you know which one it is:
 
-| Contract            | Range          | Base constant           |
-|---------------------|----------------|-------------------------|
-| `market-core`       | `1..=999`      | (implicit)              |
-| `resolver`          | `1001..=1999`  | `RESOLVER_ERROR_BASE`   |
-| `treasury`          | `2001..=2999`  | `TREASURY_ERROR_BASE`   |
-| `reasoning-registry`| `3001..=3999`  | `REGISTRY_ERROR_BASE`   |
+| Contract               | Range           | Base constant              |
+|------------------------|-----------------|----------------------------|
+| `market-core`          | `1..=999`       | (implicit)                 |
+| `resolver`             | `1001..=1999`   | `RESOLVER_ERROR_BASE`      |
+| `treasury`             | `2001..=2999`   | `TREASURY_ERROR_BASE`      |
+| `reasoning-registry`   | `3001..=3999`   | `REGISTRY_ERROR_BASE`      |
+| `router`               | `4001..=4999`   | `ROUTER_ERROR_BASE`        |
+| `timelock`             | `5001..=5999`   | `TIMELOCK_ERROR_BASE`      |
+| `signer-stake`         | `6001..=6999`   | `SIGNER_STAKE_ERROR_BASE`  |
+| `outcome-token`        | `7001..=7999`   | `OUTCOME_TOKEN_ERROR_BASE` |
+| `outcome-token-factory`| `8001..=8999`   | `OUTCOME_TOKEN_FACTORY_ERROR_BASE` |
+| `test-oracle`          | `9001..=9999`   | `TEST_ORACLE_ERROR_BASE`   |
 
 `market-core` keeps its existing `1..=22` numbering: moving it would change
 the ABI of an already-vendored wasm without a rebuild, and it is already
-disjoint from every caller's range. The other three were renumbered in place
-(variant names unchanged).
+disjoint from every caller's range. The other contracts were renumbered in
+place (variant names unchanged); `treasury`'s migration to `2001..=2999` is
+tracked separately (#498) and `reasoning-registry` was renumbered earlier.
+`scripts/interface-manifest/error-ranges.toml` is the machine-checked copy of
+this table (`make error-ranges`).
+
+Within the resolver's range, own variants occupy `1001..=1099`
+(`RESOLVER_ERROR_BASE = 1000`) and the mapped market-core/registry variants
+occupy `1101..=1199` (`RESOLVER_MAPPED_BASE = 1100`): callee failures that are
+normalised into caller-owned codes get their own sub-range so a mapped code
+can never collide with a resolver-native one.
 
 > Note: the `#[contracterror]` macro requires **integer-literal**
 > discriminants (`soroban-sdk` rejects arbitrary expressions), so the enum

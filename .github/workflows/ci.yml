@@ -240,6 +240,9 @@ jobs:
           INTERFACE_BASE_REF: origin/${{ github.base_ref || 'develop' }}
         run: make interface-check
 
+      - name: Check contract error ranges
+        run: make error-ranges
+
       - name: Fail if committed bindings are stale
         run: git diff --exit-code -- packages/bindings
 

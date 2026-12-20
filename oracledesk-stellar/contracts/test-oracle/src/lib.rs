@@ -65,18 +65,21 @@ pub enum DataKey {
     OldestSlot(Asset),
 }
 
+/// Base discriminant for test-oracle error codes (ADR 0006: 9001..=9999).
+pub const TEST_ORACLE_ERROR_BASE: u32 = 9000;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
-    Unauthorized = 2,
-    UnknownAsset = 3,
-    MisalignedTimestamp = 4,
-    FutureTimestamp = 5,
-    TooManyRecords = 6,
-    InvalidConfig = 7,
-    TooManyAssets = 8,
+    NotInitialized = 9001,
+    Unauthorized = 9002,
+    UnknownAsset = 9003,
+    MisalignedTimestamp = 9004,
+    FutureTimestamp = 9005,
+    TooManyRecords = 9006,
+    InvalidConfig = 9007,
+    TooManyAssets = 9008,
 }
 
 #[contract]

@@ -179,3 +179,127 @@ pub fn extract(wasm: &[u8], contract: &str) -> Result<Manifest, Box<dyn std::err
 pub fn canonical(m: &Manifest) -> Result<String, serde_json::Error> {
     Ok(format!("{}\n", serde_json::to_string_pretty(m)?))
 }
+
+// ─── ADR 0006 error ranges (#480) ────────────────────────────────────────────
+
+/// One error-range violation found by [`check_error_ranges`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeViolation {
+    pub contract: String,
+    pub enum_name: String,
+    pub case: String,
+    pub value: u32,
+    pub kind: ViolationKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViolationKind {
+    /// The case's discriminant falls outside the contract's configured range.
+    OutOfRange { lo: u32, hi: u32 },
+    /// Two configured ranges overlap (or a wasm is missing for a configured
+    /// contract — reported with an empty `enum_name`/`case`).
+    Overlap { other: String },
+    MissingWasm,
+}
+
+/// Names of error enums `contract` imports from other contracts (per
+/// `imports.toml`). Those are attributed to their defining contract and
+/// checked there, not against the importer's range.
+fn imported_error_names(contract: &str, errors: &BTreeMap<String, Definition>) -> BTreeSet<String> {
+    let imports: BTreeMap<String, BTreeMap<String, Vec<String>>> =
+        toml::from_str(include_str!("../imports.toml")).unwrap_or_default();
+    let mut out = BTreeSet::new();
+    if let Some(contracts) = imports.get(contract) {
+        for names in contracts.values() {
+            for name in names {
+                if errors.contains_key(name) {
+                    out.insert(name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Checks one extracted manifest against its contract's range. Error enums
+/// imported from other contracts (per `imports.toml`) are skipped: they are
+/// attributed to and checked under their defining contract.
+pub fn check_manifest(contract: &str, m: &Manifest, lo: u32, hi: u32) -> Vec<RangeViolation> {
+    let mut violations = Vec::new();
+    let imported = imported_error_names(contract, &m.errors);
+    for (enum_name, def) in &m.errors {
+        if imported.contains(enum_name) {
+            continue;
+        }
+        let cases = def
+            .spec
+            .get("cases")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for case in cases {
+            let name = case
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let value = case.get("value").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if value < lo || value > hi {
+                violations.push(RangeViolation {
+                    contract: contract.to_string(),
+                    enum_name: enum_name.clone(),
+                    case: name,
+                    value,
+                    kind: ViolationKind::OutOfRange { lo, hi },
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// Checks every error-enum case of every configured contract against its
+/// ADR 0006 range. Configured ranges must be pairwise disjoint; a contract
+/// named in `ranges` but absent from `wasms` is a `MissingWasm` violation.
+pub fn check_error_ranges(
+    wasms: &BTreeMap<String, Vec<u8>>,
+    ranges: &BTreeMap<String, (u32, u32)>,
+) -> Result<Vec<RangeViolation>, Box<dyn std::error::Error>> {
+    let mut violations = Vec::new();
+
+    // Config sanity first: pairwise disjoint ranges, before any wasm read.
+    let keys: Vec<&String> = ranges.keys().collect();
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            let (alo, ahi) = ranges[*a];
+            let (blo, bhi) = ranges[*b];
+            if alo <= bhi && blo <= ahi {
+                violations.push(RangeViolation {
+                    contract: (*a).clone(),
+                    enum_name: String::new(),
+                    case: String::new(),
+                    value: 0,
+                    kind: ViolationKind::Overlap {
+                        other: (*b).to_string(),
+                    },
+                });
+            }
+        }
+    }
+
+    for (contract, &(lo, hi)) in ranges {
+        let Some(wasm) = wasms.get(contract) else {
+            violations.push(RangeViolation {
+                contract: contract.clone(),
+                enum_name: String::new(),
+                case: String::new(),
+                value: 0,
+                kind: ViolationKind::MissingWasm,
+            });
+            continue;
+        };
+        let manifest = extract(wasm, contract)?;
+        violations.extend(check_manifest(contract, &manifest, lo, hi));
+    }
+    Ok(violations)
+}

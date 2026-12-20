@@ -347,7 +347,7 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
               })
             : await deps.adapter.agentBuyV2(args),
         };
-      }, `buy:${key}`);
+      }, `buy:${key}`, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
       if (submission.kind === "rejected") {
         const rejectedTrace = buildTrace({
           agent: "trader",
