@@ -39,14 +39,14 @@ if (typeof window !== "undefined") {
 export type Asset = {tag: "Stellar", values: readonly [string]} | {tag: "Other", values: readonly [string]};
 
 export const Errors = {
-  1: {message:"NotInitialized"},
-  2: {message:"Unauthorized"},
-  3: {message:"UnknownAsset"},
-  4: {message:"MisalignedTimestamp"},
-  5: {message:"FutureTimestamp"},
-  6: {message:"TooManyRecords"},
-  7: {message:"InvalidConfig"},
-  8: {message:"TooManyAssets"}
+  9001: {message:"NotInitialized"},
+  9002: {message:"Unauthorized"},
+  9003: {message:"UnknownAsset"},
+  9004: {message:"MisalignedTimestamp"},
+  9005: {message:"FutureTimestamp"},
+  9006: {message:"TooManyRecords"},
+  9007: {message:"InvalidConfig"},
+  9008: {message:"TooManyAssets"}
 }
 
 export type DataKey = {tag: "Admin", values: void} | {tag: "Base", values: void} | {tag: "Decimals", values: void} | {tag: "Resolution", values: void} | {tag: "Period", values: void} | {tag: "Assets", values: void} | {tag: "Price", values: readonly [Asset, u64]} | {tag: "LastSlot", values: readonly [Asset]} | {tag: "OldestSlot", values: readonly [Asset]};
@@ -163,7 +163,7 @@ export class Client extends ContractClient {
   constructor(public readonly options: ContractClientOptions) {
     super(
       new ContractSpec([ "AAAAAgAAAE9TRVAtNDAgQXNzZXQgaWRlbnRpZmllci4gVmFyaWFudCBuYW1lcyBhbmQgb3JkZXIgbWF0Y2ggYHJlc29sdmVyOjpPcmFjbGVBc3NldGAuAAAAAAAAAAAFQXNzZXQAAAAAAAACAAAAAQAAAAAAAAAHU3RlbGxhcgAAAAABAAAAEwAAAAEAAAAAAAAABU90aGVyAAAAAAAAAQAAABE=",
-        "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAACAAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAAAEAAAAAAAAADFVuYXV0aG9yaXplZAAAAAIAAAAAAAAADFVua25vd25Bc3NldAAAAAMAAAAAAAAAE01pc2FsaWduZWRUaW1lc3RhbXAAAAAABAAAAAAAAAAPRnV0dXJlVGltZXN0YW1wAAAAAAUAAAAAAAAADlRvb01hbnlSZWNvcmRzAAAAAAAGAAAAAAAAAA1JbnZhbGlkQ29uZmlnAAAAAAAABwAAAAAAAAANVG9vTWFueUFzc2V0cwAAAAAAAAg=",
+        "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAACAAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAIykAAAAAAAAADFVuYXV0aG9yaXplZAAAIyoAAAAAAAAADFVua25vd25Bc3NldAAAIysAAAAAAAAAE01pc2FsaWduZWRUaW1lc3RhbXAAAAAjLAAAAAAAAAAPRnV0dXJlVGltZXN0YW1wAAAAIy0AAAAAAAAADlRvb01hbnlSZWNvcmRzAAAAACMuAAAAAAAAAA1JbnZhbGlkQ29uZmlnAAAAAAAjLwAAAAAAAAANVG9vTWFueUFzc2V0cwAAAAAAIzA=",
         "AAAAAgAAAAAAAAAAAAAAB0RhdGFLZXkAAAAACQAAAAAAAAAAAAAABUFkbWluAAAAAAAAAAAAAAAAAAAEQmFzZQAAAAAAAAAAAAAACERlY2ltYWxzAAAAAAAAAAAAAAAKUmVzb2x1dGlvbgAAAAAAAAAAAAAAAAAGUGVyaW9kAAAAAAAAAAAAAAAAAAZBc3NldHMAAAAAAAEAAAAAAAAABVByaWNlAAAAAAAAAgAAB9AAAAAFQXNzZXQAAAAAAAAGAAAAAQAAAAAAAAAITGFzdFNsb3QAAAABAAAH0AAAAAVBc3NldAAAAAAAAAEAAAAAAAAACk9sZGVzdFNsb3QAAAAAAAEAAAfQAAAABUFzc2V0AAAA",
         "AAAAAAAAAElCYXNlIGFzc2V0IHRoYXQgcHJpY2VzIGFyZSBxdW90ZWQgaW4gKGZvciBleGFtcGxlIGBBc3NldDo6T3RoZXIoIlVTRCIpYCkuAAAAAAAABGJhc2UAAAAAAAAAAQAAB9AAAAAFQXNzZXQAAAA=",
         "AAAAAQAAAENTRVAtNDAgcHJpY2UgcmVjb3JkIHJldHVybmVkIGJ5IGBwcmljZWAsIGBwcmljZXNgLCBhbmQgYGxhc3RwcmljZWAuAAAAAAAAAAAJUHJpY2VEYXRhAAAAAAAAAgAAAAAAAAAFcHJpY2UAAAAAAAALAAAAAAAAAAl0aW1lc3RhbXAAAAAAAAAG",

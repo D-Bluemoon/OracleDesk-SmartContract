@@ -103,7 +103,7 @@
     "agent_trade_and_publish_trace": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Same atomic trade+trace flow, but the trade runs through the caller's treasury (`agent_buy_v2`/`agent_sell_v2`) and the agent is the trace author. The treasury is caller-supplied, so it is checked against the router's market-core both ways before any call is made: a hostile treasury could otherwise make the router publish a trace for a trade that never happened.",
+        "doc": "Same atomic trade+trace flow, but the trade runs through the caller's treasury and the agent is the trace author. The treasury is caller-supplied, so it is checked against the router's market-core both ways before any call is made: a hostile treasury could otherwise make the router publish a trace for a trade that never happened. Unsigned traces are published first, with a decision hash over the exact bounds, and the trade then goes through `agent_buy_traced` / `agent_sell_traced`, which consumes that trace (#503). If the trade fails the whole invocation reverts, trace and chain head included. Signed traces keep the legacy order (`agent_*_v2`, then publish) and are refused with `UnsupportedTracePath` when the treasury's policy is `Required`. The policy is read at execution time, never taken from the caller.",
         "inputs": [
           {
             "doc": "",
@@ -1454,52 +1454,62 @@
           {
             "doc": "`TraceArgs.action` does not match the trade side.",
             "name": "ActionMismatch",
-            "value": 6
+            "value": 4006
           },
           {
             "doc": "The envelope named a different network or market-core.",
             "name": "DomainMismatch",
-            "value": 3
+            "value": 4003
           },
           {
             "doc": "A `price`/`signers` config failed the resolver's own validation rules.",
             "name": "InvalidConfig",
-            "value": 2
+            "value": 4002
           },
           {
             "doc": "Empty or over-long trace content.",
             "name": "InvalidTrace",
-            "value": 4
+            "value": 4004
           },
           {
             "doc": "The downstream trade returned no positive shares.",
             "name": "InvalidTradeResult",
-            "value": 7
+            "value": 4007
           },
           {
             "doc": "",
             "name": "NotInitialized",
-            "value": 1
+            "value": 4001
+          },
+          {
+            "doc": "The treasury consumes traces against a different reasoning registry than the one this router publishes to (#503).",
+            "name": "RegistryMismatch",
+            "value": 4011
           },
           {
             "doc": "The resolver did not store the rule kind that was revealed.",
             "name": "RuleMismatch",
-            "value": 10
+            "value": 4010
           },
           {
             "doc": "The supplied treasury is not wired to this router's market-core.",
             "name": "TreasuryMismatch",
-            "value": 8
+            "value": 4008
           },
           {
             "doc": "The router was asked to reveal a rule variant it does not support.",
             "name": "UnsupportedRule",
-            "value": 5
+            "value": 4005
+          },
+          {
+            "doc": "A signed trace cannot carry a decision, so it cannot satisfy a treasury whose trace policy is `Required` (#503).",
+            "name": "UnsupportedTracePath",
+            "value": 4012
           },
           {
             "doc": "The resolver and market-core point at different contracts.",
             "name": "WiringMismatch",
-            "value": 9
+            "value": 4009
           }
         ],
         "doc": "",

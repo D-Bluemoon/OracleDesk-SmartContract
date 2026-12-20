@@ -76,6 +76,38 @@
         "outputs": []
       }
     },
+    "accept_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Completes a handover. Only the proposed address signs; the outgoing admin is not asked. Fails with `PendingAdminExpired` once `expires_at <= now` (ADR 0007).",
+        "inputs": [],
+        "name": "accept_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "accept_market_core_role": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Accepts the active market-core's pending `propose_treasury`, completing the authenticated wiring handshake. Admin-only, so nobody else can complete a handshake the operator has not finished configuring. The core switch order is: `propose_config(new core)`, wait `config_delay`, `execute_config` (marks the old core legacy), `new_core.propose_treasury(treasury)`, then this call. A legacy or retired core is refused: its namespaced exposure keys would otherwise alias the accounting of the core that replaced it.",
+        "inputs": [],
+        "name": "accept_market_core_role",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "accept_predecessor": {
       "kind": "function_v0",
       "spec": {
@@ -101,7 +133,7 @@
     "acknowledge_drawdown": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "No-op since #501, kept for ABI compatibility: a drawdown halt is cleared by `resume_agents` once PnL has recovered, and unpausing no longer needs an acknowledgement.",
         "inputs": [],
         "name": "acknowledge_drawdown",
         "outputs": [
@@ -109,6 +141,22 @@
             "result": {
               "error_type": "error",
               "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "address"
             }
           }
         ]
@@ -328,7 +376,7 @@
     "agent_count": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Agents ever registered (removed ones included).",
+        "doc": "Agents currently enumerated (removed agents keep their slot until `reclaim_agent_slot`).",
         "inputs": [],
         "name": "agent_count",
         "outputs": [
@@ -764,25 +812,24 @@
         ]
       }
     },
-    "allocate_to_yield": {
+    "allowed": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Whether `op` is permitted in the current mode (ADR 0005 table).",
         "inputs": [
           {
             "doc": "",
-            "name": "amount",
-            "type_": "i128"
-          }
-        ],
-        "name": "allocate_to_yield",
-        "outputs": [
-          {
-            "result": {
-              "error_type": "error",
-              "ok_type": "void"
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "Op"
+              }
             }
           }
+        ],
+        "name": "allowed",
+        "outputs": [
+          "bool"
         ]
       }
     },
@@ -871,6 +918,22 @@
         ]
       }
     },
+    "cancel_admin_transfer": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Clears a pending handover, expired or not.",
+        "inputs": [],
+        "name": "cancel_admin_transfer",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "cancel_agent": {
       "kind": "function_v0",
       "spec": {
@@ -931,6 +994,44 @@
         ]
       }
     },
+    "cancel_deposit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Refunds a pending deposit: always before its epoch was priced, and while paused even after (an emergency exit for capital that never became shares, #489). Returns the refunded `amount`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "cancel_deposit",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_liquidity_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_liquidity_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "cancel_max_mark_age": {
       "kind": "function_v0",
       "spec": {
@@ -963,6 +1064,28 @@
         ]
       }
     },
+    "cancel_op": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Drops a pending op. Admin only.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "kind",
+            "type_": "u32"
+          }
+        ],
+        "name": "cancel_op",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "cancel_price_policy": {
       "kind": "function_v0",
       "spec": {
@@ -974,6 +1097,28 @@
             "result": {
               "error_type": "error",
               "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_redeem": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Returns a pending redeem's escrowed shares to `owner`. Only while the vault is paused (which includes `Mode::Emergency`: an emergency can only be declared from `Paused`, #489) — otherwise the shares settle at their epoch's snapshot instead.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          }
+        ],
+        "name": "cancel_redeem",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "i128"
             }
           }
         ]
@@ -1072,7 +1217,7 @@
     "claim_pool_remainders": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Claims the LP pool remainders of up to `MAX_BATCH` treasury-created markets in one call, delegating to market-core's `claim_pool_remainders` (skips, never aborts on, markets the treasury did not create, markets not settled, or markets already claimed — see `redeem_many` for the batching rationale). (`ROLE_SETTLE`.)",
+        "doc": "Claims the LP pool remainders of up to `max_batch()` treasury-created markets in one call, delegating to market-core's `claim_pool_remainders` (skips, never aborts on, markets the treasury did not create, markets not settled, or markets already claimed — see `redeem_many` for the batching rationale). (`ROLE_SETTLE`.)",
         "inputs": [
           {
             "doc": "",
@@ -1121,6 +1266,22 @@
             "result": {
               "error_type": "error",
               "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "clear_impairment": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#366: admin override that re-enables allocation into an impaired venue.",
+        "inputs": [],
+        "name": "clear_impairment",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
             }
           }
         ]
@@ -1306,6 +1467,77 @@
         ]
       }
     },
+    "data_budget": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The active `DataBudget` for `agent`, if any (#478 view).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "data_budget",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "DataBudget"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "data_spend_usage": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Current sliding-window totals for `agent`'s data spend and the aggregate data-spend window (#478 view): returns `(agent_window_used, global_window_used)`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "data_spend_usage",
+        "outputs": [
+          {
+            "tuple": {
+              "value_types": [
+                "i128",
+                "i128"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "declare_emergency": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Opens `emergency_withdraw`. Only from an admin pause (`NotPaused` otherwise), so a drawdown trip alone can never reach it.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": "symbol"
+          }
+        ],
+        "name": "declare_emergency",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "deposit": {
       "kind": "function_v0",
       "spec": {
@@ -1391,6 +1623,38 @@
             "result": {
               "error_type": "error",
               "ok_type": "i128"
+            }
+          }
+        ]
+      }
+    },
+    "enable_epoch_pricing": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Retires the spot-priced `deposit`/`request_withdraw` paths: from now on only `request_deposit`/`request_redeem` and their epoch settlement move value in and out (#489). Admin-only and irreversible — it only ever removes a capability.",
+        "inputs": [],
+        "name": "enable_epoch_pricing",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "end_emergency": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Ends the emergency and returns to the admin pause it was declared from.",
+        "inputs": [],
+        "name": "end_emergency",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
             }
           }
         ]
@@ -1485,7 +1749,7 @@
     "execute_config": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Applies the pending config once its delay has passed. Permissionless, so execution never depends on the admin being available. A `market_core` change records the old core as legacy: its positions stay where they are (recover them with `legacy_redeem` / `legacy_claim_pool_remainder`), and exposure for the new core is kept under keys namespaced by core so market ids cannot collide. The new core must be pointed at this treasury with its own `set_treasury`.",
+        "doc": "Applies the pending config once its delay has passed. Permissionless, so execution never depends on the admin being available. A `market_core` change records the old core as legacy: its positions stay where they are (recover them with `legacy_redeem` / `legacy_claim_pool_remainder`), and exposure for the new core is kept under keys namespaced by core so market ids cannot collide. The new core is then wired with `new_core.propose_treasury(treasury)` followed by this treasury's `accept_market_core_role`.",
         "inputs": [],
         "name": "execute_config",
         "outputs": [
@@ -1520,12 +1784,50 @@
         ]
       }
     },
+    "execute_liquidity_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "execute_liquidity_policy",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "execute_max_mark_age": {
       "kind": "function_v0",
       "spec": {
         "doc": "",
         "inputs": [],
         "name": "execute_max_mark_age",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "execute_op": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Applies a pending op once its delay has passed. Permissionless: the admin's authority was exercised at proposal time. An op past `expires_at` is cleared and reported with `AdminOpExpired` and returns `Ok(())` so the removal persists; it is never applied.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "kind",
+            "type_": "u32"
+          }
+        ],
+        "name": "execute_op",
         "outputs": [
           {
             "result": {
@@ -1598,7 +1900,7 @@
     "fund_data_spend": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Records a data-spend of `amount` stroops for `agent`. The agent must be active, its `DataBudget` must be active, and the deduction must not exceed the per-agent daily cap. Only the budget's registered `account` may call this.",
+        "doc": "Moves `amount` of collateral to the agent's `DataBudget` account for a paid data signal identified by `purpose_hash` (#478). The agent signs (`ROLE_TRADE`); both the per-agent window and the aggregate `DataGlobalWindow` (capped by `DataGlobalCap` when set) must have room, idle capital must cover the spend after any yield recall, and the amount is booked as a realized loss into the drawdown PnL window before the drawdown check runs.",
         "inputs": [
           {
             "doc": "",
@@ -1609,6 +1911,15 @@
             "doc": "",
             "name": "amount",
             "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "purpose_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
           }
         ],
         "name": "fund_data_spend",
@@ -1849,6 +2160,37 @@
         ]
       }
     },
+    "liquidity_policy": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#366: the active liquidity policy (bands, floor, impairment trigger).",
+        "inputs": [],
+        "name": "liquidity_policy",
+        "outputs": [
+          {
+            "udt": {
+              "name": "LiquidityPolicy"
+            }
+          }
+        ]
+      }
+    },
+    "market_core": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The active market-core. A pure read: market-core calls it from `accept_treasury` to check that this treasury points back at it.",
+        "inputs": [],
+        "name": "market_core",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "address"
+            }
+          }
+        ]
+      }
+    },
     "market_pnl": {
       "kind": "function_v0",
       "spec": {
@@ -1919,6 +2261,17 @@
               }
             }
           }
+        ]
+      }
+    },
+    "max_batch": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Redeems the treasury's positions in up to `MAX_BATCH` markets in one call (market-core issue #15), delegating to market-core's `redeem_many`. `market_ids` must be strictly ascending; markets that cannot be paid out right now are reported as skipped rather than aborting the batch. The single aggregated token transfer at the end amortizes fixed per-call costs, keeping the treasury inside the per-transaction resource limits even when it holds positions in many markets. (`ROLE_SETTLE`.) Maximum number of markets accepted per treasury batch settlement call (#356).",
+        "inputs": [],
+        "name": "max_batch",
+        "outputs": [
+          "u32"
         ]
       }
     },
@@ -2024,6 +2377,25 @@
         ]
       }
     },
+    "migration_carried": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`(basis, reported, carried_used)` for the successor term of NAV (#496). Before withdrawals are encouraged, `reported` must be at least `basis`; a lower value means the successor holds less than this vault sent it, and a higher one is capped away.",
+        "inputs": [],
+        "name": "migration_carried",
+        "outputs": [
+          {
+            "tuple": {
+              "value_types": [
+                "i128",
+                "i128",
+                "i128"
+              ]
+            }
+          }
+        ]
+      }
+    },
     "migration_state": {
       "kind": "function_v0",
       "spec": {
@@ -2051,6 +2423,36 @@
         "name": "migration_version",
         "outputs": [
           "u32"
+        ]
+      }
+    },
+    "mode": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The effective operating mode, derived from [`ModeState`].",
+        "inputs": [],
+        "name": "mode",
+        "outputs": [
+          {
+            "udt": {
+              "name": "Mode"
+            }
+          }
+        ]
+      }
+    },
+    "mode_state": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The independent reasons behind the mode.",
+        "inputs": [],
+        "name": "mode_state",
+        "outputs": [
+          {
+            "udt": {
+              "name": "ModeState"
+            }
+          }
         ]
       }
     },
@@ -2158,6 +2560,47 @@
         ]
       }
     },
+    "pause": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Admin pause. Instant: it only reduces what can happen.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": "symbol"
+          }
+        ],
+        "name": "pause",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "pending_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The pending handover, if any. An expired proposal stays readable until it is accepted (which fails) or cancelled.",
+        "inputs": [],
+        "name": "pending_admin",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingAdmin"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "pending_agent": {
       "kind": "function_v0",
       "spec": {
@@ -2246,6 +2689,31 @@
         ]
       }
     },
+    "pending_op": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "kind",
+            "type_": "u32"
+          }
+        ],
+        "name": "pending_op",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingAdminOp"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "pending_price_policy": {
       "kind": "function_v0",
       "spec": {
@@ -2305,6 +2773,28 @@
         ]
       }
     },
+    "propose_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Starts a two-step handover of the admin role. Overwrites any pending proposal. The new admin must call `accept_admin` itself, so a typo cannot hand control to an address nobody holds.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_admin",
+            "type_": "address"
+          }
+        ],
+        "name": "propose_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "propose_config": {
       "kind": "function_v0",
       "spec": {
@@ -2326,6 +2816,32 @@
             "result": {
               "error_type": "error",
               "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "propose_op": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Queues a capital-moving or breaker-weakening admin op. It becomes executable after `config_delay()` (the same floor as `propose_config`) and lapses `OP_EXPIRY_SECS` later. Only static checks run here; every op is re-validated against live state by `execute_op`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "AdminOp"
+              }
+            }
+          }
+        ],
+        "name": "propose_op",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
             }
           }
         ]
@@ -2535,10 +3051,36 @@
         ]
       }
     },
+    "rebalance_yield": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#366: permissionless keeper entrypoint. Recalls idle capital up to the policy target whenever the queue is owed money or idle has fallen below the low watermark (partially, when the pool is thin), serves queued withdrawal tickets head-first, and supplies idle above the high watermark back into Blend when the venue is enabled and healthy. The one-ledger cool-down prevents same-ledger supply/recall ping-pong.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "max_tickets",
+            "type_": "u32"
+          }
+        ],
+        "name": "rebalance_yield",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "RebalanceReport"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "recall_from_yield": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "#366: admin recall. Routes through `recall_up_to`, so a pool that can only return part of the ask books the balance delta it actually delivered instead of failing (or stranding) the whole amount.",
         "inputs": [
           {
             "doc": "",
@@ -2551,7 +3093,7 @@
           {
             "result": {
               "error_type": "error",
-              "ok_type": "void"
+              "ok_type": "i128"
             }
           }
         ]
@@ -2615,6 +3157,28 @@
         ]
       }
     },
+    "reclaim_agent_slot": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Frees the enumeration slot of an inactive agent with no live usage.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          }
+        ],
+        "name": "reclaim_agent_slot",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "redeem": {
       "kind": "function_v0",
       "spec": {
@@ -2645,7 +3209,7 @@
     "redeem_many": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Redeems the treasury's positions in up to `MAX_BATCH` markets in one call (market-core issue #15), delegating to market-core's `redeem_many`. `market_ids` must be strictly ascending; markets that cannot be paid out right now are reported as skipped rather than aborting the batch. The single aggregated token transfer at the end amortizes fixed per-call costs, keeping the treasury inside the per-transaction resource limits even when it holds positions in many markets. (`ROLE_SETTLE`.)",
+        "doc": "",
         "inputs": [
           {
             "doc": "",
@@ -2725,6 +3289,60 @@
         ]
       }
     },
+    "request_deposit": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Escrows `amount` of collateral for the epoch-priced path (#489, ADR 0005): the tokens move in now, but no shares are minted yet — `settle_deposit` mints them at the closing snapshot of the returned epoch (the current epoch + 1, i.e. the next `close_epoch` that starts it plus its own close: at least one full epoch away). Repeated calls in the same epoch merge into one pending deposit; a call that would straddle an already-priced epoch fails with `PendingNotSettled`. While the deposit is pending it is excluded from NAV (`PendingDepositTotal`) and is refundable via `cancel_deposit`.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "from",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "amount",
+            "type_": "i128"
+          }
+        ],
+        "name": "request_deposit",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "request_redeem": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Moves `shares` out of `owner`'s balance into escrow for the epoch-priced path (#489, ADR 0005). The shares stay in `TotalShares` (so the closing snapshot prices them with everyone else) but can no longer be transferred or spot-withdrawn. `settle_redeem` pays them at that snapshot; while the vault is paused `cancel_redeem` gives them back. Returns the settlement epoch (current + 1).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "shares",
+            "type_": "i128"
+          }
+        ],
+        "name": "request_redeem",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
     "request_withdraw": {
       "kind": "function_v0",
       "spec": {
@@ -2759,12 +3377,12 @@
         ]
       }
     },
-    "reset_pnl_window": {
+    "resume_agents": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Clears the drawdown halt once the realized window PnL is back within `max_drawdown` (`NotRecovered` otherwise). Leaves any admin pause.",
         "inputs": [],
-        "name": "reset_pnl_window",
+        "name": "resume_agents",
         "outputs": [
           {
             "result": {
@@ -2911,7 +3529,7 @@
     "set_data_global_cap": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Sets the network-wide global ceiling for all data budgets. Admin only. Setting `cap` to 0 removes the ceiling.",
+        "doc": "Lowers the network-wide ceiling for all data budgets. Admin only and instant, because it only tightens: `cap` must be positive and below the current ceiling (any positive cap tightens \"no ceiling\"). Raising or removing the ceiling is `AdminOp::RaiseDataGlobalCap`, which waits `config_delay()` (#500).",
         "inputs": [
           {
             "doc": "",
@@ -2930,23 +3548,22 @@
         ]
       }
     },
-    "set_drawdown_config": {
+    "set_liquidity_policy": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Admin-set liquidity policy. Tightening (raising the idle bands or the floor, or lowering the impairment trigger) applies immediately; loosening goes through the config timelock exactly like `propose_trace_policy` (#366).",
         "inputs": [
           {
             "doc": "",
-            "name": "max_drawdown",
-            "type_": "i128"
-          },
-          {
-            "doc": "",
-            "name": "window_days",
-            "type_": "u32"
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "LiquidityPolicy"
+              }
+            }
           }
         ],
-        "name": "set_drawdown_config",
+        "name": "set_liquidity_policy",
         "outputs": [
           {
             "result": {
@@ -2982,7 +3599,7 @@
     "set_paused": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Compatibility wrapper (#501): `set_paused(true)` is `pause(\"admin\")` and `set_paused(false)` is `unpause()`. It never clears a drawdown halt; that is `resume_agents`.",
         "inputs": [
           {
             "doc": "",
@@ -3027,37 +3644,10 @@
         ]
       }
     },
-    "set_yield_venue": {
-      "kind": "function_v0",
-      "spec": {
-        "doc": "",
-        "inputs": [
-          {
-            "doc": "",
-            "name": "pool",
-            "type_": "address"
-          },
-          {
-            "doc": "",
-            "name": "max_allocation",
-            "type_": "i128"
-          }
-        ],
-        "name": "set_yield_venue",
-        "outputs": [
-          {
-            "result": {
-              "error_type": "error",
-              "ok_type": "void"
-            }
-          }
-        ]
-      }
-    },
     "settle_deposit": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Mints the pending deposit at its epoch's closing snapshot `(nav, supply)`, so every deposit queued for that epoch gets the same price regardless of settlement order (#489). Requires the target epoch to have closed; returns the shares minted.",
         "inputs": [
           {
             "doc": "",
@@ -3146,7 +3736,7 @@
     "settle_redeem": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "Pays the pending redeem at its epoch's closing snapshot `(nav, supply)`: `min(assets, free)` now, the rest queued as a normal `WithdrawTicket` (#489). The escrowed shares leave `TotalShares` here — they were already out of the owner's balance, so nothing is burned twice. Returns the amount paid immediately.",
         "inputs": [
           {
             "doc": "",
@@ -3251,6 +3841,21 @@
         ]
       }
     },
+    "trace_registry": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The reasoning registry traced trades are consumed against (#503), so a caller such as the router can check it publishes to the same one.",
+        "inputs": [],
+        "name": "trace_registry",
+        "outputs": [
+          {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        ]
+      }
+    },
     "transfer_shares": {
       "kind": "function_v0",
       "spec": {
@@ -3326,6 +3931,37 @@
         ]
       }
     },
+    "unpause": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Clears the admin pause only; a drawdown halt stays. Refused while an emergency is declared (`end_emergency` first).",
+        "inputs": [],
+        "name": "unpause",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "venue_health": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#366: rolling recall-failure accounting behind venue impairment.",
+        "inputs": [],
+        "name": "venue_health",
+        "outputs": [
+          {
+            "udt": {
+              "name": "VenueHealth"
+            }
+          }
+        ]
+      }
+    },
     "window_pnl": {
       "kind": "function_v0",
       "spec": {
@@ -3337,33 +3973,6 @@
             "result": {
               "error_type": "error",
               "ok_type": "i128"
-            }
-          }
-        ]
-      }
-    },
-    "withdraw": {
-      "kind": "function_v0",
-      "spec": {
-        "doc": "",
-        "inputs": [
-          {
-            "doc": "",
-            "name": "to",
-            "type_": "address"
-          },
-          {
-            "doc": "",
-            "name": "amount",
-            "type_": "i128"
-          }
-        ],
-        "name": "withdraw",
-        "outputs": [
-          {
-            "result": {
-              "error_type": "error",
-              "ok_type": "void"
             }
           }
         ]
@@ -3396,6 +4005,60 @@
     }
   },
   "types": {
+    "AdminOp": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "Supply idle collateral to the venue that was live at proposal time.",
+              "name": "AllocateToYield",
+              "type_": [
+                "i128"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "Raise (or, with 0, remove) the network-wide data-budget ceiling.",
+              "name": "RaiseDataGlobalCap",
+              "type_": [
+                "i128"
+              ]
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Zero the realized-PnL window. Refused while the breaker is tripped.",
+              "name": "ResetPnlWindow"
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "`(max_drawdown, window_days)`.",
+              "name": "SetDrawdownConfig",
+              "type_": [
+                "i128",
+                "u32"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "Point the vault at a lending pool with an allocation ceiling.",
+              "name": "SetYieldVenue",
+              "type_": [
+                "address",
+                "i128"
+              ]
+            }
+          }
+        ],
+        "doc": "Capital-moving and breaker-weakening admin powers. Each goes through `propose_op` -> `config_delay()` -> `execute_op` (#500) and is re-validated against current state when it executes.",
+        "lib": "",
+        "name": "AdminOp"
+      }
+    },
     "AgentPolicy": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -3703,6 +4366,31 @@
         "name": "DailyUsage"
       }
     },
+    "DataBudget": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Per-agent paid-signal budget enforced on-chain (issue #318). `max_daily` is in collateral units (7-decimal USDC SAC stroops). The agent's spend is tracked via the same 25-bucket sliding window as trade volume; only `fund_data_spend` deducts against this cap.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "account",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "active",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "max_daily",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "DataBudget"
+      }
+    },
     "DisputableSignerConfig": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -3996,6 +4684,46 @@
         "name": "HybridConfigV2"
       }
     },
+    "LiquidityPolicy": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#366: how much idle collateral the treasury keeps versus what it parks in Blend, plus the impairment trigger for failed or short recalls. Bands are shares of NAV in bps and must satisfy `low < target < high <= BPS`; a hysteresis band (recall below `low`, supply above `high`) keeps the keeper from oscillating, and the one-ledger cool-down in `rebalance_yield` keeps a single ledger from seeing both directions.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "failure_window_secs",
+            "type_": "u64"
+          },
+          {
+            "doc": "Supply idle above this share of NAV back into Blend.",
+            "name": "high_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "Recall idle up to at least this share of NAV.",
+            "name": "low_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "Consecutive failed or short recalls (within `failure_window_secs`) that mark the venue impaired.",
+            "name": "max_failures",
+            "type_": "u32"
+          },
+          {
+            "doc": "Absolute idle floor; defaults to `max_daily` so the daily cap is always spendable without touching Blend.",
+            "name": "min_idle",
+            "type_": "i128"
+          },
+          {
+            "doc": "Idle target, bps of NAV (e.g. 1500 = 15%).",
+            "name": "target_idle_bps",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "LiquidityPolicy"
+      }
+    },
     "MarkRecord": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -4222,6 +4950,110 @@
         "name": "MigrationState"
       }
     },
+    "Mode": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "A drawdown tripped: agents may not open or add exposure, but may reduce it. Depositors keep their normal exit (queued withdrawals at NAV).",
+              "name": "AgentsHalted"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "The admin declared an emergency (only from `Paused`): the in-kind/idle `emergency_withdraw` exit opens, and queueing new withdrawals closes.",
+              "name": "Emergency"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "Everything runs.",
+              "name": "Normal"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "The admin paused the treasury: no deposits and no agent trading.",
+              "name": "Paused"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "The admin chose an orderly wind-down (`set_mode(Unwinding)`, #150): agents may not open or add exposure, but may sell (see `unwind_sell` and the per-market exit floors), and everything else runs as in `Normal`.",
+              "name": "Unwinding"
+            }
+          }
+        ],
+        "doc": "What the treasury is doing right now, derived from [`ModeState`] with the priority `Emergency > Paused > AgentsHalted > Unwinding > Normal`.",
+        "lib": "",
+        "name": "Mode"
+      }
+    },
+    "ModeState": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Why the treasury is not in `Normal`. Each reason is stored independently, so clearing one never clears another.",
+        "fields": [
+          {
+            "doc": "Ledger time of the admin pause. Cleared by `unpause` / `set_paused(false)`.",
+            "name": "admin_pause_at",
+            "type_": {
+              "option": {
+                "value_type": "u64"
+              }
+            }
+          },
+          {
+            "doc": "The reason the admin gave (`admin` for `set_paused(true)`; `legacy` for a pause read from the pre-#272 flags). Set with `admin_pause_at`.",
+            "name": "admin_pause_reason",
+            "type_": {
+              "option": {
+                "value_type": "symbol"
+              }
+            }
+          },
+          {
+            "doc": "Ledger time a drawdown halted the agents. Cleared by `resume_agents`.",
+            "name": "drawdown_halt",
+            "type_": {
+              "option": {
+                "value_type": "u64"
+              }
+            }
+          },
+          {
+            "doc": "Ledger time the admin declared an emergency. Cleared by `end_emergency`.",
+            "name": "emergency_at",
+            "type_": {
+              "option": {
+                "value_type": "u64"
+              }
+            }
+          },
+          {
+            "doc": "The reason the admin gave. Set with `emergency_at`.",
+            "name": "emergency_reason",
+            "type_": {
+              "option": {
+                "value_type": "symbol"
+              }
+            }
+          },
+          {
+            "doc": "Ledger time the admin set `Unwinding`. Cleared by `set_mode(Normal)`.",
+            "name": "unwinding_at",
+            "type_": {
+              "option": {
+                "value_type": "u64"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "ModeState"
+      }
+    },
     "NavDetail": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -4265,6 +5097,82 @@
         ],
         "lib": "",
         "name": "NetPosition"
+      }
+    },
+    "Op": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "`agent_create_market`, `agent_create_market_and_reveal`, `agent_buy`, `agent_buy_v2`: anything that opens or adds exposure.",
+              "name": "AgentOpen"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`agent_sell`, `agent_sell_v2`, `close_trade`: anything that reduces it.",
+              "name": "AgentReduce"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`redeem`, `claim_pool_remainder`, the batch variants and `agent_claim_lp_fees`: bringing collateral home after resolution.",
+              "name": "AgentSettle"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`claim_withdraw` (pays a ticket that already exists).",
+              "name": "ClaimWithdraw"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`deposit`.",
+              "name": "Deposit"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`emergency_withdraw`.",
+              "name": "EmergencyWithdraw"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`migrate_market`.",
+              "name": "Migrate"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`settle_market`, `realize`, `collect_market_fees`: permissionless settlement.",
+              "name": "PermissionlessSettle"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`request_withdraw`.",
+              "name": "RequestWithdraw"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`allocate_to_yield`.",
+              "name": "YieldAllocate"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "`recall_from_yield`.",
+              "name": "YieldRecall"
+            }
+          }
+        ],
+        "doc": "A class of state-changing entrypoint. Every one the treasury exposes maps to exactly one `Op` (or is pure admin configuration, which is never gated; see the `matrix` test in `lib.rs`).",
+        "lib": "",
+        "name": "Op"
       }
     },
     "OpenMarket": {
@@ -4335,6 +5243,60 @@
         "doc": "",
         "lib": "",
         "name": "Outcome"
+      }
+    },
+    "PendingAdmin": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Note that market-core errors reach callers of treasury entrypoints with market-core's own codes, which are numerically disjoint from this contract's `2001..=2999` range. The one market-core error a trade's own bounds can cause, `SlippageExceeded`, is remapped to [`Error::SlippageExceeded`]. A proposed admin handover (#62). Absent when no transfer is pending.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "address",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "expires_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingAdmin"
+      }
+    },
+    "PendingAdminOp": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "executable_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "expires_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "AdminOp"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "proposed_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingAdminOp"
       }
     },
     "PendingAgent": {
@@ -4678,6 +5640,36 @@
         ],
         "lib": "",
         "name": "Realized"
+      }
+    },
+    "RebalanceReport": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Result of one `rebalance_yield` run (#366).",
+        "fields": [
+          {
+            "doc": "",
+            "name": "idle_after",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "paid",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "recalled",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "supplied",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "RebalanceReport"
       }
     },
     "ResolutionSpec": {
@@ -5085,6 +6077,31 @@
         "name": "Valuation"
       }
     },
+    "VenueHealth": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#366: rolling recall-failure accounting behind venue impairment.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "failures",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "impaired",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "window_start",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "VenueHealth"
+      }
+    },
     "WeightedKey": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -5176,567 +6193,622 @@
           {
             "doc": "`retire_core` before `init_core_accounting` has run.",
             "name": "AccountingNotInitialized",
-            "value": 80
+            "value": 2113
           },
           {
             "doc": "",
             "name": "AgentDailyCapExceeded",
-            "value": 13
+            "value": 2013
           },
           {
             "doc": "",
             "name": "AgentStillActive",
-            "value": 108
+            "value": 2108
           },
           {
             "doc": "",
             "name": "AgentUsageLive",
-            "value": 109
+            "value": 2109
           },
           {
             "doc": "",
             "name": "AlreadyMigrated",
-            "value": 86
+            "value": 2086
           },
           {
             "doc": "",
             "name": "BelowExitFloor",
-            "value": 96
+            "value": 2096
           },
           {
             "doc": "Close-date bucket exposure would exceed its cap (#49).",
             "name": "BucketCapExceeded",
-            "value": 60
+            "value": 2060
           },
           {
             "doc": "`cancel_withdraw` before `created_at + MIN_CANCEL_DELAY`.",
             "name": "CancelTooEarly",
-            "value": 78
+            "value": 2111
           },
           {
             "doc": "",
             "name": "CapitalReserved",
-            "value": 19
+            "value": 2019
           },
           {
             "doc": "Category exposure would exceed its correlation cap (#49).",
             "name": "CategoryCapExceeded",
-            "value": 59
+            "value": 2059
           },
           {
             "doc": "",
             "name": "CategoryNotAllowed",
-            "value": 53
+            "value": 2053
           },
           {
             "doc": "",
             "name": "CloseTimeTooFar",
-            "value": 52
+            "value": 2052
           },
           {
             "doc": "",
             "name": "CloseTimeTooSoon",
-            "value": 51
+            "value": 2051
           },
           {
             "doc": "",
             "name": "CollateralNotAllowed",
-            "value": 98
+            "value": 2098
           },
           {
             "doc": "The current market-core cannot be retired.",
             "name": "CoreIsCurrent",
-            "value": 82
+            "value": 2105
           },
           {
             "doc": "`retire_core` while the core still has index entries or open exposure.",
             "name": "CoreNotDrained",
-            "value": 81
+            "value": 2104
           },
           {
             "doc": "`sweep_retired` on a core that is not retired.",
             "name": "CoreNotRetired",
-            "value": 88
+            "value": 2088
           },
           {
             "doc": "The core was retired; it can never be current or legacy again.",
             "name": "CoreRetired",
-            "value": 79
+            "value": 2112
           },
           {
             "doc": "",
             "name": "CreationRateExceeded",
-            "value": 50
+            "value": 2050
           },
           {
             "doc": "",
             "name": "DailyCapExceeded",
-            "value": 7
+            "value": 2007
+          },
+          {
+            "doc": "`fund_data_spend` would push aggregate data spend over `DataGlobalCap` (#478).",
+            "name": "DataGlobalCapExceeded",
+            "value": 2126
           },
           {
             "doc": "",
             "name": "DepositTooSmall",
-            "value": 20
+            "value": 2020
           },
           {
             "doc": "",
             "name": "DrawdownTripped",
-            "value": 46
+            "value": 2046
           },
           {
             "doc": "The treasury is in `Mode::Emergency`: only settlement, claiming existing withdrawal tickets and `emergency_withdraw` are open (#272).",
             "name": "EmergencyMode",
-            "value": 99
+            "value": 2099
           },
           {
             "doc": "",
             "name": "EpochNotClosed",
-            "value": 106
+            "value": 2116
           },
           {
             "doc": "",
             "name": "EpochNotReady",
-            "value": 105
+            "value": 2115
+          },
+          {
+            "doc": "Spot `deposit`/`request_withdraw` are retired: the vault runs on `request_deposit`/`request_redeem` and their epoch settlement.",
+            "name": "EpochPricingActive",
+            "value": 2125
           },
           {
             "doc": "",
             "name": "HoldingPeriod",
-            "value": 104
+            "value": 2114
           },
           {
             "doc": "",
             "name": "IncompatibleSuccessor",
-            "value": 85
+            "value": 2085
           },
           {
             "doc": "",
             "name": "InsufficientBalance",
-            "value": 9
+            "value": 2009
           },
           {
             "doc": "",
             "name": "InsufficientShares",
-            "value": 21
+            "value": 2021
           },
           {
             "doc": "",
             "name": "InvalidAmount",
-            "value": 4
+            "value": 2004
           },
           {
             "doc": "",
             "name": "InvalidConfig",
-            "value": 3
+            "value": 2003
           },
           {
             "doc": "",
             "name": "InvalidDrawdownConfig",
-            "value": 47
+            "value": 2047
           },
           {
             "doc": "",
             "name": "InvalidExitFloor",
-            "value": 97
+            "value": 2097
+          },
+          {
+            "doc": "`set_liquidity_policy` given bands outside `low < target < high <= BPS` or a non-positive failure window.",
+            "name": "InvalidLiquidityPolicy",
+            "value": 2127
           },
           {
             "doc": "",
             "name": "InvalidPricePolicy",
-            "value": 26
+            "value": 2026
           },
           {
             "doc": "",
             "name": "InvalidResolution",
-            "value": 63
+            "value": 2063
           },
           {
             "doc": "",
             "name": "LegacyCoreUnknown",
-            "value": 17
+            "value": 2017
           },
           {
             "doc": "",
             "name": "MarkBatchTooLarge",
-            "value": 76
+            "value": 2076
           },
           {
             "doc": "",
             "name": "MarketCapExceeded",
-            "value": 6
+            "value": 2006
           },
           {
             "doc": "`redeem` / `claim_pool_remainder` on a market that `finalize_market` closed (#351); `settle_market` or `sweep_closed_markets` books it.",
             "name": "MarketClosedOut",
-            "value": 107
+            "value": 2107
           },
           {
             "doc": "",
             "name": "MarketCoreAlreadyClaimed",
-            "value": 35
+            "value": 2035
           },
           {
             "doc": "market-core `PriceImpactTooHigh` / `PriceBandExceeded`: the trade tripped the market's breaker (both reject the whole invocation, so callers cannot tell them apart and share one variant).",
             "name": "MarketCoreBreakerTripped",
-            "value": 113
+            "value": 2120
           },
           {
             "doc": "",
             "name": "MarketCoreCallFailed",
-            "value": 40
+            "value": 2040
           },
           {
             "doc": "market-core `CollateralShortfall`: inbound collateral delivered fewer units than the trade expected.",
             "name": "MarketCoreCollateralShortfall",
-            "value": 114
+            "value": 2121
           },
           {
             "doc": "market-core `DeadlineExpired`: a `_v2` trade whose `deadline` passed.",
             "name": "MarketCoreDeadlineExpired",
-            "value": 111
+            "value": 2118
           },
           {
             "doc": "",
             "name": "MarketCoreError",
-            "value": 45
+            "value": 2045
           },
           {
             "doc": "",
             "name": "MarketCoreInsufficientLiquidity",
-            "value": 33
+            "value": 2033
           },
           {
             "doc": "",
             "name": "MarketCoreInsufficientShares",
-            "value": 34
+            "value": 2034
           },
           {
             "doc": "",
             "name": "MarketCoreInvalidAmount",
-            "value": 37
+            "value": 2037
           },
           {
             "doc": "market-core `InvalidCloseTime` / `InvalidProbability` / `InvalidFee` / `MarketTooLarge`: `create_market` parameters the core rejects.",
             "name": "MarketCoreInvalidMarketParams",
-            "value": 115
+            "value": 2122
           },
           {
             "doc": "market-core `LimitPriceExceeded`: a `_v2` trade worse than its limit.",
             "name": "MarketCoreLimitPriceExceeded",
-            "value": 112
+            "value": 2119
           },
           {
             "doc": "",
             "name": "MarketCoreMarketClosed",
-            "value": 32
+            "value": 2032
           },
           {
             "doc": "",
             "name": "MarketCoreMarketNotFound",
-            "value": 29
+            "value": 2029
           },
           {
             "doc": "",
             "name": "MarketCoreMarketNotOpen",
-            "value": 31
+            "value": 2031
           },
           {
             "doc": "",
             "name": "MarketCoreNotFinal",
-            "value": 30
+            "value": 2030
           },
           {
             "doc": "",
             "name": "MarketCoreNothingToRedeem",
-            "value": 36
+            "value": 2036
           },
           {
             "doc": "",
             "name": "MarketCoreOverflow",
-            "value": 38
+            "value": 2038
           },
           {
             "doc": "market-core `Paused`: `create_market` / `buy_v2` / `sell_v2` while the market-core admin pause is on.",
             "name": "MarketCorePaused",
-            "value": 110
+            "value": 2117
           },
           {
             "doc": "market-core `RedemptionClosed` on a non-settlement redeem path (the settlement paths special-case it into `MarketClosedOut` / a sweep).",
             "name": "MarketCoreRedemptionClosed",
-            "value": 116
+            "value": 2123
           },
           {
             "doc": "",
             "name": "MarketCoreSlippageExceeded",
-            "value": 39
+            "value": 2039
           },
           {
             "doc": "The market is `Disputed`: finalization is frozen (#273).",
             "name": "MarketDisputed",
-            "value": 103
+            "value": 2103
           },
           {
             "doc": "",
             "name": "MarketNotFinal",
-            "value": 44
+            "value": 2044
           },
           {
             "doc": "",
             "name": "MarketNotOpen",
-            "value": 8
+            "value": 2008
           },
           {
             "doc": "",
             "name": "MigrationInProgress",
-            "value": 83
+            "value": 2083
           },
           {
             "doc": "",
             "name": "MigrationNotReady",
-            "value": 84
+            "value": 2084
           },
           {
             "doc": "",
             "name": "NetExposureExceeded",
-            "value": 12
+            "value": 2012
           },
           {
             "doc": "`accept_admin`/`cancel_admin_transfer` called with nothing proposed.",
             "name": "NoPendingAdmin",
-            "value": 61
+            "value": 2061
           },
           {
             "doc": "",
             "name": "NoPendingConfig",
-            "value": 16
+            "value": 2016
           },
           {
             "doc": "",
             "name": "NoPendingOp",
-            "value": 95
+            "value": 2095
           },
           {
             "doc": "",
             "name": "NoSuccessor",
-            "value": 11
+            "value": 2011
           },
           {
             "doc": "",
             "name": "NotAcknowledged",
-            "value": 48
+            "value": 2048
           },
           {
             "doc": "",
             "name": "NotInitialized",
-            "value": 1
+            "value": 2001
           },
           {
             "doc": "",
             "name": "NotPaused",
-            "value": 28
+            "value": 2028
           },
           {
             "doc": "`resume_agents`: the realized window PnL has not recovered above `-max_drawdown` (reset the window or wait for old losses to expire) (#272).",
             "name": "NotRecovered",
-            "value": 100
+            "value": 2100
           },
           {
             "doc": "",
             "name": "NothingToPay",
-            "value": 23
+            "value": 2023
           },
           {
             "doc": "",
             "name": "OpExpired",
-            "value": 94
+            "value": 2094
           },
           {
             "doc": "",
             "name": "OpNotReady",
-            "value": 93
+            "value": 2093
           },
           {
             "doc": "Past `close_time + RESOLUTION_GRACE_SECS`: the market can already be voided (#273).",
             "name": "PastResolutionDeadline",
-            "value": 90
+            "value": 2090
           },
           {
             "doc": "",
             "name": "Paused",
-            "value": 10
+            "value": 2010
           },
           {
             "doc": "A proposed admin handover was not accepted within its `expires_at`.",
             "name": "PendingAdminExpired",
-            "value": 62
+            "value": 2062
+          },
+          {
+            "doc": "A second `request_deposit`/`request_redeem` arrived while an earlier one still awaits its settlement epoch; settle or cancel it first.",
+            "name": "PendingNotSettled",
+            "value": 2124
           },
           {
             "doc": "",
             "name": "PolicyLoosening",
-            "value": 54
+            "value": 2054
           },
           {
             "doc": "",
             "name": "PriceImpactExceeded",
-            "value": 25
+            "value": 2025
           },
           {
             "doc": "",
             "name": "PriceOutOfBand",
-            "value": 24
+            "value": 2024
           },
           {
             "doc": "A signer proposal is pending and the policy blocks buys then (#273).",
             "name": "ProposalOpen",
-            "value": 89
+            "value": 2089
           },
           {
             "doc": "",
             "name": "ProposalPending",
-            "value": 14
+            "value": 2014
+          },
+          {
+            "doc": "`rebalance_yield` within one ledger of the previous rebalance (cool-down against same-ledger supply/recall ping-pong).",
+            "name": "RebalanceCooldown",
+            "value": 2128
           },
           {
             "doc": "A call to the resolver failed (#273).",
             "name": "ResolverCallFailed",
-            "value": 92
+            "value": 2092
           },
           {
             "doc": "",
             "name": "SeedCapExceeded",
-            "value": 49
+            "value": 2049
           },
           {
             "doc": "",
             "name": "SlippageExceeded",
-            "value": 27
+            "value": 2027
           },
           {
             "doc": "The market's spec kind is not in `allowed_specs` (#273).",
             "name": "SpecKindNotAllowed",
-            "value": 102
+            "value": 2102
           },
           {
             "doc": "The market's resolution spec was never revealed to its resolver, or a resolver accepted `register_spec_v2` and stored nothing (#273).",
             "name": "SpecNotRevealed",
-            "value": 101
+            "value": 2101
           },
           {
             "doc": "",
             "name": "StaleMarks",
-            "value": 75
+            "value": 2075
           },
           {
             "doc": "The ticket predates #277 (no `TicketMeta`) and cannot be cancelled; it still drains and can be transferred.",
             "name": "TicketNotCancellable",
-            "value": 77
+            "value": 2110
           },
           {
             "doc": "",
             "name": "TicketNotFound",
-            "value": 22
+            "value": 2022
           },
           {
             "doc": "",
             "name": "TimelockActive",
-            "value": 15
+            "value": 2015
           },
           {
             "doc": "Closer to `close_time` than `min_secs_to_close` (#273).",
             "name": "TooCloseToClose",
-            "value": 91
+            "value": 2091
           },
           {
             "doc": "`KnownCores` is full; retire a drained legacy core first.",
             "name": "TooManyCores",
-            "value": 87
+            "value": 2106
           },
           {
             "doc": "",
             "name": "TooManyOpenMarkets",
-            "value": 18
+            "value": 2018
+          },
+          {
+            "doc": "The trace's agent is not `Active` now: retired, or revoked after the trace was published (registry `AgentNotActive = 3028`).",
+            "name": "TraceAgentInactive",
+            "value": 2130
           },
           {
             "doc": "",
             "name": "TraceAgentMismatch",
-            "value": 67
+            "value": 2067
+          },
+          {
+            "doc": "The trace was published at or after its agent's revocation `effective_from` (registry `TraceAgentRevoked = 3061`).",
+            "name": "TraceAgentRevoked",
+            "value": 2131
           },
           {
             "doc": "",
             "name": "TraceConsumed",
-            "value": 70
+            "value": 2070
           },
           {
             "doc": "",
             "name": "TraceDecisionMismatch",
-            "value": 65
+            "value": 2065
           },
           {
             "doc": "",
             "name": "TraceFlagged",
-            "value": 68
+            "value": 2068
+          },
+          {
+            "doc": "The trace's signing key was reported compromised at or before its publication (registry `TraceKeyCompromised = 3062`).",
+            "name": "TraceKeyCompromised",
+            "value": 2132
           },
           {
             "doc": "",
             "name": "TraceMismatch",
-            "value": 66
+            "value": 2066
           },
           {
             "doc": "",
             "name": "TracePolicyNotPending",
-            "value": 73
+            "value": 2073
           },
           {
             "doc": "",
             "name": "TracePolicyPending",
-            "value": 72
+            "value": 2072
           },
           {
             "doc": "",
             "name": "TraceRegistryCallFailed",
-            "value": 71
+            "value": 2071
           },
           {
-            "doc": "",
+            "doc": "The vault epoch a deposit/redeem settles against is missing.",
             "name": "TraceRequired",
-            "value": 64
+            "value": 2064
+          },
+          {
+            "doc": "The trace's agent passed the registry's missed-reveal limit (registry `RevealPenaltyActive = 3063`).",
+            "name": "TraceRevealPenalty",
+            "value": 2133
           },
           {
             "doc": "",
             "name": "TraceStale",
-            "value": 69
+            "value": 2069
           },
           {
             "doc": "",
             "name": "TraceTimelockActive",
-            "value": 74
+            "value": 2074
           },
           {
             "doc": "",
             "name": "TradeCapExceeded",
-            "value": 5
+            "value": 2005
           },
           {
             "doc": "",
             "name": "Unauthorized",
-            "value": 2
+            "value": 2002
+          },
+          {
+            "doc": "A pending `AllocateToYield` was proposed against a different yield venue than the one now configured (#500).",
+            "name": "VenueChanged",
+            "value": 2134
           },
           {
             "doc": "",
             "name": "VenueHasPrincipal",
-            "value": 58
+            "value": 2058
+          },
+          {
+            "doc": "The yield venue is impaired: repeated short recalls stopped new allocations until a full recall or admin `clear_impairment`.",
+            "name": "VenueImpaired",
+            "value": 2129
           },
           {
             "doc": "",
             "name": "YieldCapExceeded",
-            "value": 56
+            "value": 2056
           },
           {
             "doc": "",
             "name": "YieldDisabled",
-            "value": 55
+            "value": 2055
           },
           {
             "doc": "",
             "name": "YieldWithdrawFailed",
-            "value": 57
+            "value": 2057
           }
         ],
         "doc": "",
@@ -5746,6 +6818,197 @@
     }
   },
   "events": {
+    "AdminOpCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminOpCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "kind",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "AdminOp"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "admin_op_cancelled"
+        ]
+      }
+    },
+    "AdminOpExecuted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminOpExecuted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "kind",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "AdminOp"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "admin_op_executed"
+        ]
+      }
+    },
+    "AdminOpExpired": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "A pending op was executed after `expires_at`: cleared, never applied.",
+        "lib": "",
+        "name": "AdminOpExpired",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "kind",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "AdminOp"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "admin_op_expired"
+        ]
+      }
+    },
+    "AdminOpProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "A delayed admin op was queued (#500). `nonce` tells two proposals of the same kind apart.",
+        "lib": "",
+        "name": "AdminOpProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "kind",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "nonce",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "op",
+            "type_": {
+              "udt": {
+                "name": "AdminOp"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executable_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "admin_op_proposed"
+        ]
+      }
+    },
+    "AdminTransferCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferCancelled",
+        "params": [],
+        "prefix_topics": [
+          "admin_transfer_cancelled"
+        ]
+      }
+    },
+    "AdminTransferProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_admin",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_transfer_proposed"
+        ]
+      }
+    },
+    "AdminTransferred": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferred",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_transferred"
+        ]
+      }
+    },
     "AgentHalted": {
       "kind": "event_v0",
       "spec": {
@@ -5897,6 +7160,42 @@
         ],
         "prefix_topics": [
           "agent_removed"
+        ]
+      }
+    },
+    "AgentSlotReclaimed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AgentSlotReclaimed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "slot",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "moved",
+            "type_": {
+              "option": {
+                "value_type": "address"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "agent_slot_reclaimed"
         ]
       }
     },
@@ -6133,6 +7432,206 @@
         ],
         "prefix_topics": [
           "creation_policy_updated"
+        ]
+      }
+    },
+    "DataBudgetProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "A `DataBudget` proposal was stored and is waiting out the config delay (#478). Emitted by `set_data_budget`.",
+        "lib": "",
+        "name": "DataBudgetProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_daily",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "account",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "executable_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "data_budget_proposed"
+        ]
+      }
+    },
+    "DataSpendFunded": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "Collateral actually moved from the treasury to a budget account by `fund_data_spend` (#478).",
+        "lib": "",
+        "name": "DataSpendFunded",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "account",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "purpose_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "agent_window_used",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "global_window_used",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "data_spend_funded"
+        ]
+      }
+    },
+    "DepositCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`cancel_deposit`: the escrowed `amount` went back to `owner` before its epoch was priced (#489).",
+        "lib": "",
+        "name": "DepositCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "deposit_cancelled"
+        ]
+      }
+    },
+    "DepositRequested": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`request_deposit`: `amount` is escrowed and will be priced by the snapshot of epoch `epoch` when it closes (#489).",
+        "lib": "",
+        "name": "DepositRequested",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "deposit_requested"
+        ]
+      }
+    },
+    "DepositSettled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`settle_deposit`: the escrowed `amount` minted `shares` at the closing snapshot `(nav, supply)` of epoch `epoch` (#489).",
+        "lib": "",
+        "name": "DepositSettled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "nav",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "deposit_settled"
         ]
       }
     },
@@ -6505,6 +8004,32 @@
         ]
       }
     },
+    "MigrationCarriedCapped": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "The successor reported more than this vault ever sent it; NAV used the capped `basis` instead. Monitors should stop encouraging withdrawals and investigate the successor (#496).",
+        "lib": "",
+        "name": "MigrationCarriedCapped",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reported",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "basis",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "migration_carried_capped"
+        ]
+      }
+    },
     "MigrationCompleted": {
       "kind": "event_v0",
       "spec": {
@@ -6566,6 +8091,52 @@
         ],
         "prefix_topics": [
           "migration_received"
+        ]
+      }
+    },
+    "ModeChanged": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "The effective operating mode changed (#501). Not published for no-op transitions such as pausing twice.",
+        "lib": "",
+        "name": "ModeChanged",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from",
+            "type_": {
+              "udt": {
+                "name": "Mode"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "to",
+            "type_": {
+              "udt": {
+                "name": "Mode"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": "symbol"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "mode_changed"
         ]
       }
     },
@@ -6809,6 +8380,120 @@
         ]
       }
     },
+    "RedeemCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`cancel_redeem`: the escrowed `shares` went back to `owner` while the vault was paused (#489).",
+        "lib": "",
+        "name": "RedeemCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "redeem_cancelled"
+        ]
+      }
+    },
+    "RedeemRequested": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`request_redeem`: `shares` left the owner's balance into escrow and will be priced by the snapshot of epoch `epoch` when it closes (#489).",
+        "lib": "",
+        "name": "RedeemRequested",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "redeem_requested"
+        ]
+      }
+    },
+    "RedeemSettled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`settle_redeem`: the escrowed `shares` paid `assets` at the closing snapshot of epoch `epoch`; `paid_now` went out immediately and `ticket_id` (0 when none) is the queued remainder (#489).",
+        "lib": "",
+        "name": "RedeemSettled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "owner",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "assets",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "paid_now",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "ticket_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "epoch",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "redeem_settled"
+        ]
+      }
+    },
     "RetiredSweep": {
       "kind": "event_v0",
       "spec": {
@@ -6914,6 +8599,52 @@
         ],
         "prefix_topics": [
           "trade_authorized"
+        ]
+      }
+    },
+    "VenueImpaired": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#366: the venue entered (or left) the impaired state.",
+        "lib": "",
+        "name": "VenueImpaired",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "impaired",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "failures",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "venue_impaired"
+        ]
+      }
+    },
+    "WiringAccepted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`accept_market_core_role` completed the authenticated wiring handshake with the active market-core (#357).",
+        "lib": "",
+        "name": "WiringAccepted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "core",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "wiring_accepted"
         ]
       }
     },
@@ -7057,6 +8788,44 @@
         ]
       }
     },
+    "YieldRebalanced": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#366: one keeper `rebalance_yield` run.",
+        "lib": "",
+        "name": "YieldRebalanced",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "recalled",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "paid",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "supplied",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "idle_after",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "yield_rebalanced"
+        ]
+      }
+    },
     "YieldRecalled": {
       "kind": "event_v0",
       "spec": {
@@ -7072,9 +8841,15 @@
             "type_": "address"
           },
           {
-            "doc": "",
+            "doc": "The balance delta actually received (#366: never the requested amount).",
             "location": "data",
             "name": "amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "What the recall asked for (`amount < requested` is a short recall).",
+            "location": "data",
+            "name": "requested",
             "type_": "i128"
           },
           {

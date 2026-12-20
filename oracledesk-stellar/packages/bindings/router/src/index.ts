@@ -120,43 +120,53 @@ export interface DisputableSignerConfig {
 export type Side = {tag: "Buy", values: void} | {tag: "Sell", values: void};
 
 export const Errors = {
-  1: {message:"NotInitialized"},
+  4001: {message:"NotInitialized"},
   /**
    * A `price`/`signers` config failed the resolver's own validation rules.
    */
-  2: {message:"InvalidConfig"},
+  4002: {message:"InvalidConfig"},
   /**
    * The envelope named a different network or market-core.
    */
-  3: {message:"DomainMismatch"},
+  4003: {message:"DomainMismatch"},
   /**
    * Empty or over-long trace content.
    */
-  4: {message:"InvalidTrace"},
+  4004: {message:"InvalidTrace"},
   /**
    * The router was asked to reveal a rule variant it does not support.
    */
-  5: {message:"UnsupportedRule"},
+  4005: {message:"UnsupportedRule"},
   /**
    * `TraceArgs.action` does not match the trade side.
    */
-  6: {message:"ActionMismatch"},
+  4006: {message:"ActionMismatch"},
   /**
    * The downstream trade returned no positive shares.
    */
-  7: {message:"InvalidTradeResult"},
+  4007: {message:"InvalidTradeResult"},
   /**
    * The supplied treasury is not wired to this router's market-core.
    */
-  8: {message:"TreasuryMismatch"},
+  4008: {message:"TreasuryMismatch"},
   /**
    * The resolver and market-core point at different contracts.
    */
-  9: {message:"WiringMismatch"},
+  4009: {message:"WiringMismatch"},
   /**
    * The resolver did not store the rule kind that was revealed.
    */
-  10: {message:"RuleMismatch"}
+  4010: {message:"RuleMismatch"},
+  /**
+   * The treasury consumes traces against a different reasoning registry
+   * than the one this router publishes to (#503).
+   */
+  4011: {message:"RegistryMismatch"},
+  /**
+   * A signed trace cannot carry a decision, so it cannot satisfy a
+   * treasury whose trace policy is `Required` (#503).
+   */
+  4012: {message:"UnsupportedTracePath"}
 }
 
 
@@ -288,11 +298,19 @@ export interface Client {
   /**
    * Construct and simulate a agent_trade_and_publish_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Same atomic trade+trace flow, but the trade runs through the caller's
-   * treasury (`agent_buy_v2`/`agent_sell_v2`) and the agent is the trace
-   * author. The treasury is caller-supplied, so it is checked against the
-   * router's market-core both ways before any call is made: a hostile
-   * treasury could otherwise make the router publish a trace for a trade
-   * that never happened.
+   * treasury and the agent is the trace author. The treasury is
+   * caller-supplied, so it is checked against the router's market-core
+   * both ways before any call is made: a hostile treasury could otherwise
+   * make the router publish a trace for a trade that never happened.
+   * 
+   * Unsigned traces are published first, with a decision hash over the
+   * exact bounds, and the trade then goes through `agent_buy_traced` /
+   * `agent_sell_traced`, which consumes that trace (#503). If the trade
+   * fails the whole invocation reverts, trace and chain head included.
+   * Signed traces keep the legacy order (`agent_*_v2`, then publish) and
+   * are refused with `UnsupportedTracePath` when the treasury's policy is
+   * `Required`. The policy is read at execution time, never taken from
+   * the caller.
    */
   agent_trade_and_publish_trace: ({treasury, agent, market_id, outcome, side, bounds, trace}: {treasury: string, agent: string, market_id: u64, outcome: Outcome, side: Side, bounds: TradeBounds, trace: TraceArgs}, options?: MethodOptions) => Promise<AssembledTransaction<Result<TradeTraceResult>>>
 
@@ -333,7 +351,7 @@ export class Client extends ContractClient {
         "AAAAAQAAAAAAAAAAAAAAEVdlaWdodGVkS2V5Q29uZmlnAAAAAAAAAwAAAAAAAAAOZGlzcHV0ZV93aW5kb3cAAAAAAAYAAAAAAAAAB3NpZ25lcnMAAAAD6gAAB9AAAAALV2VpZ2h0ZWRLZXkAAAAAAAAAABB3ZWlnaHRfdGhyZXNob2xkAAAABA==",
         "AAAAAQAAAAAAAAAAAAAAFkRpc3B1dGFibGVTaWduZXJDb25maWcAAAAAAAYAAAAAAAAADGRpc3B1dGVfYm9uZAAAAAsAAAAAAAAADmRpc3B1dGVfd2luZG93AAAAAAAGAAAAAAAAAAplc2NhbGF0aW9uAAAAAAfQAAAACkVzY2FsYXRpb24AAAAAAAAAAAASZXNjYWxhdGlvbl90aW1lb3V0AAAAAAAGAAAAAAAAAAdzaWduZXJzAAAAA+oAAAATAAAAAAAAAAl0aHJlc2hvbGQAAAAAAAAE",
         "AAAAAgAAAAAAAAAAAAAABFNpZGUAAAACAAAAAAAAAAAAAAADQnV5AAAAAAAAAAAAAAAABFNlbGw=",
-        "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAACgAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAAAEAAABGQSBgcHJpY2VgL2BzaWduZXJzYCBjb25maWcgZmFpbGVkIHRoZSByZXNvbHZlcidzIG93biB2YWxpZGF0aW9uIHJ1bGVzLgAAAAAADUludmFsaWRDb25maWcAAAAAAAACAAAANlRoZSBlbnZlbG9wZSBuYW1lZCBhIGRpZmZlcmVudCBuZXR3b3JrIG9yIG1hcmtldC1jb3JlLgAAAAAADkRvbWFpbk1pc21hdGNoAAAAAAADAAAAIUVtcHR5IG9yIG92ZXItbG9uZyB0cmFjZSBjb250ZW50LgAAAAAAAAxJbnZhbGlkVHJhY2UAAAAEAAAAQlRoZSByb3V0ZXIgd2FzIGFza2VkIHRvIHJldmVhbCBhIHJ1bGUgdmFyaWFudCBpdCBkb2VzIG5vdCBzdXBwb3J0LgAAAAAAD1Vuc3VwcG9ydGVkUnVsZQAAAAAFAAAAMWBUcmFjZUFyZ3MuYWN0aW9uYCBkb2VzIG5vdCBtYXRjaCB0aGUgdHJhZGUgc2lkZS4AAAAAAAAOQWN0aW9uTWlzbWF0Y2gAAAAAAAYAAAAxVGhlIGRvd25zdHJlYW0gdHJhZGUgcmV0dXJuZWQgbm8gcG9zaXRpdmUgc2hhcmVzLgAAAAAAABJJbnZhbGlkVHJhZGVSZXN1bHQAAAAAAAcAAABAVGhlIHN1cHBsaWVkIHRyZWFzdXJ5IGlzIG5vdCB3aXJlZCB0byB0aGlzIHJvdXRlcidzIG1hcmtldC1jb3JlLgAAABBUcmVhc3VyeU1pc21hdGNoAAAACAAAADpUaGUgcmVzb2x2ZXIgYW5kIG1hcmtldC1jb3JlIHBvaW50IGF0IGRpZmZlcmVudCBjb250cmFjdHMuAAAAAAAOV2lyaW5nTWlzbWF0Y2gAAAAAAAkAAAA7VGhlIHJlc29sdmVyIGRpZCBub3Qgc3RvcmUgdGhlIHJ1bGUga2luZCB0aGF0IHdhcyByZXZlYWxlZC4AAAAADFJ1bGVNaXNtYXRjaAAAAAo=",
+        "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAADAAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAD6EAAABGQSBgcHJpY2VgL2BzaWduZXJzYCBjb25maWcgZmFpbGVkIHRoZSByZXNvbHZlcidzIG93biB2YWxpZGF0aW9uIHJ1bGVzLgAAAAAADUludmFsaWRDb25maWcAAAAAAA+iAAAANlRoZSBlbnZlbG9wZSBuYW1lZCBhIGRpZmZlcmVudCBuZXR3b3JrIG9yIG1hcmtldC1jb3JlLgAAAAAADkRvbWFpbk1pc21hdGNoAAAAAA+jAAAAIUVtcHR5IG9yIG92ZXItbG9uZyB0cmFjZSBjb250ZW50LgAAAAAAAAxJbnZhbGlkVHJhY2UAAA+kAAAAQlRoZSByb3V0ZXIgd2FzIGFza2VkIHRvIHJldmVhbCBhIHJ1bGUgdmFyaWFudCBpdCBkb2VzIG5vdCBzdXBwb3J0LgAAAAAAD1Vuc3VwcG9ydGVkUnVsZQAAAA+lAAAAMWBUcmFjZUFyZ3MuYWN0aW9uYCBkb2VzIG5vdCBtYXRjaCB0aGUgdHJhZGUgc2lkZS4AAAAAAAAOQWN0aW9uTWlzbWF0Y2gAAAAAD6YAAAAxVGhlIGRvd25zdHJlYW0gdHJhZGUgcmV0dXJuZWQgbm8gcG9zaXRpdmUgc2hhcmVzLgAAAAAAABJJbnZhbGlkVHJhZGVSZXN1bHQAAAAAD6cAAABAVGhlIHN1cHBsaWVkIHRyZWFzdXJ5IGlzIG5vdCB3aXJlZCB0byB0aGlzIHJvdXRlcidzIG1hcmtldC1jb3JlLgAAABBUcmVhc3VyeU1pc21hdGNoAAAPqAAAADpUaGUgcmVzb2x2ZXIgYW5kIG1hcmtldC1jb3JlIHBvaW50IGF0IGRpZmZlcmVudCBjb250cmFjdHMuAAAAAAAOV2lyaW5nTWlzbWF0Y2gAAAAAD6kAAAA7VGhlIHJlc29sdmVyIGRpZCBub3Qgc3RvcmUgdGhlIHJ1bGUga2luZCB0aGF0IHdhcyByZXZlYWxlZC4AAAAADFJ1bGVNaXNtYXRjaAAAD6oAAABxVGhlIHRyZWFzdXJ5IGNvbnN1bWVzIHRyYWNlcyBhZ2FpbnN0IGEgZGlmZmVyZW50IHJlYXNvbmluZyByZWdpc3RyeQp0aGFuIHRoZSBvbmUgdGhpcyByb3V0ZXIgcHVibGlzaGVzIHRvICgjNTAzKS4AAAAAAAAQUmVnaXN0cnlNaXNtYXRjaAAAD6sAAABwQSBzaWduZWQgdHJhY2UgY2Fubm90IGNhcnJ5IGEgZGVjaXNpb24sIHNvIGl0IGNhbm5vdCBzYXRpc2Z5IGEKdHJlYXN1cnkgd2hvc2UgdHJhY2UgcG9saWN5IGlzIGBSZXF1aXJlZGAgKCM1MDMpLgAAABRVbnN1cHBvcnRlZFRyYWNlUGF0aAAAD6w=",
         "AAAAAAAAAAAAAAAGY29uZmlnAAAAAAAAAAAAAQAAA+kAAAfQAAAADFJvdXRlckNvbmZpZwAAAAM=",
         "AAAAAQAAAAAAAAAAAAAACVRyYWNlQXJncwAAAAAAAAkAAAAAAAAABmFjdGlvbgAAAAAH0AAAAAtUcmFjZUFjdGlvbgAAAAAAAAAAEmNoYWluX2V4cGVjdGVkX3NlcQAAAAAABgAAAAAAAAAVY2hhaW5fcHJldl90cmFjZV9oYXNoAAAAAAAD7gAAACAAAABmQ2hhaW5lZCBwdWJsaXNoIHJlcXVlc3RlZC4gV2hlbiBgZmFsc2VgLCBgY2hhaW5fZXhwZWN0ZWRfc2VxYCBhbmQKYGNoYWluX3ByZXZfdHJhY2VfaGFzaGAgYXJlIGlnbm9yZWQuAAAAAAAHY2hhaW5lZAAAAAABAAAAAAAAAAhpcGZzX2NpZAAAABAAAAAAAAAACXNpZ25hdHVyZQAAAAAAA+4AAABAAAAAUlNpZ25lZCBwdWJsaXNoIHJlcXVlc3RlZC4gV2hlbiBgZmFsc2VgLCBgc2lnbmluZ19rZXlgIGFuZCBgc2lnbmF0dXJlYAphcmUgaWdub3JlZC4AAAAAAAZzaWduZWQAAAAAAAEAAAAAAAAAC3NpZ25pbmdfa2V5AAAAA+4AAAAgAAAAAAAAAAp0cmFjZV9oYXNoAAAAAAPuAAAAIA==",
         "AAAAAAAAAMRSZXZlYWxzIGEgc3BlYyB0aGUgY3JlYXRvciBjb21taXR0ZWQgdG8gaW4gYSBwcmV2aW91cyB0cmFuc2FjdGlvbgooQURSIDAwMDEncyBjb21taXQtbm93L3JldmVhbC1sYXRlciBwYXRoKS4gS2VwdCBoZXJlIHNvIGEgY3JlYXRvciBjYW4KdXNlIG9uZSBjb250cmFjdCBmb3IgYm90aCB0aGUgYXRvbWljIGFuZCB0aGUgZGVmZXJyZWQgZmxvd3MuAAAAC3JldmVhbF9zcGVjAAAAAAIAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAAB3NwZWNfdjIAAAAH0AAAABBSZXNvbHV0aW9uU3BlY1YyAAAAAQAAA+kAAAACAAAAAw==",
@@ -351,7 +369,7 @@ export class Client extends ContractClient {
         "AAAAAAAAAQdUcmFkZXMgYG91dGNvbWVgIHNoYXJlcyB0aHJvdWdoIG1hcmtldC1jb3JlJ3MgYGJ1eV92MmAvYHNlbGxfdjJgIGFuZApwdWJsaXNoZXMgYSB0eXBlZCByZWFzb25pbmcgdHJhY2UgdGhyb3VnaCB0aGUgcmVnaXN0cnkgaW4gdGhlIHNhbWUKdHJhbnNhY3Rpb24uIE9wdGlvbmFsIGNoYWluIGFuZCBzaWduYXR1cmUgYXJndW1lbnRzIHNlbGVjdCBvbmUgb2YgdGhlCnJlZ2lzdHJ5J3MgZm91ciBwdWJsaXNoIGVudHJ5cG9pbnRzLiBFbWl0cyBgVHJhZGVUcmFjZWRgLgAAAAAXdHJhZGVfYW5kX3B1Ymxpc2hfdHJhY2UAAAAABgAAAAAAAAAGdHJhZGVyAAAAAAATAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAAAAAAdvdXRjb21lAAAAB9AAAAAHT3V0Y29tZQAAAAAAAAAABHNpZGUAAAfQAAAABFNpZGUAAAAAAAAABmJvdW5kcwAAAAAH0AAAAAtUcmFkZUJvdW5kcwAAAAAAAAAABXRyYWNlAAAAAAAH0AAAAAlUcmFjZUFyZ3MAAAAAAAABAAAD6QAAB9AAAAAQVHJhZGVUcmFjZVJlc3VsdAAAAAM=",
         "AAAAAAAAALVDcmVhdGVzIGEgbWFya2V0IGFuZCByZXZlYWxzIGl0cyBzaWduZXItbW9kZSBydWxlIGluIG9uZSB0cmFuc2FjdGlvbi4KVGhlIGNvbW1pdG1lbnQgaXMgY29tcHV0ZWQgZnJvbSBgc3BlY192MmAgbG9jYWxseSBhbmQgcGFzc2VkIHRvCm1hcmtldC1jb3JlLCBzbyB0aGUgcmV2ZWFsIG5lY2Vzc2FyaWx5IG1hdGNoZXMuAAAAAAAAGWNyZWF0ZV9hbmRfcmV2ZWFsX3NpZ25lcnMAAAAAAAAIAAAAAAAAAAdjcmVhdG9yAAAAABMAAAAAAAAADXF1ZXN0aW9uX2hhc2gAAAAAAAPuAAAAIAAAAAAAAAAIbWV0YV91cmkAAAAQAAAAAAAAAAhjYXRlZ29yeQAAB9AAAAAIQ2F0ZWdvcnkAAAAAAAAACmNsb3NlX3RpbWUAAAAAAAYAAAAAAAAAC3NlZWRfYW1vdW50AAAAAAsAAAAAAAAAD2luaXRpYWxfeWVzX2JwcwAAAAAEAAAAAAAAAAdzcGVjX3YyAAAAB9AAAAAQUmVzb2x1dGlvblNwZWNWMgAAAAEAAAPpAAAABgAAAAM=",
         "AAAABQAAAAAAAAAAAAAAGE1hcmtldENyZWF0ZWRBbmRSZXZlYWxlZAAAAAEAAAAbbWFya2V0X2NyZWF0ZWRfYW5kX3JldmVhbGVkAAAAAAMAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAABAAAAAAAAAAdjcmVhdG9yAAAAABMAAAAAAAAAAAAAAAlzcGVjX2hhc2gAAAAAAAPuAAAAIAAAAAAAAAAC",
-        "AAAAAAAAAWxTYW1lIGF0b21pYyB0cmFkZSt0cmFjZSBmbG93LCBidXQgdGhlIHRyYWRlIHJ1bnMgdGhyb3VnaCB0aGUgY2FsbGVyJ3MKdHJlYXN1cnkgKGBhZ2VudF9idXlfdjJgL2BhZ2VudF9zZWxsX3YyYCkgYW5kIHRoZSBhZ2VudCBpcyB0aGUgdHJhY2UKYXV0aG9yLiBUaGUgdHJlYXN1cnkgaXMgY2FsbGVyLXN1cHBsaWVkLCBzbyBpdCBpcyBjaGVja2VkIGFnYWluc3QgdGhlCnJvdXRlcidzIG1hcmtldC1jb3JlIGJvdGggd2F5cyBiZWZvcmUgYW55IGNhbGwgaXMgbWFkZTogYSBob3N0aWxlCnRyZWFzdXJ5IGNvdWxkIG90aGVyd2lzZSBtYWtlIHRoZSByb3V0ZXIgcHVibGlzaCBhIHRyYWNlIGZvciBhIHRyYWRlCnRoYXQgbmV2ZXIgaGFwcGVuZWQuAAAAHWFnZW50X3RyYWRlX2FuZF9wdWJsaXNoX3RyYWNlAAAAAAAABwAAAAAAAAAIdHJlYXN1cnkAAAATAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAAB291dGNvbWUAAAAH0AAAAAdPdXRjb21lAAAAAAAAAAAEc2lkZQAAB9AAAAAEU2lkZQAAAAAAAAAGYm91bmRzAAAAAAfQAAAAC1RyYWRlQm91bmRzAAAAAAAAAAAFdHJhY2UAAAAAAAfQAAAACVRyYWNlQXJncwAAAAAAAAEAAAPpAAAH0AAAABBUcmFkZVRyYWNlUmVzdWx0AAAAAw==" ]),
+        "AAAAAAAAAzNTYW1lIGF0b21pYyB0cmFkZSt0cmFjZSBmbG93LCBidXQgdGhlIHRyYWRlIHJ1bnMgdGhyb3VnaCB0aGUgY2FsbGVyJ3MKdHJlYXN1cnkgYW5kIHRoZSBhZ2VudCBpcyB0aGUgdHJhY2UgYXV0aG9yLiBUaGUgdHJlYXN1cnkgaXMKY2FsbGVyLXN1cHBsaWVkLCBzbyBpdCBpcyBjaGVja2VkIGFnYWluc3QgdGhlIHJvdXRlcidzIG1hcmtldC1jb3JlCmJvdGggd2F5cyBiZWZvcmUgYW55IGNhbGwgaXMgbWFkZTogYSBob3N0aWxlIHRyZWFzdXJ5IGNvdWxkIG90aGVyd2lzZQptYWtlIHRoZSByb3V0ZXIgcHVibGlzaCBhIHRyYWNlIGZvciBhIHRyYWRlIHRoYXQgbmV2ZXIgaGFwcGVuZWQuCgpVbnNpZ25lZCB0cmFjZXMgYXJlIHB1Ymxpc2hlZCBmaXJzdCwgd2l0aCBhIGRlY2lzaW9uIGhhc2ggb3ZlciB0aGUKZXhhY3QgYm91bmRzLCBhbmQgdGhlIHRyYWRlIHRoZW4gZ29lcyB0aHJvdWdoIGBhZ2VudF9idXlfdHJhY2VkYCAvCmBhZ2VudF9zZWxsX3RyYWNlZGAsIHdoaWNoIGNvbnN1bWVzIHRoYXQgdHJhY2UgKCM1MDMpLiBJZiB0aGUgdHJhZGUKZmFpbHMgdGhlIHdob2xlIGludm9jYXRpb24gcmV2ZXJ0cywgdHJhY2UgYW5kIGNoYWluIGhlYWQgaW5jbHVkZWQuClNpZ25lZCB0cmFjZXMga2VlcCB0aGUgbGVnYWN5IG9yZGVyIChgYWdlbnRfKl92MmAsIHRoZW4gcHVibGlzaCkgYW5kCmFyZSByZWZ1c2VkIHdpdGggYFVuc3VwcG9ydGVkVHJhY2VQYXRoYCB3aGVuIHRoZSB0cmVhc3VyeSdzIHBvbGljeSBpcwpgUmVxdWlyZWRgLiBUaGUgcG9saWN5IGlzIHJlYWQgYXQgZXhlY3V0aW9uIHRpbWUsIG5ldmVyIHRha2VuIGZyb20KdGhlIGNhbGxlci4AAAAAHWFnZW50X3RyYWRlX2FuZF9wdWJsaXNoX3RyYWNlAAAAAAAABwAAAAAAAAAIdHJlYXN1cnkAAAATAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAAB291dGNvbWUAAAAH0AAAAAdPdXRjb21lAAAAAAAAAAAEc2lkZQAAB9AAAAAEU2lkZQAAAAAAAAAGYm91bmRzAAAAAAfQAAAAC1RyYWRlQm91bmRzAAAAAAAAAAAFdHJhY2UAAAAAAAfQAAAACVRyYWNlQXJncwAAAAAAAAEAAAPpAAAH0AAAABBUcmFkZVRyYWNlUmVzdWx0AAAAAw==" ]),
       options
     )
   }

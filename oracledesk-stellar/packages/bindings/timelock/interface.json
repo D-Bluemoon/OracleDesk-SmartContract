@@ -82,6 +82,22 @@
         ]
       }
     },
+    "apply_recovery": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "apply_recovery",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "cancel": {
       "kind": "function_v0",
       "spec": {
@@ -363,6 +379,44 @@
         ]
       }
     },
+    "propose_recovery": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Delayed recovery for a lost proposer key: callable by the canceller, waits `MAX_DELAY` and can be vetoed by the current proposer or emergency role.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_proposer",
+            "type_": "address"
+          }
+        ],
+        "name": "propose_recovery",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "prune": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Prune all expired operations. Callable by admin. Removes operations where `now > op.expires`.",
+        "inputs": [],
+        "name": "prune",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
     "remove_emergency_rule": {
       "kind": "function_v0",
       "spec": {
@@ -412,6 +466,22 @@
           }
         ],
         "name": "renew_emergency_rule",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "renounce_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Renounces the admin key permanently (tightening change, immediate).",
+        "inputs": [],
+        "name": "renounce_admin",
         "outputs": [
           {
             "result": {
@@ -606,6 +676,28 @@
           }
         ]
       }
+    },
+    "veto_recovery": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "caller",
+            "type_": "address"
+          }
+        ],
+        "name": "veto_recovery",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
     }
   },
   "types": {
@@ -758,6 +850,12 @@
           {
             "void_v0": {
               "doc": "",
+              "name": "PendingRecovery"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
               "name": "Roles"
             }
           }
@@ -884,6 +982,26 @@
         "name": "Operation"
       }
     },
+    "PendingRecovery": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "eta",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "new_proposer",
+            "type_": "address"
+          }
+        ],
+        "lib": "",
+        "name": "PendingRecovery"
+      }
+    },
     "Roles": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -931,92 +1049,117 @@
           {
             "doc": "",
             "name": "AdminTransferExpired",
-            "value": 12
+            "value": 5012
           },
           {
             "doc": "",
             "name": "DelayOutOfRange",
-            "value": 9
+            "value": 5009
           },
           {
             "doc": "",
             "name": "EmergencyArgsRejected",
-            "value": 15
+            "value": 5015
           },
           {
             "doc": "",
             "name": "EmergencyNotAllowed",
-            "value": 8
+            "value": 5008
           },
           {
             "doc": "",
             "name": "EmergencyRateLimited",
-            "value": 16
+            "value": 5016
           },
           {
             "doc": "",
             "name": "EmergencyRuleExpired",
-            "value": 14
+            "value": 5014
           },
           {
             "doc": "",
             "name": "FloorRaiseRequiresTimelock",
-            "value": 10
+            "value": 5010
           },
           {
             "doc": "",
             "name": "InvalidConfig",
-            "value": 3
+            "value": 5003
           },
           {
             "doc": "",
             "name": "InvalidEmergencyRule",
-            "value": 17
+            "value": 5017
+          },
+          {
+            "doc": "",
+            "name": "InvalidRoles",
+            "value": 5021
+          },
+          {
+            "doc": "",
+            "name": "NoAdmin",
+            "value": 5020
           },
           {
             "doc": "",
             "name": "NoPendingAdmin",
-            "value": 11
+            "value": 5011
+          },
+          {
+            "doc": "",
+            "name": "NoPendingRecovery",
+            "value": 5022
           },
           {
             "doc": "",
             "name": "NotInitialized",
-            "value": 1
+            "value": 5001
           },
           {
             "doc": "",
             "name": "OperationExpired",
-            "value": 6
+            "value": 5006
           },
           {
             "doc": "",
             "name": "OperationNotFound",
-            "value": 4
+            "value": 5004
           },
           {
             "doc": "",
             "name": "OperationNotPending",
-            "value": 7
+            "value": 5007
           },
           {
             "doc": "",
             "name": "OperationNotReady",
-            "value": 5
+            "value": 5005
+          },
+          {
+            "doc": "",
+            "name": "RecoveryNotReady",
+            "value": 5023
+          },
+          {
+            "doc": "",
+            "name": "RequiresSchedule",
+            "value": 5019
           },
           {
             "doc": "A scheduled self-call to a function the timelock cannot apply itself.",
             "name": "SelfCallUnsupported",
-            "value": 13
+            "value": 5013
           },
           {
             "doc": "",
             "name": "TooManyEmergencyRules",
-            "value": 18
+            "value": 5018
           },
           {
             "doc": "",
             "name": "Unauthorized",
-            "value": 2
+            "value": 5002
           }
         ],
         "doc": "",
@@ -1026,6 +1169,26 @@
     }
   },
   "events": {
+    "AdminRenounced": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminRenounced",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "previous_admin",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_renounced"
+        ]
+      }
+    },
     "AdminTransferCancelled": {
       "kind": "event_v0",
       "spec": {
@@ -1260,6 +1423,72 @@
         ],
         "prefix_topics": [
           "operation_scheduled"
+        ]
+      }
+    },
+    "RecoveryApplied": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RecoveryApplied",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_proposer",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "recovery_applied"
+        ]
+      }
+    },
+    "RecoveryProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RecoveryProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_proposer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "eta",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "recovery_proposed"
+        ]
+      }
+    },
+    "RecoveryVetoed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "RecoveryVetoed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "by",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "recovery_vetoed"
         ]
       }
     },

@@ -558,6 +558,61 @@
         ]
       }
     },
+    "consume_trace_for": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Consumes a decision-bearing trace for one specific action (#502), the registry half of the treasury's trace-before-action check. Checks, in order: `consumer` auth and allow-list (`Unauthorized`); the trace exists (`TraceNotFound`); it was published by `agent` (`TraceAgentMismatch`) for `market_id` and `action` (`TraceMismatch`); it is still valid evidence (#504's `check_consumable`); it is at most `max_age_ledgers` ledgers old (`TraceTooOld`; age is `sequence - TraceLedger`, so a trace published in the same ledger is accepted even with `max_age_ledgers == 0`, and a trace without `TraceLedger` fails closed); it carries a decision (`TraceDecisionMissing`). Replay is checked last (`TraceAlreadyConsumed`), so a replayed trace for the wrong market still reports `TraceMismatch`. Returns the stored decision and publication ledger; the consumer compares the decision against its own hash of the trade arguments.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "consumer",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "trace_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "TraceAction"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "max_age_ledgers",
+            "type_": "u32"
+          }
+        ],
+        "name": "consume_trace_for",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "TraceConsumeInfo"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "extend_agent": {
       "kind": "function_v0",
       "spec": {
@@ -1394,6 +1449,79 @@
         ]
       }
     },
+    "publish_chained_decision_trace": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Chained twin of [`Self::publish_decision_trace`] (#502): the same checks as `publish_chained_trace`, then `TraceDecision(id)` with the trace's audit target, in the same invocation.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "TraceAction"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "ipfs_cid",
+            "type_": "string"
+          },
+          {
+            "doc": "",
+            "name": "expected_seq",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "prev_trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "decision_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          }
+        ],
+        "name": "publish_chained_decision_trace",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
     "publish_chained_trace": {
       "kind": "function_v0",
       "spec": {
@@ -1530,6 +1658,65 @@
           }
         ],
         "name": "publish_chained_trace_signed",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
+            }
+          }
+        ]
+      }
+    },
+    "publish_decision_trace": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`publish_trace` that also commits to the exact trade the trace backs (#502): `decision_hash` is the consumer's preimage hash (for the treasury, `decision_hash_buy`/`decision_hash_sell`), stored as `TraceDecision(id)` with the trace's audit target. `consume_trace_for` returns it so the consumer can refuse a trace bound to other bounds. Only `Buy`, `Sell` and `CreateMarket` carry a decision. There is deliberately no way to attach a decision to an existing trace: a decision added later would let an agent bind an old trace to a new trade.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "agent",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "action",
+            "type_": {
+              "udt": {
+                "name": "TraceAction"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "trace_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "ipfs_cid",
+            "type_": "string"
+          },
+          {
+            "doc": "",
+            "name": "decision_hash",
+            "type_": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          }
+        ],
+        "name": "publish_decision_trace",
         "outputs": [
           {
             "result": {
@@ -3224,6 +3411,34 @@
         "name": "TraceCommit"
       }
     },
+    "TraceConsumeInfo": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "",
+        "fields": [
+          {
+            "doc": "",
+            "name": "decision",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "bytes_n": {
+                    "n": 32
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "ledger",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "TraceConsumeInfo"
+      }
+    },
     "TraceFlag": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -3441,6 +3656,11 @@
             "doc": "`consume_trace` called by a consumer the publishing agent never granted.",
             "name": "ConsumerNotAuthorized",
             "value": 3043
+          },
+          {
+            "doc": "`publish_decision_trace` / `publish_chained_decision_trace` with an action other than `Buy`, `Sell` or `CreateMarket`: only those carry a decision a consumer can bind to a trade.",
+            "name": "DecisionActionUnsupported",
+            "value": 3060
           },
           {
             "doc": "",

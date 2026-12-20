@@ -402,6 +402,38 @@
         ]
       }
     },
+    "cancel_resolver_proposal": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_resolver_proposal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_treasury_proposal": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_treasury_proposal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "claim_lp_fees": {
       "kind": "function_v0",
       "spec": {
@@ -4157,7 +4189,14 @@
         "doc": "",
         "lib": "",
         "name": "AdminTransferCancelled",
-        "params": [],
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          }
+        ],
         "prefix_topics": [
           "admin_transfer_cancelled"
         ]
@@ -4171,6 +4210,12 @@
         "lib": "",
         "name": "AdminTransferProposed",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "data",
@@ -4191,6 +4236,12 @@
         "lib": "",
         "name": "AdminTransferred",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "data",
@@ -4408,6 +4459,12 @@
           {
             "doc": "",
             "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
             "name": "market_id",
             "type_": "u64"
           },
@@ -4431,6 +4488,12 @@
         "lib": "",
         "name": "FeesSweptTo",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4466,6 +4529,12 @@
           {
             "doc": "",
             "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
             "name": "market_id",
             "type_": "u64"
           },
@@ -4498,6 +4567,12 @@
           {
             "doc": "",
             "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
             "name": "market_id",
             "type_": "u64"
           },
@@ -4527,6 +4602,12 @@
         "lib": "",
         "name": "MarketCreated",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4573,6 +4654,66 @@
         ]
       }
     },
+    "MarketCreatedV2": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V2 event: enriched market creation event (issue #521).",
+        "lib": "",
+        "name": "MarketCreatedV2",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "creator",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "category",
+            "type_": {
+              "udt": {
+                "name": "Category"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "close_time",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "seed_amount",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "initial_yes_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "fee_bps",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "market_created_v2"
+        ]
+      }
+    },
     "MarketFinalized": {
       "kind": "event_v0",
       "spec": {
@@ -4581,6 +4722,12 @@
         "lib": "",
         "name": "MarketFinalized",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4619,6 +4766,12 @@
         "lib": "",
         "name": "MarketFinalizedSplit",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4675,6 +4828,12 @@
         "lib": "",
         "name": "MarketResolved",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4744,6 +4903,12 @@
           {
             "doc": "",
             "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
             "name": "market_id",
             "type_": "u64"
           },
@@ -4773,6 +4938,12 @@
         "lib": "",
         "name": "MarketResolverProposed",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4811,6 +4982,12 @@
         "lib": "",
         "name": "OracleGrown",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -4936,6 +5113,12 @@
           {
             "doc": "",
             "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
             "name": "market_id",
             "type_": "u64"
           },
@@ -4984,6 +5167,12 @@
           {
             "doc": "",
             "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
             "name": "market_id",
             "type_": "u64"
           },
@@ -5007,6 +5196,12 @@
         "lib": "",
         "name": "ProtocolFeeShareChanged",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "data",
@@ -5033,6 +5228,12 @@
         "lib": "",
         "name": "Redeemed",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -5065,6 +5266,12 @@
         "lib": "",
         "name": "ResolverChanged",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "data",
@@ -5119,6 +5326,12 @@
         "params": [
           {
             "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
             "location": "data",
             "name": "resolver",
             "type_": "address"
@@ -5137,6 +5350,12 @@
         "lib": "",
         "name": "Trade",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "topic_list",
@@ -5201,6 +5420,84 @@
         ]
       }
     },
+    "TradeV2": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V2 event: enriched trade event (issue #521).",
+        "lib": "",
+        "name": "TradeV2",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "trader",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "outcome",
+            "type_": {
+              "udt": {
+                "name": "Outcome"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "is_buy",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "collateral",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "shares",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "fee",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reserve_yes",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reserve_no",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "timestamp",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "trade_v2"
+        ]
+      }
+    },
     "TreasuryChanged": {
       "kind": "event_v0",
       "spec": {
@@ -5209,6 +5506,12 @@
         "lib": "",
         "name": "TreasuryChanged",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "data",
@@ -5261,6 +5564,12 @@
         "lib": "",
         "name": "TreasuryProposed",
         "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
           {
             "doc": "",
             "location": "data",
