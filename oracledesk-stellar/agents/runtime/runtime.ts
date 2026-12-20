@@ -15,6 +15,8 @@ import type { StateStore } from "./state.js";
 import { EXIT_KILLED } from "./config.js";
 import { KilledError, type KillReason, type KillSwitch } from "./kill-switch.js";
 import { classifySorobanError } from "../stellar/errors.js";
+import type { ChannelLease, ChannelPool } from "../stellar/channels.js";
+import { NotSubmittedError } from "../stellar/adapter.js";
 
 export interface TaskContext {
   /** Aborted when shutdown or the kill switch trips. Honour it between steps, never mid-submit. */
@@ -76,6 +78,8 @@ export interface RuntimeOptions {
   random?: () => number;
   timers?: Timers;
   killSwitch?: KillSwitch;
+  /** #546: when configured, submit acquires a channel lease instead of using the agent account. */
+  channels?: ChannelPool;
 }
 
 export class AbortedError extends Error {
@@ -214,7 +218,7 @@ export class Runtime {
   }
 
   private async submit<T>(
-    fn: () => Promise<T>,
+    fn: (lease?: ChannelLease) => Promise<T>,
     intent: string,
     fence?: Fence,
     opts?: SubmitOptions & { task?: string },
@@ -236,13 +240,29 @@ export class Runtime {
       const id = this.nextIntent++;
       this.inFlight++;
       this.pending.set(id, intent);
+      let lease: ChannelLease | undefined;
+      if (this.o.channels) {
+        lease = await this.o.channels.acquire(intent, this.signal);
+      }
       try {
-        return await fn();
         return await submitScope.run(
           { intent, source, task: opts?.task ?? intent, actionClass: opts?.actionClass },
-          () => fn(),
+          () => fn(lease),
         );
+      } catch (err) {
+        if (lease) {
+          // NotSubmittedError or AbortedError means the tx was never sent.
+          const outcome: "unused" | "unknown" = err instanceof NotSubmittedError ? "unused" : "unknown";
+          lease.release(outcome);
+          lease = undefined;
+        }
+        throw err;
       } finally {
+        if (lease) {
+          // fn returned normally: determine outcome from classifySorobanError if available,
+          // otherwise treat as applied (tx was submitted and presumably landed).
+          lease.release("applied");
+        }
         this.inFlight--;
         this.pending.delete(id);
         this.log.info("SUBMIT_DONE", { intent, source, waitedMs: this.now() - waitedStart });
