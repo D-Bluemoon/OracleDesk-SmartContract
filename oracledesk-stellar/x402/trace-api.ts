@@ -55,6 +55,7 @@ import {
 } from "./verdict-policy.js";
 import { parseAction, type RegistryTraceRepository } from "./registry-trace-repository.js";
 import type { Logger } from "pino";
+import { EntitlementVerifier } from "./entitlement.js";
 import { createHttpLogger, logger as defaultLogger } from "./logger.js";
 import {
   toX402Error,
@@ -187,6 +188,8 @@ export interface TraceApiOptions {
   leases?: PaymentLeases;
   /** #343: this replica's id, recorded as the entry `owner`. */
   instanceId?: string;
+  /** #535: entitlement verifier for X-OracleDesk-Entitlement tokens. */
+  entitlement?: EntitlementVerifier;
 }
 
 function queryDigest(value: string): string {
@@ -847,6 +850,47 @@ export function createTraceApi(options: TraceApiOptions): Express {
     }
     try {
       const payment = await ready;
+
+      // ── #535: entitlement short-circuit ──────────────────────────────────
+      const entHeader = req.get("x-oracledesk-entitlement");
+      const paymentHeader = req.get("payment-signature") ?? req.get("x-payment");
+      if (entHeader && !paymentHeader && options.entitlement) {
+        const result = await options.entitlement.check(entHeader, traceId);
+        metrics.observeEntitlement(result.ok ? "ok" : result.reason);
+        if (!result.ok) {
+          const isUnavailable =
+            result.reason === "revocation_unavailable" || result.reason === "jwks_unavailable";
+          if (isUnavailable) res.set("Retry-After", "5");
+          res.status(isUnavailable ? 503 : 401).json({
+            error: "entitlement_refused",
+            reason: result.reason,
+          });
+          return;
+        }
+        const trace = await loadVerifiedTrace(options, traces, metrics, traceId, AbortSignal.timeout(loadTimeout));
+        if (!trace) {
+          fail(res, "trace_not_found");
+          return;
+        }
+        if (trace.record.verdict && trace.record.verdict.tag !== "Valid") {
+          metrics.observeError("verdict_refused");
+          const { tag, values } = trace.record.verdict;
+          const status = tag === "Flagged" || tag === "HashMismatch" ? 409 : 410;
+          res.status(status).json({
+            error: tag === "Flagged" ? "trace-flagged" : tag === "HashMismatch" ? "hash-mismatch" : "trace_not_valid",
+            verdict: { tag, ...(values ? { values: values.map(String) } : {}) },
+          });
+          return;
+        }
+        res
+          .set("Cache-Control", "private, no-store")
+          .set("X-OracleDesk-Access", "entitlement")
+          .status(200)
+          .json({ traceId, traceHash: trace.record.traceHash, verdict: trace.record.verdict ?? null, content: trace.content });
+        return;
+      }
+      // ── end #535 ──────────────────────────────────────────────────────────
+
       if (!payment) {
         const trace = await loadVerifiedTrace(options, traces, metrics, traceId, AbortSignal.timeout(loadTimeout));
         if (!trace) {

@@ -18,6 +18,7 @@ import {
 } from "./trace-api.js";
 import { createRegistryTraceRepository, type RegistryTraceRepository } from "./registry-trace-repository.js";
 import { logger } from "./logger.js";
+import { EntitlementVerifier } from "./entitlement.js";
 import { createMetrics, startMetricsServer, type X402Metrics } from "./metrics.js";
 import { receiptSignerFromEnv } from "./receipt-keys.js";
 import {
@@ -253,6 +254,36 @@ async function main() {
     defaultMetrics: true,
   });
   const paymentsDisabled = process.env.PAYMENTS_DISABLED === "1";
+
+  // ── #535: entitlement verifier ────────────────────────────────────────────
+  const entJwksUrl = process.env.X402_ENTITLEMENT_JWKS_URL;
+  if (entJwksUrl && !/^https:\/\//.test(entJwksUrl) && !/^http:\/\/(127\.0\.0\.1|localhost)/.test(entJwksUrl)) {
+    throw new Error("X402_ENTITLEMENT_JWKS_URL must use https: (or loopback http: for tests)");
+  }
+  const entitlementStore = await createStore(process.env.X402_STORE);
+  if (
+    entJwksUrl &&
+    (process.env.X402_STORE ?? "memory") === "memory" &&
+    process.env.NODE_ENV === "production"
+  ) {
+    throw new Error(
+      "Entitlements (X402_ENTITLEMENT_JWKS_URL) require X402_STORE=redis in production " +
+        "(see #343 — MemoryStore cannot see Backend revocations across replicas)"
+    );
+  }
+  const entitlement = entJwksUrl
+    ? new EntitlementVerifier({
+        jwksUrl: entJwksUrl,
+        audience: process.env.X402_ENTITLEMENT_AUDIENCE ?? "oracledesk-x402",
+        issuer: "oracledesk-backend",
+        jwksTtlMs: Number(process.env.X402_ENTITLEMENT_JWKS_TTL_SECS ?? 300) * 1000,
+        clockSkewSecs: Number(process.env.X402_ENTITLEMENT_CLOCK_SKEW_SECS ?? 30),
+        maxUses: Number(process.env.X402_ENTITLEMENT_MAX_USES ?? 5),
+        store: entitlementStore,
+      })
+    : undefined;
+  // ── end #535 ──────────────────────────────────────────────────────────────
+
   const app = createTraceApi({
     logger,
     metrics,
@@ -279,6 +310,7 @@ async function main() {
     price: process.env.TRACE_PRICE_USDC ?? "0.01",
     ...(process.env.X402_PRICE_ASSET ? { priceAsset: process.env.X402_PRICE_ASSET } : {}),
     networks,
+    ...(entitlement ? { entitlement } : {}),
   });
 
   try {

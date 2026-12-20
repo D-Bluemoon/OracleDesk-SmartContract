@@ -19,6 +19,8 @@ import {
 } from "prom-client";
 import { X402_ERROR_KINDS, type Stage, type X402ErrorKind } from "./errors.js";
 import type { PaymentState } from "./payment-ledger.js";
+import type { EntitlementFailure } from "./entitlement.js";
+import { ENTITLEMENT_FAILURES } from "./entitlement.js";
 import type { TraceMetrics } from "./trace-cache.js";
 
 export const STAGES: readonly Stage[] = ["prepare", "verify", "settle", "deliver"];
@@ -65,6 +67,8 @@ export interface X402Metrics {
   ): void;
   observeUpstream(upstream: Upstream, outcome: Outcome, seconds: number): void;
   observeError(kind: X402ErrorKind): void;
+  /** Issue #535 — records one entitlement check outcome. */
+  observeEntitlement(outcome: "ok" | EntitlementFailure): void;
   observeTransition(from: readonly PaymentState[], to: PaymentState): void;
 }
 
@@ -83,6 +87,12 @@ const SECONDS_BUCKETS = [
 
 export function createMetrics(options: MetricsOptions = {}): X402Metrics {
   const registry = new Registry();
+  const entitlementOutcomes = new Counter({
+    name: "x402_entitlement_total",
+    help: "Entitlement token check outcomes (issue #535)",
+    labelNames: ["outcome"],
+    registers: [registry],
+  });
   if (options.defaultMetrics) collectDefaultMetrics({ register: registry });
   const networks = new Set(options.networks ?? []);
   const stage = new Counter({
@@ -177,6 +187,9 @@ export function createMetrics(options: MetricsOptions = {}): X402Metrics {
     },
     observeError(kind) {
       errors.inc({ kind });
+    },
+    observeEntitlement(outcome) {
+      entitlementOutcomes.inc({ outcome });
     },
     observeTransition(from, to) {
       ledgerTransitions.inc({ from: [...from].sort().join(","), to });
