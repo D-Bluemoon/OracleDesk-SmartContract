@@ -538,6 +538,6 @@ pub fn enforce_mainnet_limits_except_code_size(env: &Env) {
     use soroban_sdk::testutils::cost_estimate::NetworkInvocationResourceLimits as _;
     let mut limits = soroban_env_host::InvocationResourceLimits::mainnet();
     limits.max_contract_code_entry_size_bytes = 512 * 1024;
-    limits.write_bytes = 512 * 1024 + limits.write_bytes;
+    limits.write_bytes += 512 * 1024;
     env.cost_estimate().enforce_resource_limits(limits);
 }

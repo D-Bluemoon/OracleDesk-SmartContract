@@ -16763,7 +16763,8 @@ mod trace_error_map_tests {
         };
         let o = |tag: u32| if tag == 0 { Outcome::Yes } else { Outcome::No };
         // (name, market_id, action_tag, outcome_tag, amount, bound, limit, deadline, hash)
-        let cases: [(&str, u64, u32, u32, i128, i128, u32, u64, &str); 5] = [
+        type Case = (&'static str, u64, u32, u32, i128, i128, u32, u64, &'static str);
+        let cases: [Case; 5] = [
             ("buy_yes", 7, 2, 0, 1000, 900, 6000, 100,
              "715c6f5e16d59a6567df9f666a3ee93237a36b4d86baa8a04e927b32f93f392d"),
             ("sell_no", 7, 3, 1, 900, 1000, 4000, 100,
