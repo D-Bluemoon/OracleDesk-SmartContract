@@ -39,8 +39,8 @@ function u32be(value: number): Uint8Array {
 }
 
 function i128be(value: bigint): Uint8Array {
-  const max = (1n << 128n) - 1n;
-  if (value < -(1n << 127n) || value > max) throw new Error("i128 out of range");
+  // Two's complement, so the range is exactly Rust's i128.
+  if (value < -(1n << 127n) || value > (1n << 127n) - 1n) throw new Error("i128 out of range");
   let unsigned = value < 0n ? value + (1n << 128n) : value;
   const out = new Uint8Array(16);
   for (let i = 15; i >= 0; i--) {

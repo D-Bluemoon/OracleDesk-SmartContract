@@ -982,6 +982,24 @@ pub struct TraceConsumeInfo {
 pub const NO_MARKET: u64 = u64::MAX;
 pub const DECISION_DOMAIN: &[u8] = b"oracledesk.decision.v1";
 
+// Reasoning-registry error codes the trace consumer distinguishes (ADR 0006
+// registry range 3001..=3999). The treasury cannot link the registry crate
+// (ADR 0002), so these are copies; `contracts/integration-tests` asserts each
+// equals the registry's `Error` discriminant.
+pub const REG_UNAUTHORIZED: u32 = 3002;
+pub const REG_TRACE_NOT_FOUND: u32 = 3005;
+pub const REG_ALREADY_CONSUMED: u32 = 3010;
+pub const REG_AGENT_NOT_ACTIVE: u32 = 3028;
+pub const REG_TRACE_FLAGGED: u32 = 3032;
+pub const REG_TOO_OLD: u32 = 3033;
+pub const REG_DECISION_MISSING: u32 = 3034;
+pub const REG_AGENT_MISMATCH: u32 = 3035;
+pub const REG_TRACE_MISMATCH: u32 = 3036;
+pub const REG_TRACE_AGENT_REVOKED: u32 = 3061;
+pub const REG_TRACE_KEY_COMPROMISED: u32 = 3062;
+pub const REG_REVEAL_PENALTY: u32 = 3063;
+pub const REG_REVEALED_LATE: u32 = 3064;
+
 /// ADR 0006 reserves `2001..=2999` for this contract; every [`Error`]
 /// discriminant lives in that range and is unique (see
 /// `treasury_error_codes_are_unique_and_in_range`).
@@ -8537,27 +8555,28 @@ impl Treasury {
     }
 
     /// Maps a reasoning-registry contract error (ADR 0006: `3001..=3999`) to
-    /// a distinct treasury error, so a refused trade says why (#504, #505).
+    /// a treasury error, so a refused trade says why (#502, #504, #505).
+    ///
+    /// Anything the registry should never return to a well-wired consumer
+    /// (including `Unauthorized`: the treasury is not a registered consumer)
+    /// is `TraceRegistryCallFailed`, a wiring problem rather than a property
+    /// of the trace.
     fn map_registry_trace_error(e: soroban_sdk::Error) -> Error {
-        const REG_AGENT_NOT_ACTIVE: u32 = 3028;
-        const REG_TRACE_ALREADY_CONSUMED: u32 = 3010;
-        const REG_TRACE_FLAGGED: u32 = 3032;
-        const REG_TRACE_AGENT_REVOKED: u32 = 3061;
-        const REG_TRACE_KEY_COMPROMISED: u32 = 3062;
-        const REG_REVEAL_PENALTY: u32 = 3063;
-        const REG_REVEALED_LATE: u32 = 3064;
         if !e.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
-            return Error::TraceMismatch;
+            return Error::TraceRegistryCallFailed;
         }
         match e.get_code() {
-            REG_TRACE_ALREADY_CONSUMED => Error::TraceConsumed,
+            REG_ALREADY_CONSUMED => Error::TraceConsumed,
+            REG_TOO_OLD | REG_REVEALED_LATE => Error::TraceStale,
+            REG_AGENT_MISMATCH => Error::TraceAgentMismatch,
+            REG_DECISION_MISSING => Error::TraceDecisionMismatch,
+            REG_TRACE_MISMATCH | REG_TRACE_NOT_FOUND => Error::TraceMismatch,
             REG_TRACE_FLAGGED => Error::TraceFlagged,
             REG_AGENT_NOT_ACTIVE => Error::TraceAgentInactive,
             REG_TRACE_AGENT_REVOKED => Error::TraceAgentRevoked,
             REG_TRACE_KEY_COMPROMISED => Error::TraceKeyCompromised,
             REG_REVEAL_PENALTY => Error::TraceRevealPenalty,
-            REG_REVEALED_LATE => Error::TraceStale,
-            _ => Error::TraceMismatch,
+            _ => Error::TraceRegistryCallFailed,
         }
     }
 }
@@ -15615,6 +15634,8 @@ mod test {
 /// treasury error, so operators and agents can tell why a trade was refused.
 #[cfg(test)]
 mod trace_error_map_tests {
+    extern crate std;
+
     use super::*;
 
     fn map(code: u32) -> Error {
@@ -15630,14 +15651,98 @@ mod trace_error_map_tests {
         assert_eq!(map(3062), Error::TraceKeyCompromised);
         assert_eq!(map(3063), Error::TraceRevealPenalty);
         assert_eq!(map(3064), Error::TraceStale);
-        // Anything else keeps the previous catch-all.
+        // #502: `consume_trace_for`'s own failures.
+        assert_eq!(map(3033), Error::TraceStale);
+        assert_eq!(map(3034), Error::TraceDecisionMismatch);
+        assert_eq!(map(3035), Error::TraceAgentMismatch);
         assert_eq!(map(3036), Error::TraceMismatch);
+        assert_eq!(map(3005), Error::TraceMismatch);
+        // Wiring problems: not a registered consumer, an unknown code, or a
+        // host error, never a statement about the trace.
+        assert_eq!(map(3002), Error::TraceRegistryCallFailed);
+        assert_eq!(map(3999), Error::TraceRegistryCallFailed);
+        // The pre-ADR-0006 code the old mapping compared against means nothing.
+        assert_eq!(map(10), Error::TraceRegistryCallFailed);
         let host = soroban_sdk::Error::from_type_and_code(
             soroban_sdk::xdr::ScErrorType::Context,
             soroban_sdk::xdr::ScErrorCode::InvalidAction,
         );
-        assert_eq!(Treasury::map_registry_trace_error(host), Error::TraceMismatch);
+        assert_eq!(
+            Treasury::map_registry_trace_error(host),
+            Error::TraceRegistryCallFailed
+        );
     }
+
+    /// Pins the decision-hash preimage to `docs/vectors/decision-v1.json`
+    /// (#502). The router (`decision_hash` in contracts/router) and
+    /// `agents/core/trace.ts` check the same file, so a preimage change on
+    /// any side fails CI. Keep these cases in sync with that file.
+    #[test]
+    fn decision_hash_matches_golden_vectors() {
+        let env = Env::default();
+        let hex = |b: &BytesN<32>| {
+            b.to_array()
+                .iter()
+                .map(|x| std::format!("{x:02x}"))
+                .collect::<std::string::String>()
+        };
+        let o = |tag: u32| if tag == 0 { Outcome::Yes } else { Outcome::No };
+        // (name, market_id, action_tag, outcome_tag, amount, bound, limit, deadline, hash)
+        let cases: [(&str, u64, u32, u32, i128, i128, u32, u64, &str); 5] = [
+            ("buy_yes", 7, 2, 0, 1000, 900, 6000, 100,
+             "715c6f5e16d59a6567df9f666a3ee93237a36b4d86baa8a04e927b32f93f392d"),
+            ("sell_no", 7, 3, 1, 900, 1000, 4000, 100,
+             "46729b70575b48c7910a7dfbe68620f7aac6f123d2550ee9fa4a7338881a3311"),
+            ("buy_no_negative_bound", 42, 2, 1, 5_000_000, -1, 0, 1_700_000_000,
+             DECISION_VECTOR_NEG),
+            ("sell_yes_extremes", u64::MAX, 3, 0, i128::MAX, i128::MIN, u32::MAX, u64::MAX,
+             DECISION_VECTOR_EXTREME),
+            ("create_market", 9, 4, 0, 100, 0, 5000, 200, DECISION_VECTOR_CREATE),
+        ];
+        for (name, market_id, tag, outcome, amount, bound, limit, deadline, want) in cases {
+            let got = match tag {
+                2 => Treasury::decision_hash_buy(
+                    &env, market_id, &o(outcome), amount, bound, limit, deadline,
+                ),
+                3 => Treasury::decision_hash_sell(
+                    &env, market_id, &o(outcome), amount, bound, limit, deadline,
+                ),
+                _ => decision_hash_tagged(&env, market_id, tag, outcome, amount, bound, limit, deadline),
+            };
+            assert_eq!(hex(&got), want, "vector {name}");
+        }
+    }
+
+    /// The generic preimage, for tags the treasury has no entrypoint for
+    /// (`create_market` = 4). Built independently of the contract helpers.
+    #[allow(clippy::too_many_arguments)]
+    fn decision_hash_tagged(
+        env: &Env,
+        market_id: u64,
+        tag: u32,
+        outcome: u32,
+        amount: i128,
+        bound: i128,
+        limit: u32,
+        deadline: u64,
+    ) -> BytesN<32> {
+        let mut pre = Bytes::from_slice(env, DECISION_DOMAIN);
+        pre.append(&Bytes::from_slice(env, &market_id.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &tag.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &outcome.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &amount.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &bound.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &limit.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &deadline.to_be_bytes()));
+        env.crypto().sha256(&pre).into()
+    }
+
+    const DECISION_VECTOR_NEG: &str =
+        "5b76cdd00919bab95dc84c9692124906ed898e2fdfeb36795dc3728d259d8a6c";
+    const DECISION_VECTOR_EXTREME: &str =
+        "4f26f1e36f5f8ad0c3a51f2623e019c5a506acfc580c963bc7a4b19c5890a94b";
+    const DECISION_VECTOR_CREATE: &str =
+        "601109832edae987248fc7249f1c367f809f4b6153db87a7f46325b5b9dc3db8";
 
     #[test]
     fn new_trace_error_codes_are_pinned() {
