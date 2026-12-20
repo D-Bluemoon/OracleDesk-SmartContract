@@ -18,6 +18,8 @@ This document specifies the reasoning-registry contract, which stores and verifi
 | `P[ReasonerCount]` | `u64` | Total registered reasoners. |
 | `P[TraceEntry(trace_id)]` | `TraceEntry` | Stored trace metadata and hash. |
 | `P[TraceData(trace_id)]` | `Bytes` | Trace content (small traces; large ones stored externally). |
+| `P[TraceDecision(trace_id)]` | `BytesN<32>` | Decision hash committed by `publish_decision_trace` / `publish_chained_decision_trace` (#502), in the same invocation as the trace, with the trace's audit target (`market_target`). Never written later: there is no setter. |
+| `P[TraceLedger(trace_id)]` | `u32` | Ledger sequence at publication; `consume_trace_for` measures age against it. |
 
 **TraceEntry struct:**
 
@@ -144,6 +146,60 @@ cannot drift. The verdict keeps its pre-#504 output: precedence `HashMismatch` >
 `KeyCompromised` > `Late` > `Valid`; it never reports inactivity, late reveals or the
 reveal penalty.
 
+### `publish_decision_trace` / `publish_chained_decision_trace` (#502)
+
+`publish_decision_trace(agent, market_id, action, trace_hash, ipfs_cid,
+decision_hash) -> u64` and `publish_chained_decision_trace(agent, market_id,
+action, trace_hash, ipfs_cid, expected_seq, prev_trace_hash, decision_hash) ->
+u64`: the plain publishes plus a decision commitment.
+
+**RR-PUBLISH_DECISION-AUTH-1** `auth(agent)`, as for `publish_trace` /
+`publish_chained_trace` (same `check_publish`).
+
+**RR-PUBLISH_DECISION-PRE-1** `action` is `Buy`, `Sell` or `CreateMarket`, else
+`DecisionActionUnsupported` (3060). Checked before anything else.
+
+**RR-PUBLISH_DECISION-PRE-2** Every precondition of the plain twin, including
+`ChainedAgentMustChain` for the unchained variant and `ChainHeadMismatch` for the
+chained one.
+
+**RR-PUBLISH_DECISION-POST-1** The trace is written exactly as by the plain twin,
+and `TraceDecision(id) = decision_hash` with the trace's audit target.
+
+The decision preimage the treasury and router check is
+`sha256("oracledesk.decision.v1" || market_id:u64be || action_tag:u32be ||
+outcome_tag:u32be || amount:i128be || bound:i128be || limit_price_bps:u32be ||
+deadline:u64be)` (tags: buy 2, sell 3, create_market 4; i128 two's complement).
+Golden vectors: `docs/vectors/decision-v1.json`.
+
+### `consume_trace_for` (#502)
+
+`consume_trace_for(consumer, trace_id, agent, market_id, action,
+max_age_ledgers) -> TraceConsumeInfo { decision, ledger }`: consumption bound
+to an exact action, used by the treasury's `agent_buy_traced` /
+`agent_sell_traced`. Checks, in this order:
+
+| Check | Error |
+|---|---|
+| `auth(consumer)`; `consumer` is allow-listed | `Unauthorized` (3002) |
+| the trace exists | `TraceNotFound` (3005) |
+| `trace.agent == agent` | `TraceAgentMismatch` (3035) |
+| `trace.market_id == market_id` and `trace.action == action` | `TraceMismatch` (3036) |
+| `check_consumable` (RR-CONSUME_TRACE-PRE-2) | as listed there |
+| `TraceLedger(id)` exists and `sequence - ledger <= max_age_ledgers` (age 0 always passes; a trace without `TraceLedger` fails closed) | `TraceTooOld` (3033) |
+| `TraceDecision(id)` exists | `TraceDecisionMissing` (3034) |
+| not yet consumed | `TraceAlreadyConsumed` (3010) |
+
+Identity checks run before the replay check, so a replayed trace for the wrong
+market reports `TraceMismatch`. Comparing the returned `decision` with the
+caller's own hash is the consumer's job (the treasury maps a mismatch to
+`TraceDecisionMismatch`).
+
+**RR-CONSUME_TRACE_FOR-POST-1** Same as `consume_trace`: both call one
+`mark_consumed` helper, so the `Consumed` write, its TTL target and the
+`TraceConsumed { trace_id, consumer }` event are identical. Nothing is written on
+any error, and a consumer whose later work fails reverts the consumption with it.
+
 ---
 
 ### Flag history (#509)
@@ -213,7 +269,11 @@ The registry's contract errors live in `3001..=3999` (ADR 0006; see
 | 3014 | `FlagHistoryFull` | Reserved (no longer returned since #509). |
 | 3028 | `AgentNotActive` | Agent not `Active` (consume, commit, reveal, publish). |
 | 3032 | `TraceFlagged` | Active admin flag at consumption. |
-| 3060 | — | Reserved for #502 (`consume_trace_for`). |
+| 3033 | `TraceTooOld` | `consume_trace_for`: older than `max_age_ledgers`, or no `TraceLedger`. |
+| 3034 | `TraceDecisionMissing` | `consume_trace_for`: the trace carries no decision. |
+| 3035 | `TraceAgentMismatch` | `consume_trace_for`: the trace belongs to another agent. |
+| 3036 | `TraceMismatch` | `consume_trace_for`: different market or action. |
+| 3060 | `DecisionActionUnsupported` | Decision publish with an action other than `Buy`/`Sell`/`CreateMarket`. |
 | 3061 | `TraceAgentRevoked` | Trace published at or after the agent's revocation `effective_from`. |
 | 3062 | `TraceKeyCompromised` | Trace signed by a key compromised at or before `published_at`. |
 | 3063 | `RevealPenaltyActive` | Agent's missed reveals reached the non-zero limit. |

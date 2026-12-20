@@ -34,27 +34,32 @@ if (typeof window !== "undefined") {
 
 
 export const Errors = {
-  1: {message:"NotInitialized"},
-  2: {message:"Unauthorized"},
-  3: {message:"InvalidConfig"},
-  4: {message:"OperationNotFound"},
-  5: {message:"OperationNotReady"},
-  6: {message:"OperationExpired"},
-  7: {message:"OperationNotPending"},
-  8: {message:"EmergencyNotAllowed"},
-  9: {message:"DelayOutOfRange"},
-  10: {message:"FloorRaiseRequiresTimelock"},
-  11: {message:"NoPendingAdmin"},
-  12: {message:"AdminTransferExpired"},
+  5001: {message:"NotInitialized"},
+  5002: {message:"Unauthorized"},
+  5003: {message:"InvalidConfig"},
+  5004: {message:"OperationNotFound"},
+  5005: {message:"OperationNotReady"},
+  5006: {message:"OperationExpired"},
+  5007: {message:"OperationNotPending"},
+  5008: {message:"EmergencyNotAllowed"},
+  5009: {message:"DelayOutOfRange"},
+  5010: {message:"FloorRaiseRequiresTimelock"},
+  5011: {message:"NoPendingAdmin"},
+  5012: {message:"AdminTransferExpired"},
   /**
    * A scheduled self-call to a function the timelock cannot apply itself.
    */
-  13: {message:"SelfCallUnsupported"},
-  14: {message:"EmergencyRuleExpired"},
-  15: {message:"EmergencyArgsRejected"},
-  16: {message:"EmergencyRateLimited"},
-  17: {message:"InvalidEmergencyRule"},
-  18: {message:"TooManyEmergencyRules"}
+  5013: {message:"SelfCallUnsupported"},
+  5014: {message:"EmergencyRuleExpired"},
+  5015: {message:"EmergencyArgsRejected"},
+  5016: {message:"EmergencyRateLimited"},
+  5017: {message:"InvalidEmergencyRule"},
+  5018: {message:"TooManyEmergencyRules"},
+  5019: {message:"RequiresSchedule"},
+  5020: {message:"NoAdmin"},
+  5021: {message:"InvalidRoles"},
+  5022: {message:"NoPendingRecovery"},
+  5023: {message:"RecoveryNotReady"}
 }
 
 
@@ -65,7 +70,7 @@ export interface Roles {
   proposer: string;
 }
 
-export type DataKey = {tag: "Admin", values: void} | {tag: "PendingAdmin", values: void} | {tag: "PendingAdminAt", values: void} | {tag: "Roles", values: void} | {tag: "DefaultDelay", values: void} | {tag: "Delay", values: readonly [string, string]} | {tag: "NextId", values: void} | {tag: "Op", values: readonly [u64]} | {tag: "EmergencyRule", values: readonly [string, string]} | {tag: "EmergencyUse", values: readonly [string, string]} | {tag: "EmergencyRuleCount", values: void} | {tag: "EmergencyRuleAt", values: readonly [u32]};
+export type DataKey = {tag: "Admin", values: void} | {tag: "PendingAdmin", values: void} | {tag: "PendingAdminAt", values: void} | {tag: "Roles", values: void} | {tag: "DefaultDelay", values: void} | {tag: "Delay", values: readonly [string, string]} | {tag: "NextId", values: void} | {tag: "Op", values: readonly [u64]} | {tag: "EmergencyRule", values: readonly [string, string]} | {tag: "EmergencyUse", values: readonly [string, string]} | {tag: "EmergencyRuleCount", values: void} | {tag: "EmergencyRuleAt", values: readonly [u32]} | {tag: "PendingRecovery", values: void};
 
 
 
@@ -105,6 +110,16 @@ export interface EmergencyRule {
 
 
 
+export interface PendingRecovery {
+  eta: u64;
+  new_proposer: string;
+}
+
+
+
+
+
+
 
 
 
@@ -115,6 +130,13 @@ export interface Client {
    * Construct and simulate a admin transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   admin: (options?: MethodOptions) => Promise<AssembledTransaction<Result<string>>>
+
+  /**
+   * Construct and simulate a prune transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Prune all expired operations. Callable by admin.
+   * Removes operations where `now > op.expires`.
+   */
+  prune: (options?: MethodOptions) => Promise<AssembledTransaction<Result<u32>>>
 
   /**
    * Construct and simulate a roles transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -199,9 +221,25 @@ export interface Client {
   propose_admin: ({new_admin}: {new_admin: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
+   * Construct and simulate a veto_recovery transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   */
+  veto_recovery: ({caller}: {caller: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
+   * Construct and simulate a apply_recovery transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   */
+  apply_recovery: (options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
    * Construct and simulate a emergency_rule transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   emergency_rule: ({target, fn_name}: {target: string, fn_name: string}, options?: MethodOptions) => Promise<AssembledTransaction<Option<EmergencyRule>>>
+
+  /**
+   * Construct and simulate a renounce_admin transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Renounces the admin key permanently (tightening change, immediate).
+   */
+  renounce_admin: (options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
    * Construct and simulate a emergency_rules transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -212,6 +250,13 @@ export interface Client {
    * Construct and simulate a operation_count transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   operation_count: (options?: MethodOptions) => Promise<AssembledTransaction<u64>>
+
+  /**
+   * Construct and simulate a propose_recovery transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Delayed recovery for a lost proposer key: callable by the canceller,
+   * waits `MAX_DELAY` and can be vetoed by the current proposer or emergency role.
+   */
+  propose_recovery: ({new_proposer}: {new_proposer: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
    * Construct and simulate a set_default_delay transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -265,10 +310,11 @@ export class Client extends ContractClient {
   }
   constructor(public readonly options: ContractClientOptions) {
     super(
-      new ContractSpec([ "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAAEgAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAAAEAAAAAAAAADFVuYXV0aG9yaXplZAAAAAIAAAAAAAAADUludmFsaWRDb25maWcAAAAAAAADAAAAAAAAABFPcGVyYXRpb25Ob3RGb3VuZAAAAAAAAAQAAAAAAAAAEU9wZXJhdGlvbk5vdFJlYWR5AAAAAAAABQAAAAAAAAAQT3BlcmF0aW9uRXhwaXJlZAAAAAYAAAAAAAAAE09wZXJhdGlvbk5vdFBlbmRpbmcAAAAABwAAAAAAAAATRW1lcmdlbmN5Tm90QWxsb3dlZAAAAAAIAAAAAAAAAA9EZWxheU91dE9mUmFuZ2UAAAAACQAAAAAAAAAaRmxvb3JSYWlzZVJlcXVpcmVzVGltZWxvY2sAAAAAAAoAAAAAAAAADk5vUGVuZGluZ0FkbWluAAAAAAALAAAAAAAAABRBZG1pblRyYW5zZmVyRXhwaXJlZAAAAAwAAABFQSBzY2hlZHVsZWQgc2VsZi1jYWxsIHRvIGEgZnVuY3Rpb24gdGhlIHRpbWVsb2NrIGNhbm5vdCBhcHBseSBpdHNlbGYuAAAAAAAAE1NlbGZDYWxsVW5zdXBwb3J0ZWQAAAAADQAAAAAAAAAURW1lcmdlbmN5UnVsZUV4cGlyZWQAAAAOAAAAAAAAABVFbWVyZ2VuY3lBcmdzUmVqZWN0ZWQAAAAAAAAPAAAAAAAAABRFbWVyZ2VuY3lSYXRlTGltaXRlZAAAABAAAAAAAAAAFEludmFsaWRFbWVyZ2VuY3lSdWxlAAAAEQAAAAAAAAAVVG9vTWFueUVtZXJnZW5jeVJ1bGVzAAAAAAAAEg==",
+      new ContractSpec([ "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAAFwAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAE4kAAAAAAAAADFVuYXV0aG9yaXplZAAAE4oAAAAAAAAADUludmFsaWRDb25maWcAAAAAABOLAAAAAAAAABFPcGVyYXRpb25Ob3RGb3VuZAAAAAAAE4wAAAAAAAAAEU9wZXJhdGlvbk5vdFJlYWR5AAAAAAATjQAAAAAAAAAQT3BlcmF0aW9uRXhwaXJlZAAAE44AAAAAAAAAE09wZXJhdGlvbk5vdFBlbmRpbmcAAAATjwAAAAAAAAATRW1lcmdlbmN5Tm90QWxsb3dlZAAAABOQAAAAAAAAAA9EZWxheU91dE9mUmFuZ2UAAAATkQAAAAAAAAAaRmxvb3JSYWlzZVJlcXVpcmVzVGltZWxvY2sAAAAAE5IAAAAAAAAADk5vUGVuZGluZ0FkbWluAAAAABOTAAAAAAAAABRBZG1pblRyYW5zZmVyRXhwaXJlZAAAE5QAAABFQSBzY2hlZHVsZWQgc2VsZi1jYWxsIHRvIGEgZnVuY3Rpb24gdGhlIHRpbWVsb2NrIGNhbm5vdCBhcHBseSBpdHNlbGYuAAAAAAAAE1NlbGZDYWxsVW5zdXBwb3J0ZWQAAAATlQAAAAAAAAAURW1lcmdlbmN5UnVsZUV4cGlyZWQAABOWAAAAAAAAABVFbWVyZ2VuY3lBcmdzUmVqZWN0ZWQAAAAAABOXAAAAAAAAABRFbWVyZ2VuY3lSYXRlTGltaXRlZAAAE5gAAAAAAAAAFEludmFsaWRFbWVyZ2VuY3lSdWxlAAATmQAAAAAAAAAVVG9vTWFueUVtZXJnZW5jeVJ1bGVzAAAAAAATmgAAAAAAAAAQUmVxdWlyZXNTY2hlZHVsZQAAE5sAAAAAAAAAB05vQWRtaW4AAAATnAAAAAAAAAAMSW52YWxpZFJvbGVzAAATnQAAAAAAAAARTm9QZW5kaW5nUmVjb3ZlcnkAAAAAABOeAAAAAAAAABBSZWNvdmVyeU5vdFJlYWR5AAATnw==",
         "AAAAAQAAAAAAAAAAAAAABVJvbGVzAAAAAAAABAAAAAAAAAAJY2FuY2VsbGVyAAAAAAAAEwAAAAAAAAAJZW1lcmdlbmN5AAAAAAAD6AAAABMAAAAAAAAACGV4ZWN1dG9yAAAD6AAAABMAAAAAAAAACHByb3Bvc2VyAAAAEw==",
-        "AAAAAgAAAAAAAAAAAAAAB0RhdGFLZXkAAAAADAAAAAAAAAAAAAAABUFkbWluAAAAAAAAAAAAAAAAAAAMUGVuZGluZ0FkbWluAAAAAAAAAAAAAAAOUGVuZGluZ0FkbWluQXQAAAAAAAAAAAAAAAAABVJvbGVzAAAAAAAAAAAAAAAAAAAMRGVmYXVsdERlbGF5AAAAAQAAAAAAAAAFRGVsYXkAAAAAAAACAAAAEwAAABEAAAAAAAAAAAAAAAZOZXh0SWQAAAAAAAEAAAAAAAAAAk9wAAAAAAABAAAABgAAAAEAAAAAAAAADUVtZXJnZW5jeVJ1bGUAAAAAAAACAAAAEwAAABEAAAABAAAAAAAAAAxFbWVyZ2VuY3lVc2UAAAACAAAAEwAAABEAAAAAAAAAAAAAABJFbWVyZ2VuY3lSdWxlQ291bnQAAAAAAAEAAAAAAAAAD0VtZXJnZW5jeVJ1bGVBdAAAAAABAAAABA==",
+        "AAAAAgAAAAAAAAAAAAAAB0RhdGFLZXkAAAAADQAAAAAAAAAAAAAABUFkbWluAAAAAAAAAAAAAAAAAAAMUGVuZGluZ0FkbWluAAAAAAAAAAAAAAAOUGVuZGluZ0FkbWluQXQAAAAAAAAAAAAAAAAABVJvbGVzAAAAAAAAAAAAAAAAAAAMRGVmYXVsdERlbGF5AAAAAQAAAAAAAAAFRGVsYXkAAAAAAAACAAAAEwAAABEAAAAAAAAAAAAAAAZOZXh0SWQAAAAAAAEAAAAAAAAAAk9wAAAAAAABAAAABgAAAAEAAAAAAAAADUVtZXJnZW5jeVJ1bGUAAAAAAAACAAAAEwAAABEAAAABAAAAAAAAAAxFbWVyZ2VuY3lVc2UAAAACAAAAEwAAABEAAAAAAAAAAAAAABJFbWVyZ2VuY3lSdWxlQ291bnQAAAAAAAEAAAAAAAAAD0VtZXJnZW5jeVJ1bGVBdAAAAAABAAAABAAAAAAAAAAAAAAAD1BlbmRpbmdSZWNvdmVyeQA=",
         "AAAAAAAAAAAAAAAFYWRtaW4AAAAAAAAAAAAAAQAAA+kAAAATAAAAAw==",
+        "AAAAAAAAAF1QcnVuZSBhbGwgZXhwaXJlZCBvcGVyYXRpb25zLiBDYWxsYWJsZSBieSBhZG1pbi4KUmVtb3ZlcyBvcGVyYXRpb25zIHdoZXJlIGBub3cgPiBvcC5leHBpcmVzYC4AAAAAAAAFcHJ1bmUAAAAAAAAAAAAAAQAAA+kAAAAEAAAAAw==",
         "AAAAAAAAAAAAAAAFcm9sZXMAAAAAAAAAAAAAAQAAA+kAAAfQAAAABVJvbGVzAAAAAAAAAw==",
         "AAAAAAAAAENDYW5jZWxzIGEgcGVuZGluZyBvcGVyYXRpb24uIE9ubHkgdGhlIGNhbmNlbGxlciByb2xlIG1heSBjYWxsIHRoaXMuAAAAAAZjYW5jZWwAAAAAAAEAAAAAAAAAAmlkAAAAAAAGAAAAAQAAA+kAAAACAAAAAw==",
         "AAAABQAAAAAAAAAAAAAACERlbGF5U2V0AAAAAQAAAAlkZWxheV9zZXQAAAAAAAADAAAAAAAAAAZ0YXJnZXQAAAAAABMAAAAAAAAAAAAAAAdmbl9uYW1lAAAAABEAAAAAAAAAAAAAAAVkZWxheQAAAAAAAAYAAAAAAAAAAg==",
@@ -285,18 +331,27 @@ export class Client extends ContractClient {
         "AAAAAgAAAAAAAAAAAAAADUFyZ0NvbnN0cmFpbnQAAAAAAAAGAAAAAAAAAAAAAAADQW55AAAAAAEAAAAAAAAABkJvb2xFcQAAAAAAAQAAAAEAAAAAAAAAAAAAAAZVNjRBbnkAAAAAAAEAAAAAAAAABVUzMkVxAAAAAAAAAQAAAAQAAAABAAAAAAAAAAtVbml0VmFyaWFudAAAAAABAAAAEQAAAAEAAAAAAAAACUFkZHJlc3NFcQAAAAAAAAEAAAAT",
         "AAAAAQAAAAAAAAAAAAAADUVtZXJnZW5jeVJ1bGUAAAAAAAAGAAAAAAAAAARhcmdzAAAD6gAAB9AAAAANQXJnQ29uc3RyYWludAAAAAAAAAAAAAAKZXhwaXJlc19hdAAAAAAABgAAAAAAAAAHZm5fbmFtZQAAAAARAAAAAAAAAAhtYXhfdXNlcwAAAAQAAAAAAAAABnRhcmdldAAAAAAAEwAAAAAAAAALd2luZG93X3NlY3MAAAAABg==",
         "AAAAAAAAAAAAAAAMYWNjZXB0X2FkbWluAAAAAAAAAAEAAAPpAAAAAgAAAAM=",
+        "AAAABQAAAAAAAAAAAAAADkFkbWluUmVub3VuY2VkAAAAAAABAAAAD2FkbWluX3Jlbm91bmNlZAAAAAABAAAAAAAAAA5wcmV2aW91c19hZG1pbgAAAAAAEwAAAAAAAAAC",
+        "AAAABQAAAAAAAAAAAAAADlJlY292ZXJ5VmV0b2VkAAAAAAABAAAAD3JlY292ZXJ5X3ZldG9lZAAAAAABAAAAAAAAAAJieQAAAAAAEwAAAAAAAAAC",
+        "AAAAAQAAAAAAAAAAAAAAD1BlbmRpbmdSZWNvdmVyeQAAAAACAAAAAAAAAANldGEAAAAABgAAAAAAAAAMbmV3X3Byb3Bvc2VyAAAAEw==",
         "AAAAAAAAAAAAAAANX19jb25zdHJ1Y3RvcgAAAAAAAAYAAAAAAAAABWFkbWluAAAAAAAAEwAAAAAAAAAIcHJvcG9zZXIAAAATAAAAAAAAAAljYW5jZWxsZXIAAAAAAAATAAAAAAAAAAhleGVjdXRvcgAAA+gAAAATAAAAAAAAAAllbWVyZ2VuY3kAAAAAAAPoAAAAEwAAAAAAAAANZGVmYXVsdF9kZWxheQAAAAAAAAYAAAAA",
         "AAAAAAAAAAAAAAANZGVmYXVsdF9kZWxheQAAAAAAAAAAAAABAAAABg==",
         "AAAAAAAAAAAAAAANZW1lcmdlbmN5X3VzZQAAAAAAAAIAAAAAAAAABnRhcmdldAAAAAAAEwAAAAAAAAAHZm5fbmFtZQAAAAARAAAAAQAAA+gAAAfQAAAADEVtZXJnZW5jeVVzZQ==",
         "AAAAAAAAAAAAAAANcGVuZGluZ19hZG1pbgAAAAAAAAAAAAABAAAD6AAAABM=",
         "AAAAAAAAAAAAAAANcHJvcG9zZV9hZG1pbgAAAAAAAAEAAAAAAAAACW5ld19hZG1pbgAAAAAAABMAAAABAAAD6QAAAAIAAAAD",
+        "AAAAAAAAAAAAAAANdmV0b19yZWNvdmVyeQAAAAAAAAEAAAAAAAAABmNhbGxlcgAAAAAAEwAAAAEAAAPpAAAAAgAAAAM=",
         "AAAABQAAAAAAAAAAAAAAD0RlZmF1bHREZWxheVNldAAAAAABAAAAEWRlZmF1bHRfZGVsYXlfc2V0AAAAAAAAAQAAAAAAAAAFZGVsYXkAAAAAAAAGAAAAAAAAAAI=",
+        "AAAABQAAAAAAAAAAAAAAD1JlY292ZXJ5QXBwbGllZAAAAAABAAAAEHJlY292ZXJ5X2FwcGxpZWQAAAABAAAAAAAAAAxuZXdfcHJvcG9zZXIAAAATAAAAAAAAAAI=",
+        "AAAAAAAAAAAAAAAOYXBwbHlfcmVjb3ZlcnkAAAAAAAAAAAABAAAD6QAAAAIAAAAD",
         "AAAAAAAAAAAAAAAOZW1lcmdlbmN5X3J1bGUAAAAAAAIAAAAAAAAABnRhcmdldAAAAAAAEwAAAAAAAAAHZm5fbmFtZQAAAAARAAAAAQAAA+gAAAfQAAAADUVtZXJnZW5jeVJ1bGUAAAA=",
+        "AAAAAAAAAENSZW5vdW5jZXMgdGhlIGFkbWluIGtleSBwZXJtYW5lbnRseSAodGlnaHRlbmluZyBjaGFuZ2UsIGltbWVkaWF0ZSkuAAAAAA5yZW5vdW5jZV9hZG1pbgAAAAAAAAAAAAEAAAPpAAAAAgAAAAM=",
         "AAAABQAAAAAAAAAAAAAAEEFkbWluVHJhbnNmZXJyZWQAAAABAAAAEWFkbWluX3RyYW5zZmVycmVkAAAAAAAAAgAAAAAAAAADb2xkAAAAABMAAAAAAAAAAAAAAANuZXcAAAAAEwAAAAAAAAAC",
+        "AAAABQAAAAAAAAAAAAAAEFJlY292ZXJ5UHJvcG9zZWQAAAABAAAAEXJlY292ZXJ5X3Byb3Bvc2VkAAAAAAAAAgAAAAAAAAAMbmV3X3Byb3Bvc2VyAAAAEwAAAAAAAAAAAAAAA2V0YQAAAAAGAAAAAAAAAAI=",
         "AAAAAAAAAAAAAAAPZW1lcmdlbmN5X3J1bGVzAAAAAAAAAAABAAAD6gAAB9AAAAANRW1lcmdlbmN5UnVsZQAAAA==",
         "AAAAAAAAAAAAAAAPb3BlcmF0aW9uX2NvdW50AAAAAAAAAAABAAAABg==",
         "AAAABQAAAAAAAAAAAAAAEUVtZXJnZW5jeUV4ZWN1dGVkAAAAAAAAAQAAABJlbWVyZ2VuY3lfZXhlY3V0ZWQAAAAAAAUAAAAAAAAABnRhcmdldAAAAAAAEwAAAAAAAAAAAAAAB2ZuX25hbWUAAAAAEQAAAAAAAAAAAAAABGFyZ3MAAAPqAAAAAAAAAAAAAAAAAAAABWNvdW50AAAAAAAABAAAAAAAAAAAAAAABXRvdGFsAAAAAAAABgAAAAAAAAAC",
         "AAAABQAAAAAAAAAAAAAAEU9wZXJhdGlvbkV4ZWN1dGVkAAAAAAAAAQAAABJvcGVyYXRpb25fZXhlY3V0ZWQAAAAAAAEAAAAAAAAAAmlkAAAAAAAGAAAAAQAAAAI=",
+        "AAAAAAAAAJNEZWxheWVkIHJlY292ZXJ5IGZvciBhIGxvc3QgcHJvcG9zZXIga2V5OiBjYWxsYWJsZSBieSB0aGUgY2FuY2VsbGVyLAp3YWl0cyBgTUFYX0RFTEFZYCBhbmQgY2FuIGJlIHZldG9lZCBieSB0aGUgY3VycmVudCBwcm9wb3NlciBvciBlbWVyZ2VuY3kgcm9sZS4AAAAAEHByb3Bvc2VfcmVjb3ZlcnkAAAABAAAAAAAAAAxuZXdfcHJvcG9zZXIAAAATAAAAAQAAA+kAAAACAAAAAw==",
         "AAAABQAAAAAAAAAAAAAAEk9wZXJhdGlvbkNhbmNlbGxlZAAAAAAAAQAAABNvcGVyYXRpb25fY2FuY2VsbGVkAAAAAAEAAAAAAAAAAmlkAAAAAAAGAAAAAQAAAAI=",
         "AAAABQAAAAAAAAAAAAAAEk9wZXJhdGlvblNjaGVkdWxlZAAAAAAAAQAAABNvcGVyYXRpb25fc2NoZWR1bGVkAAAAAAQAAAAAAAAAAmlkAAAAAAAGAAAAAQAAAAAAAAAGdGFyZ2V0AAAAAAATAAAAAAAAAAAAAAAHZm5fbmFtZQAAAAARAAAAAAAAAAAAAAADZXRhAAAAAAYAAAAAAAAAAg==",
         "AAAAAAAAAMpTZXRzIHRoZSBnbG9iYWwgZGVsYXkgZmxvb3IuIEluY3JlYXNpbmcgaXQgbXVzdCBnbyB0aHJvdWdoIHRoZSB0aW1lbG9jawppdHNlbGYgKHNjaGVkdWxlIGEgc2VsZi1jYWxsKSwgc28gYW4gb3BlcmF0b3IgY2Fubm90IHF1aWV0bHkgZXh0ZW5kCmV2ZXJ5IGluLWZsaWdodCBkZWxheTsgZGVjcmVhc2luZyBpdCBpcyBhIG5vcm1hbCBhZG1pbiBhY3Rpb24uAAAAAAARc2V0X2RlZmF1bHRfZGVsYXkAAAAAAAABAAAAAAAAAAVkZWxheQAAAAAAAAYAAAABAAAD6QAAAAIAAAAD",
@@ -311,6 +366,7 @@ export class Client extends ContractClient {
   }
   public readonly fromJSON = {
     admin: this.txFromJSON<Result<string>>,
+        prune: this.txFromJSON<Result<u32>>,
         roles: this.txFromJSON<Result<Roles>>,
         cancel: this.txFromJSON<Result<void>>,
         execute: this.txFromJSON<Result<void>>,
@@ -325,9 +381,13 @@ export class Client extends ContractClient {
         emergency_use: this.txFromJSON<Option<EmergencyUse>>,
         pending_admin: this.txFromJSON<Option<string>>,
         propose_admin: this.txFromJSON<Result<void>>,
+        veto_recovery: this.txFromJSON<Result<void>>,
+        apply_recovery: this.txFromJSON<Result<void>>,
         emergency_rule: this.txFromJSON<Option<EmergencyRule>>,
+        renounce_admin: this.txFromJSON<Result<void>>,
         emergency_rules: this.txFromJSON<Array<EmergencyRule>>,
         operation_count: this.txFromJSON<u64>,
+        propose_recovery: this.txFromJSON<Result<void>>,
         set_default_delay: this.txFromJSON<Result<void>>,
         set_emergency_rule: this.txFromJSON<Result<void>>,
         renew_emergency_rule: this.txFromJSON<Result<void>>,

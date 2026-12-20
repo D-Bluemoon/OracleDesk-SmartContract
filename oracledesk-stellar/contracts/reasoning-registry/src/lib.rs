@@ -640,7 +640,11 @@ pub enum Error {
     NotAvailabilityFlag = 3058,
     /// The same trace was toggled again before `AVAIL_MIN_TOGGLE_SECS` elapsed (#325).
     AvailabilityToggleTooSoon = 3059,
-    // 3060 is reserved for #502 (`consume_trace_for`).
+    // ── #502 decision-bearing traces ──────────────────────────────────────
+    /// `publish_decision_trace` / `publish_chained_decision_trace` with an
+    /// action other than `Buy`, `Sell` or `CreateMarket`: only those carry a
+    /// decision a consumer can bind to a trade.
+    DecisionActionUnsupported = 3060,
     // ── #504 consumption preconditions ────────────────────────────────────
     /// The trace was published at or after its agent's revocation `effective_from`.
     TraceAgentRevoked = 3061,
@@ -968,15 +972,34 @@ impl ReasoningRegistry {
         trace_hash: BytesN<32>,
         ipfs_cid: String,
     ) -> Result<u64, Error> {
-        ttl::bump_instance(&env);
-        Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
-        // Once an agent keeps a chained log, unchained traces would sit outside
-        // it unseen, so they're refused (#52).
-        if Self::read_head(&env, &agent).seq > 0 {
-            return Err(Error::ChainedAgentMustChain);
-        }
-        let (id, _) = Self::write_trace(&env, agent.clone(), market_id, action, trace_hash, ipfs_cid)?;
-        Self::touch_head(&env, &agent);
+        let (id, _) =
+            Self::publish_unchained_impl(&env, agent, market_id, action, trace_hash, ipfs_cid)?;
+        Ok(id)
+    }
+
+    /// `publish_trace` that also commits to the exact trade the trace backs
+    /// (#502): `decision_hash` is the consumer's preimage hash (for the
+    /// treasury, `decision_hash_buy`/`decision_hash_sell`), stored as
+    /// `TraceDecision(id)` with the trace's audit target. `consume_trace_for`
+    /// returns it so the consumer can refuse a trace bound to other bounds.
+    ///
+    /// Only `Buy`, `Sell` and `CreateMarket` carry a decision. There is
+    /// deliberately no way to attach a decision to an existing trace: a
+    /// decision added later would let an agent bind an old trace to a new
+    /// trade.
+    pub fn publish_decision_trace(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        decision_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        Self::check_decision_action(&action)?;
+        let (id, target) =
+            Self::publish_unchained_impl(&env, agent, market_id, action, trace_hash, ipfs_cid)?;
+        Self::put_class(&env, &DataKey::TraceDecision(id), &decision_hash, target);
         Ok(id)
     }
 
@@ -995,26 +1018,46 @@ impl ReasoningRegistry {
         expected_seq: u64,
         prev_trace_hash: BytesN<32>,
     ) -> Result<u64, Error> {
-        ttl::bump_instance(&env);
-        Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
-        Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
-        let (id, target) = Self::write_trace(
+        let (id, _) = Self::publish_chained_impl(
             &env,
-            agent.clone(),
+            agent,
             market_id,
             action,
-            trace_hash.clone(),
+            trace_hash,
             ipfs_cid,
-        )?;
-        Self::advance_chain(
-            &env,
-            &agent,
-            id,
-            target,
             expected_seq,
             prev_trace_hash,
+        )?;
+        Ok(id)
+    }
+
+    /// Chained twin of [`Self::publish_decision_trace`] (#502): the same
+    /// checks as `publish_chained_trace`, then `TraceDecision(id)` with the
+    /// trace's audit target, in the same invocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_decision_trace(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        decision_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        Self::check_decision_action(&action)?;
+        let (id, target) = Self::publish_chained_impl(
+            &env,
+            agent,
+            market_id,
+            action,
             trace_hash,
-        );
+            ipfs_cid,
+            expected_seq,
+            prev_trace_hash,
+        )?;
+        Self::put_class(&env, &DataKey::TraceDecision(id), &decision_hash, target);
         Ok(id)
     }
 
@@ -1158,15 +1201,71 @@ impl ReasoningRegistry {
         }
         let trace = Self::get_trace(env.clone(), trace_id)?;
         Self::check_consumable(&env, trace_id, &trace)?;
-        let key = DataKey::Consumed(trace_id);
-        if env.storage().persistent().has(&key) {
-            return Err(Error::TraceAlreadyConsumed);
-        }
-        ttl::bump_instance(&env);
-        let target = Self::market_target(&env, trace.market_id);
-        Self::put_class(&env, &key, &true, target);
-        TraceConsumed { trace_id, consumer }.publish(&env);
+        Self::mark_consumed(&env, &consumer, trace_id, trace.market_id)?;
         Ok(trace)
+    }
+
+    /// Consumes a decision-bearing trace for one specific action (#502), the
+    /// registry half of the treasury's trace-before-action check.
+    ///
+    /// Checks, in order: `consumer` auth and allow-list (`Unauthorized`);
+    /// the trace exists (`TraceNotFound`); it was published by `agent`
+    /// (`TraceAgentMismatch`) for `market_id` and `action`
+    /// (`TraceMismatch`); it is still valid evidence (#504's
+    /// `check_consumable`); it is at most `max_age_ledgers` ledgers old
+    /// (`TraceTooOld`; age is `sequence - TraceLedger`, so a trace published
+    /// in the same ledger is accepted even with `max_age_ledgers == 0`, and
+    /// a trace without `TraceLedger` fails closed); it carries a decision
+    /// (`TraceDecisionMissing`). Replay is checked last
+    /// (`TraceAlreadyConsumed`), so a replayed trace for the wrong market
+    /// still reports `TraceMismatch`.
+    ///
+    /// Returns the stored decision and publication ledger; the consumer
+    /// compares the decision against its own hash of the trade arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_trace_for(
+        env: Env,
+        consumer: Address,
+        trace_id: u64,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        max_age_ledgers: u32,
+    ) -> Result<TraceConsumeInfo, Error> {
+        consumer.require_auth();
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Consumer(consumer.clone()))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let trace = Self::get_trace(env.clone(), trace_id)?;
+        if trace.agent != agent {
+            return Err(Error::TraceAgentMismatch);
+        }
+        if trace.market_id != market_id || trace.action != action {
+            return Err(Error::TraceMismatch);
+        }
+        Self::check_consumable(&env, trace_id, &trace)?;
+        let ledger: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TraceLedger(trace_id))
+            .ok_or(Error::TraceTooOld)?;
+        if env.ledger().sequence().saturating_sub(ledger) > max_age_ledgers {
+            return Err(Error::TraceTooOld);
+        }
+        let decision: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TraceDecision(trace_id))
+            .ok_or(Error::TraceDecisionMissing)?;
+        Self::mark_consumed(&env, &consumer, trace_id, trace.market_id)?;
+        Ok(TraceConsumeInfo {
+            decision: Some(decision),
+            ledger,
+        })
     }
 
     pub fn is_consumed(env: Env, trace_id: u64) -> bool {
@@ -1661,8 +1760,6 @@ impl ReasoningRegistry {
                 return Err(Error::AvailabilityToggleTooSoon);
             }
         }
-        let trace = Self::get_trace(env.clone(), trace_id)?;
-        let target = Self::market_target(env, trace.market_id);
         let flag = TraceFlag {
             reason: reason.clone(),
             flagged_at: env.ledger().timestamp(),
@@ -1688,8 +1785,6 @@ impl ReasoningRegistry {
         } else {
             env.storage().persistent().remove(&owner_key);
         }
-        Self::put(env, &history_key, &flag);
-        Self::put(env, &count_key, &(count + 1));
         Self::put_class(
             env,
             &DataKey::AvailHistory(trace_id, seq % AVAIL_HISTORY_SLOTS),
@@ -3019,6 +3114,100 @@ impl ReasoningRegistry {
 
     /// Authorises `agent` and validates a publish. Callers must not call
     /// `require_auth` themselves: the host refuses a second one in a frame.
+    /// Body of `publish_trace` and `publish_decision_trace`: returns the new
+    /// id and its audit retention target.
+    fn publish_unchained_impl(
+        env: &Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+    ) -> Result<(u64, u32), Error> {
+        ttl::bump_instance(env);
+        Self::check_publish(env, &agent, market_id, &action, &ipfs_cid)?;
+        // Once an agent keeps a chained log, unchained traces would sit outside
+        // it unseen, so they're refused (#52).
+        if Self::read_head(env, &agent).seq > 0 {
+            return Err(Error::ChainedAgentMustChain);
+        }
+        let out = Self::write_trace(env, agent.clone(), market_id, action, trace_hash, ipfs_cid)?;
+        Self::touch_head(env, &agent);
+        Ok(out)
+    }
+
+    /// Body of `publish_chained_trace` and `publish_chained_decision_trace`.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_chained_impl(
+        env: &Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+    ) -> Result<(u64, u32), Error> {
+        ttl::bump_instance(env);
+        Self::check_publish(env, &agent, market_id, &action, &ipfs_cid)?;
+        Self::check_head(env, &agent, expected_seq, &prev_trace_hash)?;
+        let (id, target) = Self::write_trace(
+            env,
+            agent.clone(),
+            market_id,
+            action,
+            trace_hash.clone(),
+            ipfs_cid,
+        )?;
+        Self::advance_chain(
+            env,
+            &agent,
+            id,
+            target,
+            expected_seq,
+            prev_trace_hash,
+            trace_hash,
+        );
+        Ok((id, target))
+    }
+
+    /// #502: only trade-shaped actions carry a decision commitment, so an
+    /// agent cannot attach one to `Skip`, `Resolve` or an `Other` action.
+    fn check_decision_action(action: &TraceAction) -> Result<(), Error> {
+        if matches!(
+            action,
+            TraceAction::Buy | TraceAction::Sell | TraceAction::CreateMarket
+        ) {
+            Ok(())
+        } else {
+            Err(Error::DecisionActionUnsupported)
+        }
+    }
+
+    /// Marks `trace_id` consumed exactly once: shared by `consume_trace` and
+    /// `consume_trace_for` so the `Consumed` write, its retention target and
+    /// the `TraceConsumed` event are identical on both paths.
+    fn mark_consumed(
+        env: &Env,
+        consumer: &Address,
+        trace_id: u64,
+        market_id: u64,
+    ) -> Result<(), Error> {
+        let key = DataKey::Consumed(trace_id);
+        if env.storage().persistent().has(&key) {
+            return Err(Error::TraceAlreadyConsumed);
+        }
+        ttl::bump_instance(env);
+        let target = Self::market_target(env, market_id);
+        Self::put_class(env, &key, &true, target);
+        TraceConsumed {
+            trace_id,
+            consumer: consumer.clone(),
+        }
+        .publish(env);
+        Ok(())
+    }
+
     fn check_publish(
         env: &Env,
         agent: &Address,

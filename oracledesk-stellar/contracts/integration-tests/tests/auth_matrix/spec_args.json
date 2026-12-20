@@ -1641,9 +1641,6 @@
       "u32",
       "u64"
     ],
-    "treasury::allocate_to_yield": [
-      "i128"
-    ],
     "treasury::allowed": [
       {
         "udt": {
@@ -1899,7 +1896,6 @@
       "address",
       "i128"
     ],
-    "treasury::reset_pnl_window": [],
     "treasury::resume_agents": [],
     "treasury::set_agent": [
       "address",
@@ -1920,10 +1916,6 @@
       }
     ],
     "treasury::set_default_exit_floor": [
-      "u32"
-    ],
-    "treasury::set_drawdown_config": [
-      "i128",
       "u32"
     ],
     "treasury::set_exit_floor": [
@@ -1974,10 +1966,6 @@
           "value_type": "address"
         }
       }
-    ],
-    "treasury::set_yield_venue": [
-      "address",
-      "i128"
     ],
     "treasury::settle_market": [
       "address",
@@ -2039,28 +2027,6 @@
           {
             "tuple_v0": {
               "doc": "",
-              "name": "SetSuccessor",
-              "type_": [
-                "address"
-              ]
-            }
-          },
-          {
-            "tuple_v0": {
-              "doc": "",
-              "name": "MigrateMarkets",
-              "type_": [
-                {
-                  "vec": {
-                    "element_type": "u64"
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "tuple_v0": {
-              "doc": "",
               "name": "SetDrawdownConfig",
               "type_": [
                 "i128",
@@ -2077,26 +2043,9 @@
           {
             "tuple_v0": {
               "doc": "",
-              "name": "SetCreationPolicy",
+              "name": "RaiseDataGlobalCap",
               "type_": [
-                {
-                  "udt": {
-                    "name": "CreationPolicy"
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "tuple_v0": {
-              "doc": "",
-              "name": "SetCorrelationCaps",
-              "type_": [
-                {
-                  "udt": {
-                    "name": "CorrelationCaps"
-                  }
-                }
+                "i128"
               ]
             }
           }

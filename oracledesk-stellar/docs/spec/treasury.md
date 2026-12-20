@@ -9,6 +9,7 @@ This document specifies the treasury contract, which manages agent risk limits a
 | `DAY_SECONDS` | 86400 | Rolling window for daily usage cap. |
 | `DAY_IN_LEDGERS` | 17280 | Approximately 24 hours / 5-second slot. |
 | `BUMP_EXPOSURE_ENTRY` | 2592000 | TTL bump for exposure ledger (30 days). |
+| `OP_EXPIRY_SECS` | 604800 | A pending admin op lapses this long after `executable_at` (#500). |
 
 ## Instance Storage
 
@@ -22,6 +23,9 @@ This document specifies the treasury contract, which manages agent risk limits a
 | `I[CurrentEpoch]` | `u64` | Epoch `close_epoch` closes next. |
 | `I[EpochMigrationCursor]` | `u64` | Next epoch id that may still live in instance storage; removed once the migration finishes. |
 | `I[EpochsMigrated]` | `bool` | Set when every `Epoch(n)` record has been moved to persistent storage. |
+| `I[PendingOp(kind)]` | `PendingAdminOp` | At most one pending delayed admin op per `AdminOp::kind` (0..=4) (#500). |
+| `I[OpNonce]` | `u64` | Last nonce handed out by `propose_op`. |
+| `I[PendingOpVenue]` | `Address` | Yield pool a pending `AllocateToYield` is bound to. |
 
 ---
 
@@ -276,20 +280,106 @@ price others transact at.
 
 ---
 
-### `withdraw`
+### `withdraw` (Removed, Issue #500)
 
-Withdraws collateral from the treasury.
-
-**TR-WITHDRAW-AUTH-1** `auth(admin)`.
-
-**TR-WITHDRAW-PRE-1** `I[TreasuryBalance] >= amount` else `InsufficientBalance(2)`.
-
-**TR-WITHDRAW-POST-1** `collateral.transfer(treasury, recipient, amount)` executed.
-**TR-WITHDRAW-POST-2** `I[TreasuryBalance]` -= `amount`.
-
-**TR-WITHDRAW-EVT-1** `Withdrawn { recipient, amount }`.
+There is no admin withdraw. No entrypoint transfers collateral to an
+admin-chosen address; `set_yield_venue`, `allocate_to_yield`,
+`set_drawdown_config` and `reset_pnl_window` are removed too and replaced by
+the delayed `AdminOp`s below.
 
 ---
+
+### `propose_op(op: AdminOp) -> u64` (New, Issue #500)
+
+`AdminOp` is one of `SetYieldVenue(Address, i128)` (kind 0),
+`AllocateToYield(i128)` (1), `SetDrawdownConfig(i128, u32)` (2),
+`ResetPnlWindow` (3), `RaiseDataGlobalCap(i128)` (4).
+
+**TR-PROPOSE_OP-AUTH-1** `auth(admin)`.
+
+**TR-PROPOSE_OP-PRE-1** Static checks: venue `max > 0` and allocation `amount > 0` else `InvalidAmount`; drawdown config valid else `InvalidDrawdownConfig`; data cap `>= 0` else `InvalidConfig`.
+**TR-PROPOSE_OP-PRE-2** No op of the same kind pending else `ProposalPending`.
+**TR-PROPOSE_OP-PRE-3** `AllocateToYield`: a yield venue is configured else `YieldDisabled`; its pool is recorded in `I[PendingOpVenue]`.
+
+**TR-PROPOSE_OP-POST-1** `I[PendingOp(kind)] = { op, proposed_at: now, executable_at: now + config_delay(), expires_at: executable_at + OP_EXPIRY_SECS }`.
+**TR-PROPOSE_OP-POST-2** Returns `I[OpNonce] + 1` and stores it.
+
+**TR-PROPOSE_OP-EVT-1** `AdminOpProposed { kind (topic), nonce, op, executable_at }`.
+
+### `execute_op(kind: u32)` (New, Issue #500)
+
+**TR-EXECUTE_OP-AUTH-1** None (permissionless): the admin's authority was exercised at proposal.
+
+**TR-EXECUTE_OP-PRE-1** An op is pending for `kind` else `NoPendingOp`.
+**TR-EXECUTE_OP-PRE-2** `now >= executable_at` else `OpNotReady`.
+
+**TR-EXECUTE_OP-POST-1** If `now > expires_at`: the op is cleared, `AdminOpExpired { kind, op }` is published and the call returns `Ok(())` without applying it.
+**TR-EXECUTE_OP-POST-2** Otherwise the op is re-validated and applied (see ADR 0005, "Delayed admin ops"): `SetYieldVenue` needs zero yield principal (`VenueHasPrincipal`); `AllocateToYield` needs the recorded venue (`VenueChanged`), `gate(Op::YieldAllocate)` (#501: refused in `Paused`, `Emergency`, `Unwinding`), and `idle - amount >= QueueReserved` (`CapitalReserved`) on top of the usual venue, cap and idle-floor checks; `ResetPnlWindow` is refused while tripped (`DrawdownTripped`); `SetDrawdownConfig` keeps the newest days and any trip; `RaiseDataGlobalCap(0)` removes the ceiling.
+**TR-EXECUTE_OP-POST-3** A failed application reverts and leaves the op pending.
+
+**TR-EXECUTE_OP-EVT-1** `AdminOpExecuted { kind (topic), op }`.
+
+### `cancel_op(kind: u32)` (New, Issue #500)
+
+**TR-CANCEL_OP-AUTH-1** `auth(admin)`.
+**TR-CANCEL_OP-PRE-1** An op is pending for `kind` else `NoPendingOp`.
+**TR-CANCEL_OP-EVT-1** `AdminOpCancelled { kind (topic), op }`.
+
+### `pending_op(kind: u32) -> Option<PendingAdminOp>` (View, New, Issue #500)
+
+### `set_data_global_cap(cap)` (Changed, Issue #500)
+
+**TR-SET_DATA_GLOBAL_CAP-AUTH-1** `auth(admin)`.
+**TR-SET_DATA_GLOBAL_CAP-PRE-1** `cap >= 0` else `InvalidConfig`; `cap > 0` and below the current ceiling (any positive cap when none is set) else `PolicyLoosening`. Raising or removing the ceiling is `AdminOp::RaiseDataGlobalCap`.
+
+---
+
+### Operating modes (New, Issue #501)
+
+`ModeState { drawdown_halt, admin_pause_at, admin_pause_reason, emergency_at,
+emergency_reason, unwinding_at }` (instance `ModeState`) is the only source of
+pause state. The effective `Mode` is derived, never stored, with priority
+`Emergency > Paused > AgentsHalted > Unwinding > Normal`. Every state-changing
+entrypoint calls `gate(Op)` first, against the table in `mode::allowed` (ADR 0005,
+"Operating modes and the gate table"). A refusal maps to `EmergencyMode` (2099) in
+`Emergency`, `Paused` (2010) in `Paused`, `DrawdownTripped` (2046) in `AgentsHalted`,
+`NotPaused` (2028) for `emergency_withdraw` in `Normal`, and `Paused` otherwise.
+`Unwinding` is not reachable yet (#150).
+
+**TR-MODE-MIGRATE-1** An instance without `ModeState` derives it lazily from the
+legacy flags: `DrawdownTripped` gives `drawdown_halt`; `AdminPaused`, or `Paused`
+without a trip, gives an admin pause with reason `legacy`. Every write starts
+from this derived state, so no reason is lost on the first write.
+
+**TR-MODE-MIRROR-1** Every write keeps the legacy mirrors: `Paused` = mode is
+`Paused` or `Emergency`; `DrawdownTripped` = `drawdown_halt.is_some()`
+(`drawdown_status().tripped` reads it); `AdminPaused`.
+
+**TR-MODE-EVT-1** `ModeChanged { from, to, reason, at }` on every change of the
+effective mode, and only then (a repeated `pause` emits nothing).
+
+| Entrypoint | Auth | Effect / preconditions |
+|---|---|---|
+| `pause(reason: Symbol)` | admin | Sets the admin pause (idempotent). |
+| `unpause()` | admin | `EmergencyMode` while an emergency is declared; otherwise clears the admin pause only (a drawdown halt stays). |
+| `declare_emergency(reason: Symbol)` | admin | Only while admin-paused, else `NotPaused`. Opens `emergency_withdraw`. |
+| `end_emergency()` | admin | Clears the emergency; the admin pause stays. |
+| `resume_agents()` | admin | Requires `window_pnl >= -max_drawdown`, else `NotRecovered` (2100). Clears `drawdown_halt`. |
+| `set_paused(bool)` | admin | Wrapper: `pause("admin")` / `unpause()`. No longer returns `NotAcknowledged`. |
+| `acknowledge_drawdown()` | admin | No-op kept for ABI compatibility; recovery is `resume_agents`. |
+| `mode() -> Mode`, `mode_state() -> ModeState`, `allowed(op) -> bool` | none | Views. |
+
+`check_drawdown` sets `drawdown_halt` (reason `drawdown`) and never touches the
+admin pause, so a drawdown trip halts agent openings only and never opens
+`emergency_withdraw`. Behaviour change: `cancel_withdraw` is gated as
+`RequestWithdraw`, so it now works while `Paused` or `AgentsHalted` and is
+refused in `Emergency`.
+
+### `trace_registry() -> Option<Address>` (View, New, Issue #503)
+
+The reasoning registry traced trades are consumed against (`I[Registry]`, set by
+`propose_trace_policy`). The router requires it to equal its own registry before
+a trace-first agent trade (`RegistryMismatch`).
 
 ### `agent_create_market`
 
@@ -478,6 +568,9 @@ View: returns the current daily usage for an agent.
 | 106 | `EpochNotClosed` | Settle/cancel before the target epoch closed (or a priced, unpaused deposit cancel). |
 | 117 | `PendingNotSettled` | New `request_*` while an earlier pending one targets another epoch. |
 | 118 | `EpochPricingActive` | Spot `deposit`/`request_withdraw` after `enable_epoch_pricing`. |
+| 2093 | `OpNotReady` | `execute_op` before `executable_at`. |
+| 2095 | `NoPendingOp` | `execute_op`/`cancel_op` with nothing pending for that kind. |
+| 2134 | `VenueChanged` | A pending `AllocateToYield` executes against a different venue than it was proposed for. |
 
 ---
 

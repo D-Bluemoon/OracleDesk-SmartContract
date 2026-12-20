@@ -108,6 +108,10 @@ if ! step_done move-capital; then
   old_treasury=$(jq -r '.legacy[0].contracts.treasury' "$OUT")
   new_treasury=$(json_get '.contracts.treasury')
   usdc=$(json_get '.contracts.usdc')
+  # `old_treasury` is the retired generation-1 deployment, which still
+  # exports the admin `withdraw`. Treasuries built from this repo since #500
+  # have no admin withdraw; move capital out of those with the custody
+  # migration (begin_migration / migrate_markets / exit_to_successor).
   stellar contract invoke --id "$old_treasury" --source-account oracledesk-deployer --network "$NETWORK" -- withdraw --to "$(stellar keys address oracledesk-deployer)" --amount "$MOVE_CAPITAL_AMOUNT"
   stellar contract invoke --id "$new_treasury" --source-account oracledesk-deployer --network "$NETWORK" -- deposit --from "$(stellar keys address oracledesk-deployer)" --amount "$MOVE_CAPITAL_AMOUNT"
   record_step move-capital "$MOVE_CAPITAL_AMOUNT" "usdc=$usdc"

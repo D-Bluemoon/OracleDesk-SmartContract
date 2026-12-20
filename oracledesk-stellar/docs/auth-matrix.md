@@ -69,6 +69,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `resolver` | `finalize_signers_for` | Signer | Caller |
 | `resolver` | `fund_bounty` | Signer | Caller |
 | `resolver` | `reclaim_bounty` | Signer | Caller |
+| `resolver` | `bounty_pool` | View | spec-verified pure read |
+| `resolver` | `bounty_share` | View | spec-verified pure read |
 | `resolver` | `register_hybrid_v2_spec` | View | spec-verified pure read |
 | `resolver` | `resolution_role` | View | spec-verified pure read |
 | `resolver` | `resolve_price_for` | Signer | Caller |
@@ -190,7 +192,6 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `transfer_shares` | Signer | Holder |
 | `treasury` | `transfer_ticket` | Signer | Holder |
 | `treasury` | `unattributed_net` | View | spec-verified pure read |
-| `treasury` | `withdraw` | Signer | Admin |
 | `treasury` | `__constructor` | Permissionless | deployment only |
 | `treasury` | `get_config` | View | spec-verified pure read |
 | `treasury` | `get_global` | View | spec-verified pure read |
@@ -285,6 +286,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `claim_withdraw` | Permissionless | pays a previously queued ticket; no admin discretion |
 | `treasury` | `emergency_withdraw` | Signer | Holder |
 | `treasury` | `trace_policy` | View | spec-verified pure read |
+| `treasury` | `trace_registry` | View | spec-verified pure read |
 | `treasury` | `propose_trace_policy` | Signer | Admin |
 | `treasury` | `execute_trace_policy` | Permissionless | delayed admin proposal is the authority |
 | `treasury` | `cancel_trace_policy` | Signer | Admin |
@@ -314,13 +316,9 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `window_pnl` | View | spec-verified pure read |
 | `treasury` | `drawdown_status` | View | spec-verified pure read |
 | `treasury` | `acknowledge_drawdown` | Signer | Admin |
-| `treasury` | `reset_pnl_window` | Signer | Admin |
-| `treasury` | `set_drawdown_config` | Signer | Admin |
 | `treasury` | `get_creation_policy` | View | spec-verified pure read |
 | `treasury` | `creation_usage` | View | spec-verified pure read |
 | `treasury` | `set_creation_policy` | Signer | Admin |
-| `treasury` | `set_yield_venue` | Signer | Admin |
-| `treasury` | `allocate_to_yield` | Signer | Admin |
 | `treasury` | `recall_from_yield` | Signer | Admin |
 | `treasury` | `disable_yield` | Signer | Admin |
 | `treasury` | `set_successor` | Signer | Admin |
@@ -354,6 +352,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `reasoning-registry` | `get_agent` | View | spec-verified pure read |
 | `reasoning-registry` | `publish_trace` | Signer | Agent |
 | `reasoning-registry` | `publish_chained_trace` | Signer | Agent |
+| `reasoning-registry` | `publish_decision_trace` | Signer | Agent |
+| `reasoning-registry` | `publish_chained_decision_trace` | Signer | Agent |
 | `reasoning-registry` | `agent_chain_head` | View | spec-verified pure read |
 | `reasoning-registry` | `agent_trace_at` | View | spec-verified pure read |
 | `reasoning-registry` | `get_trace_link` | View | spec-verified pure read |
@@ -362,6 +362,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `reasoning-registry` | `unregister_consumer` | Signer | Admin |
 | `reasoning-registry` | `is_consumer` | View | spec-verified pure read |
 | `reasoning-registry` | `consume_trace` | Signer | Consumer |
+| `reasoning-registry` | `consume_trace_for` | Signer | Consumer |
 | `reasoning-registry` | `is_consumed` | View | spec-verified pure read |
 | `reasoning-registry` | `verify_commitment` | View | spec-verified pure read |
 | `reasoning-registry` | `get_trace` | View | spec-verified pure read |

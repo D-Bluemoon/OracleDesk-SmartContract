@@ -227,3 +227,372 @@ fn trace_consume_unregistered_consumer_still_unauthorized() {
         Err(Ok(Error::Unauthorized))
     );
 }
+
+// ── #502: decision-bearing publishes and `consume_trace_for` ─────────────────
+//
+// Decision traces are trade-shaped (`Buy`/`Sell`/`CreateMarket`), so these
+// cases need a live market: a native market-core and resolver, as in
+// `action_state_tests`.
+
+mod decision {
+    use super::super::*;
+    use soroban_sdk::testutils::{storage::Persistent as _, Address as _, Events as _, Ledger as _};
+
+    const SEED: i128 = 100 * 10_000_000;
+    const MAX_AGE: u32 = 120;
+
+    pub(super) struct Dx {
+        pub env: Env,
+        pub client: ReasoningRegistryClient<'static>,
+        pub agent: Address,
+        pub consumer: Address,
+        /// Two open markets.
+        pub m1: u64,
+        pub m2: u64,
+    }
+
+    pub(super) fn setup() -> Dx {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        env.ledger().set_sequence_number(500);
+        let admin = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let consumer = Address::generate(&env);
+        let collateral = env.register_stellar_asset_contract_v2(admin.clone());
+        soroban_sdk::token::StellarAssetClient::new(&env, &collateral.address())
+            .mint(&agent, &(10 * SEED));
+        let resolver_id = Address::generate(&env);
+        let core_id = env.register(
+            market_core::MarketCore,
+            (
+                admin.clone(),
+                collateral.address(),
+                Address::generate(&env),
+                resolver_id.clone(),
+                100u32,
+                10_000u32,
+            ),
+        );
+        env.register_at(
+            &resolver_id,
+            resolver::Resolver,
+            (admin.clone(), core_id.clone()),
+        );
+        let core = market_core::Client::new(&env, &core_id);
+        let close = env.ledger().timestamp() + 10_000;
+        let create = |q: u8| {
+            core.create_market(
+                &agent,
+                &BytesN::from_array(&env, &[q; 32]),
+                &BytesN::from_array(&env, &[q.wrapping_add(100); 32]),
+                &String::from_str(&env, "ipfs://m"),
+                &market_core::Category::Crypto,
+                &close,
+                &SEED,
+                &5000u32,
+            )
+        };
+        let m1 = create(1);
+        let m2 = create(2);
+        let id = env.register(
+            ReasoningRegistry,
+            ReasoningRegistryArgs::__constructor(&admin, &core_id),
+        );
+        let client = ReasoningRegistryClient::new(&env, &id);
+        client.register_agent(&agent);
+        client.register_consumer(&consumer);
+        Dx {
+            env,
+            client,
+            agent,
+            consumer,
+            m1,
+            m2,
+        }
+    }
+
+    pub(super) fn h(env: &Env, seed: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[seed; 32])
+    }
+
+    fn cid(env: &Env) -> String {
+        String::from_str(env, "ipfs://decision")
+    }
+
+    pub(super) fn publish_decision(dx: &Dx, market: u64, action: TraceAction, seed: u8) -> u64 {
+        dx.client.publish_decision_trace(
+            &dx.agent,
+            &market,
+            &action,
+            &h(&dx.env, seed),
+            &cid(&dx.env),
+            &h(&dx.env, seed.wrapping_add(50)),
+        )
+    }
+
+    fn consume_for(
+        dx: &Dx,
+        id: u64,
+        agent: &Address,
+        market: u64,
+        action: TraceAction,
+        max_age: u32,
+    ) -> Result<TraceConsumeInfo, Error> {
+        match dx
+            .client
+            .try_consume_trace_for(&dx.consumer, &id, agent, &market, &action, &max_age)
+        {
+            Ok(Ok(info)) => Ok(info),
+            Err(Ok(e)) => Err(e),
+            other => panic!("unexpected consume_trace_for result: {other:?}"),
+        }
+    }
+
+    fn decision_of(dx: &Dx, id: u64) -> Option<BytesN<32>> {
+        dx.env.as_contract(&dx.client.address, || {
+            dx.env
+                .storage()
+                .persistent()
+                .get(&DataKey::TraceDecision(id))
+        })
+    }
+
+    fn ttl_of(dx: &Dx, key: &DataKey) -> u32 {
+        dx.env
+            .as_contract(&dx.client.address, || dx.env.storage().persistent().get_ttl(key))
+    }
+
+    #[test]
+    fn trace_consume_decision_publish_stores_decision_with_trace_target() {
+        let dx = setup();
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 1);
+        let trace = dx.client.get_trace(&id);
+        assert_eq!(trace.agent, dx.agent);
+        assert_eq!(trace.market_id, dx.m1);
+        assert_eq!(trace.action, TraceAction::Buy);
+        assert_eq!(decision_of(&dx, id), Some(h(&dx.env, 51)));
+        // The decision follows the trace's audit retention target (#329).
+        assert_eq!(
+            ttl_of(&dx, &DataKey::TraceDecision(id)),
+            ttl_of(&dx, &DataKey::Trace(id))
+        );
+        // A plain publish writes no decision.
+        let plain = dx.client.publish_trace(
+            &dx.agent,
+            &dx.m1,
+            &TraceAction::Buy,
+            &h(&dx.env, 2),
+            &cid(&dx.env),
+        );
+        assert_eq!(decision_of(&dx, plain), None);
+    }
+
+    #[test]
+    fn trace_consume_decision_publish_rejects_non_trade_actions() {
+        let dx = setup();
+        for action in [
+            TraceAction::Skip,
+            TraceAction::ProposeMarket,
+            TraceAction::Other(Symbol::new(&dx.env, "hedge")),
+        ] {
+            assert_eq!(
+                dx.client.try_publish_decision_trace(
+                    &dx.agent,
+                    &dx.m1,
+                    &action,
+                    &h(&dx.env, 1),
+                    &cid(&dx.env),
+                    &h(&dx.env, 2),
+                ),
+                Err(Ok(Error::DecisionActionUnsupported))
+            );
+        }
+        assert_eq!(Error::DecisionActionUnsupported as u32, 3060);
+    }
+
+    #[test]
+    fn trace_consume_chained_agent_must_use_chained_decision_publish() {
+        let dx = setup();
+        let head = dx.client.agent_chain_head(&dx.agent);
+        let id = dx.client.publish_chained_decision_trace(
+            &dx.agent,
+            &dx.m1,
+            &TraceAction::Sell,
+            &h(&dx.env, 3),
+            &cid(&dx.env),
+            &(head.seq + 1),
+            &head.head_hash,
+            &h(&dx.env, 4),
+        );
+        let after = dx.client.agent_chain_head(&dx.agent);
+        assert_eq!(after.seq, head.seq + 1);
+        assert_eq!(after.head_trace_id, Some(id));
+        assert_eq!(decision_of(&dx, id), Some(h(&dx.env, 4)));
+        // Now chained: the unchained decision publish is refused.
+        assert_eq!(
+            dx.client.try_publish_decision_trace(
+                &dx.agent,
+                &dx.m1,
+                &TraceAction::Buy,
+                &h(&dx.env, 5),
+                &cid(&dx.env),
+                &h(&dx.env, 6),
+            ),
+            Err(Ok(Error::ChainedAgentMustChain))
+        );
+    }
+
+    #[test]
+    fn trace_consume_for_happy_path_returns_decision_once() {
+        let dx = setup();
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 7);
+        let info = consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE).unwrap();
+        assert_eq!(
+            info,
+            TraceConsumeInfo {
+                decision: Some(h(&dx.env, 57)),
+                ledger: 500,
+            }
+        );
+        let expected = soroban_sdk::Event::to_xdr(
+            &TraceConsumed {
+                trace_id: id,
+                consumer: dx.consumer.clone(),
+            },
+            &dx.env,
+            &dx.client.address,
+        );
+        assert!(dx
+            .env
+            .events()
+            .all()
+            .filter_by_contract(&dx.client.address)
+            .events()
+            .contains(&expected));
+        assert!(dx.client.is_consumed(&id));
+
+        // Replay through either entrypoint fails.
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceAlreadyConsumed)
+        );
+        assert_eq!(
+            dx.client.try_consume_trace(&dx.consumer, &id),
+            Err(Ok(Error::TraceAlreadyConsumed))
+        );
+    }
+
+    #[test]
+    fn trace_consume_for_identity_mismatches() {
+        let dx = setup();
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 8);
+        let stranger = Address::generate(&dx.env);
+        assert_eq!(
+            consume_for(&dx, id, &stranger, dx.m1, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceAgentMismatch)
+        );
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m2, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceMismatch)
+        );
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Sell, MAX_AGE),
+            Err(Error::TraceMismatch)
+        );
+        assert!(!dx.client.is_consumed(&id), "a rejected consume marks nothing");
+
+        // Identity is checked before replay: a consumed trace presented for
+        // the wrong market still reports the mismatch.
+        consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE).unwrap();
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m2, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceMismatch)
+        );
+    }
+
+    #[test]
+    fn trace_consume_for_age_is_measured_in_ledgers() {
+        let dx = setup();
+        // Same ledger: age 0 passes even with max_age_ledgers = 0 (#503).
+        let same = publish_decision(&dx, dx.m1, TraceAction::Buy, 9);
+        assert!(consume_for(&dx, same, &dx.agent, dx.m1, TraceAction::Buy, 0).is_ok());
+
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 10);
+        dx.env.ledger().set_sequence_number(500 + MAX_AGE);
+        // Exactly at the bound is still fresh.
+        let at_bound = publish_decision(&dx, dx.m1, TraceAction::Buy, 11);
+        dx.env.ledger().set_sequence_number(500 + 2 * MAX_AGE);
+        assert!(consume_for(&dx, at_bound, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE).is_ok());
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceTooOld)
+        );
+        assert!(!dx.client.is_consumed(&id));
+    }
+
+    #[test]
+    fn trace_consume_for_trace_without_ledger_fails_closed() {
+        let dx = setup();
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 12);
+        // A trace written before `TraceLedger` existed.
+        dx.env.as_contract(&dx.client.address, || {
+            dx.env
+                .storage()
+                .persistent()
+                .remove(&DataKey::TraceLedger(id));
+        });
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, u32::MAX),
+            Err(Error::TraceTooOld)
+        );
+    }
+
+    #[test]
+    fn trace_consume_for_requires_a_decision() {
+        let dx = setup();
+        let id = dx.client.publish_trace(
+            &dx.agent,
+            &dx.m1,
+            &TraceAction::Buy,
+            &h(&dx.env, 13),
+            &cid(&dx.env),
+        );
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceDecisionMissing)
+        );
+        // The plain path still consumes it.
+        assert!(dx.client.try_consume_trace(&dx.consumer, &id).is_ok());
+    }
+
+    #[test]
+    fn trace_consume_for_unregistered_consumer_is_unauthorized() {
+        let dx = setup();
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 14);
+        let rogue = Address::generate(&dx.env);
+        assert_eq!(
+            dx.client.try_consume_trace_for(
+                &rogue,
+                &id,
+                &dx.agent,
+                &dx.m1,
+                &TraceAction::Buy,
+                &MAX_AGE
+            ),
+            Err(Ok(Error::Unauthorized))
+        );
+        assert!(!dx.client.is_consumed(&id));
+    }
+
+    #[test]
+    fn trace_consume_for_respects_validity_checks() {
+        let dx = setup();
+        let id = publish_decision(&dx, dx.m1, TraceAction::Buy, 15);
+        dx.client.flag_trace(&id, &Symbol::new(&dx.env, "fraud"));
+        assert_eq!(
+            consume_for(&dx, id, &dx.agent, dx.m1, TraceAction::Buy, MAX_AGE),
+            Err(Error::TraceFlagged)
+        );
+    }
+}

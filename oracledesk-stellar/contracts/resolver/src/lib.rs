@@ -818,27 +818,6 @@ pub enum Error {
     /// #344: the caller is not a member of the veto committee.
     NotVetoMember = 1055,
     /// #344: this member already vetoed the scheduled act.
-    AlreadyVetoed = 56,
-    // ── Cross-contract error range (ADR 0006, 1001..=1999) ──────────────────
-    MarketCoreMarketNotFound      = 1044,
-    MarketCoreNotFinal            = 1045,
-    MarketCoreMarketNotOpen       = 1046,
-    MarketCoreMarketClosed        = 1047,
-    MarketCoreInsufficientLiquidity = 1048,
-    MarketCoreInsufficientShares  = 1049,
-    MarketCoreAlreadyClaimed      = 1050,
-    MarketCoreNothingToRedeem     = 1051,
-    MarketCoreInvalidAmount       = 1052,
-    MarketCoreOverflow            = 1053,
-    MarketCoreSlippageExceeded    = 1054,
-    MarketCoreCallFailed          = 1055,
-    RegistryCallFailed            = 1056,
-    // ── #490: market-core conditions the resolver's own calls can hit ─────
-    /// market-core `NotClosedYet`: `resolve` before the market's `close_time`.
-    MarketCoreNotClosedYet        = 1057,
-    /// market-core `NotInitialized`: `resolve`/`void_market`/`get_config`
-    /// on a core with no resolver wired.
-    MarketCoreNotInitialized      = 1058,
     AlreadyVetoed = 1056,
     // ── Cross-contract error range (ADR 0006, 1101..=1199) ──────────────────
     MarketCoreMarketNotFound    = 1101,
@@ -854,6 +833,14 @@ pub enum Error {
     MarketCoreSlippageExceeded  = 1111,
     MarketCoreCallFailed        = 1112,
     RegistryCallFailed          = 1113,
+    // ── #490: market-core conditions the resolver's own calls can hit ─────
+    // (appended after the ADR 0006 cross-contract block; the #490 draft used
+    // 1057/1058, which #514's bounty errors already hold)
+    /// market-core `NotClosedYet`: `resolve` before the market's `close_time`.
+    MarketCoreNotClosedYet      = 1114,
+    /// market-core `NotInitialized`: `resolve`/`void_market`/`get_config`
+    /// on a core with no resolver wired.
+    MarketCoreNotInitialized    = 1115,
 }
 
 #[contracttype]

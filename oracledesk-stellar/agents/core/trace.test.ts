@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   buildTrace,
   canonicalize,
   commitmentFor,
+  decisionHash,
   fromTraceAction,
   hashTrace,
   newSalt,
@@ -192,4 +194,66 @@ test("terminalTraceError recognises registry codes and names", () => {
   assert.equal(terminalTraceError("simulation failed: NotResolutionSigner"), "NotResolutionSigner");
   assert.equal(terminalTraceError(new Error("Error(Contract, #3001)")), undefined);
   assert.equal(terminalTraceError(new Error("timeout")), undefined);
+});
+
+// #502: the decision-hash preimage is pinned by docs/vectors/decision-v1.json.
+// The treasury (`decision_hash_matches_golden_vectors`) and the router
+// (`decision_hash` tests) check the same cases, so a preimage change on any
+// side fails CI.
+interface DecisionVector {
+  name: string;
+  market_id: string;
+  action: "buy" | "sell" | "create_market";
+  outcome_tag: number;
+  amount: string;
+  bound: string;
+  limit_price_bps: number;
+  deadline: string;
+  hash: string;
+}
+
+const decisionVectorsRaw = readFileSync(
+  new URL("../../docs/vectors/decision-v1.json", import.meta.url),
+  "utf8",
+);
+
+test("decisionHash matches every docs/vectors/decision-v1.json case", () => {
+  const { cases } = JSON.parse(decisionVectorsRaw) as { cases: DecisionVector[] };
+  assert.ok(cases.length >= 5, "vector file lost cases");
+  for (const c of cases) {
+    assert.equal(
+      decisionHash({
+        marketId: BigInt(c.market_id),
+        action: c.action,
+        outcomeTag: c.outcome_tag,
+        amount: BigInt(c.amount),
+        bound: BigInt(c.bound),
+        limitPriceBps: c.limit_price_bps,
+        deadline: BigInt(c.deadline),
+      }),
+      c.hash,
+      c.name,
+    );
+  }
+});
+
+test("packages/core keeps an identical copy of the decision vectors", () => {
+  const copy = readFileSync(
+    new URL("../../packages/core/vectors/decision-v1.json", import.meta.url),
+    "utf8",
+  );
+  assert.equal(copy, decisionVectorsRaw);
+});
+
+test("decisionHash rejects i128 values outside two's complement range", () => {
+  const base = {
+    marketId: 1n,
+    action: "buy" as const,
+    amount: 1n,
+    limitPriceBps: 0,
+    deadline: 1n,
+  };
+  assert.throws(() => decisionHash({ ...base, bound: 1n << 127n }), /i128 out of range/);
+  assert.throws(() => decisionHash({ ...base, bound: -(1n << 127n) - 1n }), /i128 out of range/);
+  assert.doesNotThrow(() => decisionHash({ ...base, bound: -(1n << 127n) }));
 });

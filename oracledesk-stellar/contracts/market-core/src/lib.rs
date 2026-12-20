@@ -1160,7 +1160,7 @@ impl MarketCore {
                 expires_at: env.ledger().timestamp() + ADMIN_PROPOSAL_TTL_SECS,
             },
         );
-        AdminTransferProposed { new_admin }.publish(&env);
+        AdminTransferProposed { version: EVENT_VERSION, new_admin }.publish(&env);
         Ok(())
     }
 
@@ -1175,6 +1175,7 @@ impl MarketCore {
         s.set(&DataKey::Admin, &pending.address);
         s.remove(&DataKey::PendingAdmin);
         AdminTransferred {
+            version: EVENT_VERSION,
             old,
             new: pending.address,
         }
@@ -1188,7 +1189,7 @@ impl MarketCore {
             return Err(Error::NoPendingAdmin);
         }
         env.storage().instance().remove(&DataKey::PendingAdmin);
-        AdminTransferCancelled {}.publish(&env);
+        AdminTransferCancelled { version: EVENT_VERSION }.publish(&env);
         Ok(())
     }
 
@@ -1231,7 +1232,7 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::PendingResolver, &resolver);
-        ResolverProposed { resolver }.publish(&env);
+        ResolverProposed { version: EVENT_VERSION, resolver }.publish(&env);
         Ok(())
     }
 
@@ -1268,7 +1269,7 @@ impl MarketCore {
         let old: Address = Self::instance_get(&env, &DataKey::Resolver)?;
         env.storage().instance().set(&DataKey::Resolver, &pending);
         env.storage().instance().remove(&DataKey::PendingResolver);
-        ResolverChanged { old, new: pending }.publish(&env);
+        ResolverChanged { version: EVENT_VERSION, old, new: pending }.publish(&env);
         Ok(())
     }
 
@@ -1323,6 +1324,7 @@ impl MarketCore {
             ttl::long_lived_target(&env),
         );
         MarketResolverProposed {
+            version: EVENT_VERSION,
             market_id,
             old,
             new: new_resolver,
@@ -1361,6 +1363,7 @@ impl MarketCore {
         Self::save_market_resolver(&env, market_id, &pending.new_resolver);
         env.storage().persistent().remove(&key);
         MarketResolverChanged {
+            version: EVENT_VERSION,
             market_id,
             old,
             new: pending.new_resolver,
@@ -1395,7 +1398,7 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::PendingTreasury, &treasury);
-        TreasuryProposed { treasury }.publish(&env);
+        TreasuryProposed { version: EVENT_VERSION, treasury }.publish(&env);
         Ok(())
     }
 
@@ -1432,7 +1435,7 @@ impl MarketCore {
         let old: Address = Self::instance_get(&env, &DataKey::Treasury)?;
         env.storage().instance().set(&DataKey::Treasury, &treasury);
         env.storage().instance().remove(&DataKey::PendingTreasury);
-        TreasuryChanged { old, new: treasury }.publish(&env);
+        TreasuryChanged { version: EVENT_VERSION, old, new: treasury }.publish(&env);
         Ok(())
     }
 
@@ -1448,6 +1451,7 @@ impl MarketCore {
             .instance()
             .set(&DataKey::ProtocolFeeShareBps, &share_bps);
         ProtocolFeeShareChanged {
+            version: EVENT_VERSION,
             old,
             new: share_bps,
         }
@@ -1736,6 +1740,7 @@ impl MarketCore {
         Self::pull_collateral(&env, &creator, seed_amount)?;
 
         MarketCreated {
+            version: EVENT_VERSION,
             market_id: id,
             creator,
             category,
@@ -1909,6 +1914,7 @@ impl MarketCore {
         Self::pull_collateral(&env, &trader, collateral_in)?;
 
         Trade {
+            version: EVENT_VERSION,
             market_id,
             trader,
             outcome,
@@ -2078,6 +2084,7 @@ impl MarketCore {
         Self::token(&env)?.transfer(&env.current_contract_address(), &trader, &collateral_out);
 
         Trade {
+            version: EVENT_VERSION,
             market_id,
             trader,
             outcome,
@@ -2116,6 +2123,7 @@ impl MarketCore {
         Self::mark_finalized(&env, market_id, &m);
         Self::save_market(&env, market_id, &m);
         MarketResolved {
+            version: EVENT_VERSION,
             market_id,
             outcome: Some(outcome),
         }
@@ -2134,6 +2142,7 @@ impl MarketCore {
         Self::mark_finalized(&env, market_id, &m);
         Self::save_market(&env, market_id, &m);
         MarketResolved {
+            version: EVENT_VERSION,
             market_id,
             outcome: None,
         }
@@ -2173,6 +2182,7 @@ impl MarketCore {
             Self::token(&env)?.transfer(&env.current_contract_address(), &holder, &payout);
         }
         Redeemed {
+            version: EVENT_VERSION,
             market_id,
             holder,
             payout,
@@ -2301,6 +2311,7 @@ impl MarketCore {
                 Self::save_settle(&env, id, &settle, &m);
             }
             Redeemed {
+                version: EVENT_VERSION,
                 market_id: id,
                 holder: holder.clone(),
                 payout,
@@ -2509,6 +2520,7 @@ impl MarketCore {
         ttl::bump_persistent(&env, &receipt_key, ttl::long_lived_target(&env));
 
         MarketFinalized {
+            version: EVENT_VERSION,
             market_id,
             swept,
             unclaimed_user,
@@ -2516,6 +2528,7 @@ impl MarketCore {
         }
         .publish(&env);
         MarketFinalizedSplit {
+            version: EVENT_VERSION,
             market_id,
             protocol_fees,
             protocol_recipient,
@@ -2541,6 +2554,7 @@ impl MarketCore {
         Self::save_lp_fees(&env, market_id, 0);
         Self::token(&env)?.transfer(&env.current_contract_address(), &m.creator, &amount);
         LpFeesClaimed {
+            version: EVENT_VERSION,
             market_id,
             creator: m.creator.clone(),
             amount,
@@ -2567,8 +2581,9 @@ impl MarketCore {
             None => Self::instance_get(&env, &DataKey::Treasury)?,
         };
         Self::token(&env)?.transfer(&env.current_contract_address(), &recipient, &amount);
-        FeesSwept { market_id, amount }.publish(&env);
+        FeesSwept { version: EVENT_VERSION, market_id, amount }.publish(&env);
         FeesSweptTo {
+            version: EVENT_VERSION,
             market_id,
             recipient,
             amount,
@@ -2631,6 +2646,7 @@ impl MarketCore {
         Self::save_position(&env, market_id, &from, &a, class);
         Self::save_position(&env, market_id, &to, &b, class);
         PositionTransferred {
+            version: EVENT_VERSION,
             market_id,
             from,
             to,
@@ -2660,6 +2676,7 @@ impl MarketCore {
         m.creator = new_creator.clone();
         Self::save_market(&env, market_id, &m);
         LpTransferred {
+            version: EVENT_VERSION,
             market_id,
             from,
             to: new_creator,
@@ -2795,7 +2812,7 @@ impl MarketCore {
                 count = count.checked_add(1).ok_or(Error::Overflow)?;
             }
         }
-        PositionsPurged { market_id, count }.publish(&env);
+        PositionsPurged { version: EVENT_VERSION, market_id, count }.publish(&env);
         Ok(count)
     }
 
@@ -3016,6 +3033,7 @@ impl MarketCore {
         st.cardinality_next = new_next;
         Self::save_oracle_v2(&env, market_id, &st, m.close_time);
         OracleGrown {
+            version: EVENT_VERSION,
             market_id,
             cardinality_next: new_next,
         }
@@ -6297,12 +6315,14 @@ mod test {
             swept
         );
         let finalized = MarketFinalized {
+            version: EVENT_VERSION,
             market_id,
             swept: r.swept,
             unclaimed_user: r.unclaimed_user,
             dust: r.dust,
         };
         let split = MarketFinalizedSplit {
+            version: EVENT_VERSION,
             market_id,
             protocol_fees: r.protocol_fees,
             protocol_recipient: r.protocol_recipient,
@@ -7162,6 +7182,7 @@ mod test {
         // One Redeemed event per market, in request order.
         for (i, m) in [m0, m1, m2].iter().enumerate() {
             let expected = Redeemed {
+                version: EVENT_VERSION,
                 market_id: *m,
                 holder: trader.clone(),
                 payout: res.items.get(i as u32).unwrap().payout,
@@ -7462,14 +7483,14 @@ mod test {
         covers!({
             let new_admin = Address::generate(&env);
             client.propose_admin(&new_admin);
-            assert_single_event(&env, &client, &AdminTransferProposed { new_admin });
+            assert_single_event(&env, &client, &AdminTransferProposed { version: EVENT_VERSION, new_admin });
         });
 
         covers!({
             let other = Address::generate(&env);
             client.propose_admin(&other);
             client.cancel_admin_transfer();
-            assert_single_event(&env, &client, &AdminTransferCancelled {});
+            assert_single_event(&env, &client, &AdminTransferCancelled { version: EVENT_VERSION });
         });
 
         covers!({
@@ -7503,6 +7524,7 @@ mod test {
                 &env,
                 &client,
                 &ResolverProposed {
+                    version: EVENT_VERSION,
                     resolver: peer.clone(),
                 },
             );
@@ -7528,6 +7550,7 @@ mod test {
                 &env,
                 &client,
                 &ResolverChanged {
+                    version: EVENT_VERSION,
                     old: resolver.clone(),
                     new: peer.clone(),
                 },
@@ -7540,6 +7563,7 @@ mod test {
                 &env,
                 &client,
                 &MarketResolverProposed {
+                    version: EVENT_VERSION,
                     market_id,
                     old: resolver.clone(),
                     new: peer.clone(),
@@ -7568,6 +7592,7 @@ mod test {
                 &env,
                 &client,
                 &TreasuryProposed {
+                    version: EVENT_VERSION,
                     treasury: peer.clone(),
                 },
             );
@@ -7594,6 +7619,7 @@ mod test {
                 &env,
                 &client,
                 &TreasuryChanged {
+                    version: EVENT_VERSION,
                     old,
                     new: peer.clone(),
                 },
@@ -7606,6 +7632,7 @@ mod test {
                 &env,
                 &client,
                 &ProtocolFeeShareChanged {
+                    version: EVENT_VERSION,
                     old: 10_000,
                     new: 2_500,
                 },

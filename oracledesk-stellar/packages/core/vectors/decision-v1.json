@@ -25,6 +25,43 @@
       "limit_price_bps": 4000,
       "deadline": "100",
       "hash": "46729b70575b48c7910a7dfbe68620f7aac6f123d2550ee9fa4a7338881a3311"
+    },
+    {
+      "name": "buy_no_negative_bound",
+      "market_id": "42",
+      "action": "buy",
+      "action_tag": 2,
+      "outcome_tag": 1,
+      "amount": "5000000",
+      "bound": "-1",
+      "limit_price_bps": 0,
+      "deadline": "1700000000",
+      "hash": "5b76cdd00919bab95dc84c9692124906ed898e2fdfeb36795dc3728d259d8a6c"
+    },
+    {
+      "name": "sell_yes_extremes",
+      "market_id": "18446744073709551615",
+      "action": "sell",
+      "action_tag": 3,
+      "outcome_tag": 0,
+      "amount": "170141183460469231731687303715884105727",
+      "bound": "-170141183460469231731687303715884105728",
+      "limit_price_bps": 4294967295,
+      "deadline": "18446744073709551615",
+      "hash": "4f26f1e36f5f8ad0c3a51f2623e019c5a506acfc580c963bc7a4b19c5890a94b"
+    },
+    {
+      "name": "create_market",
+      "market_id": "9",
+      "action": "create_market",
+      "action_tag": 4,
+      "outcome_tag": 0,
+      "amount": "100",
+      "bound": "0",
+      "limit_price_bps": 5000,
+      "deadline": "200",
+      "hash": "601109832edae987248fc7249f1c367f809f4b6153db87a7f46325b5b9dc3db8"
     }
-  ]
+  ],
+  "note": "Checked by the treasury (decision_hash_matches_golden_vectors), the router (decision_hash tests) and agents/core/trace.test.ts. i128 fields are two's complement big-endian."
 }

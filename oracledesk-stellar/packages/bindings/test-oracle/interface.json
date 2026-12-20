@@ -484,42 +484,42 @@
           {
             "doc": "",
             "name": "FutureTimestamp",
-            "value": 5
+            "value": 9005
           },
           {
             "doc": "",
             "name": "InvalidConfig",
-            "value": 7
+            "value": 9007
           },
           {
             "doc": "",
             "name": "MisalignedTimestamp",
-            "value": 4
+            "value": 9004
           },
           {
             "doc": "",
             "name": "NotInitialized",
-            "value": 1
+            "value": 9001
           },
           {
             "doc": "",
             "name": "TooManyAssets",
-            "value": 8
+            "value": 9008
           },
           {
             "doc": "",
             "name": "TooManyRecords",
-            "value": 6
+            "value": 9006
           },
           {
             "doc": "",
             "name": "Unauthorized",
-            "value": 2
+            "value": 9002
           },
           {
             "doc": "",
             "name": "UnknownAsset",
-            "value": 3
+            "value": 9003
           }
         ],
         "doc": "",

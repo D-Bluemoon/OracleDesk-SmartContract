@@ -5,7 +5,7 @@
 use integration_tests::treasury;
 use integration_tests::world::{World, USDC};
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
     Address, IntoVal,
 };
 

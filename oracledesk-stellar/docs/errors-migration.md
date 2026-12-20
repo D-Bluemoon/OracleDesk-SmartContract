@@ -45,8 +45,8 @@ New resolver codes:
 
 | Code | Variant | market-core source |
 |---:|---|---|
-| 1057 | `MarketCoreNotClosedYet` | `NotClosedYet` |
-| 1058 | `MarketCoreNotInitialized` | `NotInitialized` |
+| 1114 | `MarketCoreNotClosedYet` | `NotClosedYet` |
+| 1115 | `MarketCoreNotInitialized` | `NotInitialized` |
 
 The treasury settlement paths no longer return the legacy
 `MarketCoreError` (45) for typed callee errors; it remains in the enum as
@@ -193,16 +193,17 @@ The treasury maps registry consumption errors to its own codes in
 
 | Registry | Treasury |
 |---|---|
-| 3010 `TraceAlreadyConsumed` | 70 `TraceConsumed` |
-| 3032 `TraceFlagged` | 68 `TraceFlagged` |
-| 3028 `AgentNotActive` | 110 `TraceAgentInactive` |
-| 3061 `TraceAgentRevoked` | 111 `TraceAgentRevoked` |
-| 3062 `TraceKeyCompromised` | 112 `TraceKeyCompromised` |
-| 3063 `RevealPenaltyActive` | 113 `TraceRevealPenalty` |
-| 3064 `TraceRevealedLate` | 69 `TraceStale` |
-| any other | 66 `TraceMismatch` |
+| 3010 `TraceAlreadyConsumed` | 2070 `TraceConsumed` |
+| 3032 `TraceFlagged` | 2068 `TraceFlagged` |
+| 3028 `AgentNotActive` | 2130 `TraceAgentInactive` |
+| 3061 `TraceAgentRevoked` | 2131 `TraceAgentRevoked` |
+| 3062 `TraceKeyCompromised` | 2132 `TraceKeyCompromised` |
+| 3063 `RevealPenaltyActive` | 2133 `TraceRevealPenalty` |
+| 3064 `TraceRevealedLate` | 2069 `TraceStale` |
+| any other | 2066 `TraceMismatch` |
 
 The issues proposed treasury codes 93–96, but those were already assigned
 (`OpNotReady`, `OpExpired`, `NoPendingOp`, `BelowExitFloor`), so the new
-treasury variants are appended at 110–113. The mapping previously compared
+treasury variants are appended at the end of the ADR 0006 treasury range
+(2130–2133). The mapping previously compared
 against the pre-ADR-0006 registry code `10`; it now matches `3010`.

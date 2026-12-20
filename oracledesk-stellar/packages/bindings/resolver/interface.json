@@ -193,6 +193,53 @@
         ]
       }
     },
+    "bounty_pool": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pure view: total bounty pool for a market, if any.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "bounty_pool",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "BountyPool"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "bounty_share": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Pure view: a funder's share in a market bounty pool.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "funder",
+            "type_": "address"
+          }
+        ],
+        "name": "bounty_share",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
     "cancel_admin_transfer": {
       "kind": "function_v0",
       "spec": {
@@ -794,7 +841,7 @@
     "fund_bounty": {
       "kind": "function_v0",
       "spec": {
-        "doc": "#149: escrows `amount` of the bounty token for `market_id`. Anyone may fund a market before its `close_time`. An escrow has a single funder (refunds go back to it), so a top-up must come from that same address.",
+        "doc": "#149/#514: escrows `amount` of the bounty token for `market_id`. Anyone may fund a market before its `close_time`. Multiple funders are supported; each funder can top up. First contribution must meet the minimum.",
         "inputs": [
           {
             "doc": "",
@@ -1255,7 +1302,7 @@
     "reclaim_bounty": {
       "kind": "function_v0",
       "spec": {
-        "doc": "#149: returns an unpaid escrow to its funder once the market is final. This covers a market finalized through `resolve_price` or `finalize_signers` rather than their `_for` variants, which would otherwise leave the escrow stranded. Returns the amount refunded.",
+        "doc": "#514: returns an unpaid bounty share to `funder` once the market is final. If the market finalized without a `_for` payout, the pool is lazily flipped to `Refundable`. Returns the amount refunded (0 if already paid out).",
         "inputs": [
           {
             "doc": "",
@@ -2408,6 +2455,63 @@
         "doc": "What a signer attests to. Resolver-local so market-core's `Outcome` (and the vendored `market_core.wasm`) never gains an `Invalid` variant: an `Invalid` proposal finalizes through market-core's `void_market` instead of `resolve`. Never part of a `ResolutionSpec`, so commitment hashes are unaffected (ADR 0001).",
         "lib": "",
         "name": "AttestedOutcome"
+      }
+    },
+    "BountyPool": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#514: multi-funder bounty pool state.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "funders",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "status",
+            "type_": {
+              "udt": {
+                "name": "BountyStatus"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "total",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "BountyPool"
+      }
+    },
+    "BountyStatus": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Open"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Paid"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Refundable"
+            }
+          }
+        ],
+        "doc": "#514: aggregate bounty pool for a market. `status` tracks whether the pool is still open to refunds, already paid to a finalizer, or refundable.",
+        "lib": "",
+        "name": "BountyStatus"
       }
     },
     "Committee": {
@@ -3841,357 +3945,367 @@
           {
             "doc": "",
             "name": "AlreadyAttested",
-            "value": 12
+            "value": 1012
           },
           {
             "doc": "",
             "name": "AlreadyFinalized",
-            "value": 17
+            "value": 1017
           },
           {
             "doc": "#344: this member already vetoed the scheduled act.",
             "name": "AlreadyVetoed",
-            "value": 56
+            "value": 1056
+          },
+          {
+            "doc": "#514: a new funder's first contribution is below the minimum.",
+            "name": "BountyBelowMinimum",
+            "value": 1057
           },
           {
             "doc": "#149: a market's escrow has one funder; any other address can neither top it up nor reclaim it.",
             "name": "BountyFunderMismatch",
-            "value": 47
+            "value": 1047
+          },
+          {
+            "doc": "#514: the per-market funder cap has been reached.",
+            "name": "BountyFundersFull",
+            "value": 1058
           },
           {
             "doc": "#149: bounties are funded only before the market's `close_time`.",
             "name": "BountyFundingClosed",
-            "value": 46
+            "value": 1046
           },
           {
             "doc": "#149: a bounty can be reclaimed only once the market is final.",
             "name": "BountyNotFinal",
-            "value": 49
+            "value": 1049
           },
           {
             "doc": "#149: a bounty operation ran before `set_bounty_token`.",
             "name": "BountyTokenNotSet",
-            "value": 44
-          },
-          {
-            "doc": "",
-            "name": "CommitteeNotFound",
-            "value": 26
-          },
-          {
-            "doc": "",
-            "name": "CommitteeTooLarge",
-            "value": 31
-          },
-          {
-            "doc": "",
-            "name": "DeadlineNotReached",
-            "value": 19
-          },
-          {
-            "doc": "",
-            "name": "DisputeActive",
-            "value": 14
-          },
-          {
-            "doc": "",
-            "name": "DisputeWindowClosed",
-            "value": 24
-          },
-          {
-            "doc": "",
-            "name": "DisputeWindowOpen",
-            "value": 15
-          },
-          {
-            "doc": "",
-            "name": "DomainMismatch",
-            "value": 21
-          },
-          {
-            "doc": "",
-            "name": "DuplicateMember",
-            "value": 30
-          },
-          {
-            "doc": "",
-            "name": "EvidenceAlreadyUsed",
-            "value": 38
-          },
-          {
-            "doc": "",
-            "name": "EvidenceAuthorMismatch",
-            "value": 35
-          },
-          {
-            "doc": "",
-            "name": "EvidenceDisabled",
-            "value": 32
-          },
-          {
-            "doc": "",
-            "name": "EvidenceMarketMismatch",
-            "value": 36
-          },
-          {
-            "doc": "",
-            "name": "EvidenceNotFound",
-            "value": 34
-          },
-          {
-            "doc": "",
-            "name": "EvidenceRequired",
-            "value": 33
-          },
-          {
-            "doc": "",
-            "name": "EvidenceTooEarly",
-            "value": 37
-          },
-          {
-            "doc": "#344: the scheduled act's `eta` has not been reached.",
-            "name": "GuardianActNotReady",
-            "value": 52
-          },
-          {
-            "doc": "#344: a guardian act is already scheduled for this market.",
-            "name": "GuardianActPending",
-            "value": 50
-          },
-          {
-            "doc": "",
-            "name": "GuardianNotAllowed",
-            "value": 39
-          },
-          {
-            "doc": "#149: bounty amounts must be positive.",
-            "name": "InvalidBounty",
-            "value": 45
-          },
-          {
-            "doc": "",
-            "name": "InvalidConfig",
-            "value": 3
-          },
-          {
-            "doc": "",
-            "name": "InvalidPrice",
-            "value": 10
-          },
-          {
-            "doc": "",
-            "name": "MarketAlreadyConfigured",
-            "value": 4
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreAlreadyClaimed",
-            "value": 1050
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreCallFailed",
-            "value": 1055
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreInsufficientLiquidity",
-            "value": 1048
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreInsufficientShares",
-            "value": 1049
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreInvalidAmount",
-            "value": 1052
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreMarketClosed",
-            "value": 1047
-          },
-          {
-            "doc": "",
-            "name": "MarketCoreMarketNotFound",
             "value": 1044
           },
           {
             "doc": "",
+            "name": "CommitteeNotFound",
+            "value": 1026
+          },
+          {
+            "doc": "",
+            "name": "CommitteeTooLarge",
+            "value": 1031
+          },
+          {
+            "doc": "",
+            "name": "DeadlineNotReached",
+            "value": 1019
+          },
+          {
+            "doc": "",
+            "name": "DisputeActive",
+            "value": 1014
+          },
+          {
+            "doc": "",
+            "name": "DisputeWindowClosed",
+            "value": 1024
+          },
+          {
+            "doc": "",
+            "name": "DisputeWindowOpen",
+            "value": 1015
+          },
+          {
+            "doc": "",
+            "name": "DomainMismatch",
+            "value": 1021
+          },
+          {
+            "doc": "",
+            "name": "DuplicateMember",
+            "value": 1030
+          },
+          {
+            "doc": "",
+            "name": "EvidenceAlreadyUsed",
+            "value": 1038
+          },
+          {
+            "doc": "",
+            "name": "EvidenceAuthorMismatch",
+            "value": 1035
+          },
+          {
+            "doc": "",
+            "name": "EvidenceDisabled",
+            "value": 1032
+          },
+          {
+            "doc": "",
+            "name": "EvidenceMarketMismatch",
+            "value": 1036
+          },
+          {
+            "doc": "",
+            "name": "EvidenceNotFound",
+            "value": 1034
+          },
+          {
+            "doc": "",
+            "name": "EvidenceRequired",
+            "value": 1033
+          },
+          {
+            "doc": "",
+            "name": "EvidenceTooEarly",
+            "value": 1037
+          },
+          {
+            "doc": "#344: the scheduled act's `eta` has not been reached.",
+            "name": "GuardianActNotReady",
+            "value": 1052
+          },
+          {
+            "doc": "#344: a guardian act is already scheduled for this market.",
+            "name": "GuardianActPending",
+            "value": 1050
+          },
+          {
+            "doc": "",
+            "name": "GuardianNotAllowed",
+            "value": 1039
+          },
+          {
+            "doc": "#149: bounty amounts must be positive.",
+            "name": "InvalidBounty",
+            "value": 1045
+          },
+          {
+            "doc": "",
+            "name": "InvalidConfig",
+            "value": 1003
+          },
+          {
+            "doc": "",
+            "name": "InvalidPrice",
+            "value": 1010
+          },
+          {
+            "doc": "",
+            "name": "MarketAlreadyConfigured",
+            "value": 1004
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreAlreadyClaimed",
+            "value": 1107
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreCallFailed",
+            "value": 1112
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInsufficientLiquidity",
+            "value": 1105
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInsufficientShares",
+            "value": 1106
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreInvalidAmount",
+            "value": 1109
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketClosed",
+            "value": 1104
+          },
+          {
+            "doc": "",
+            "name": "MarketCoreMarketNotFound",
+            "value": 1101
+          },
+          {
+            "doc": "",
             "name": "MarketCoreMarketNotOpen",
-            "value": 1046
+            "value": 1103
           },
           {
             "doc": "market-core `NotClosedYet`: `resolve` before the market's `close_time`.",
             "name": "MarketCoreNotClosedYet",
-            "value": 1057
+            "value": 1114
           },
           {
             "doc": "",
             "name": "MarketCoreNotFinal",
-            "value": 1045
+            "value": 1102
           },
           {
             "doc": "market-core `NotInitialized`: `resolve`/`void_market`/`get_config` on a core with no resolver wired.",
             "name": "MarketCoreNotInitialized",
-            "value": 1058
+            "value": 1115
           },
           {
             "doc": "",
             "name": "MarketCoreNothingToRedeem",
-            "value": 1051
+            "value": 1108
           },
           {
             "doc": "",
             "name": "MarketCoreOverflow",
-            "value": 1053
+            "value": 1110
           },
           {
             "doc": "",
             "name": "MarketCoreSlippageExceeded",
-            "value": 1054
+            "value": 1111
           },
           {
             "doc": "",
             "name": "MarketNotClosed",
-            "value": 7
+            "value": 1007
           },
           {
             "doc": "",
             "name": "MarketNotConfigured",
-            "value": 5
+            "value": 1005
           },
           {
             "doc": "#149: no bounty was funded for this market.",
             "name": "NoBounty",
-            "value": 48
+            "value": 1048
           },
           {
             "doc": "",
             "name": "NoDispute",
-            "value": 25
+            "value": 1025
           },
           {
             "doc": "`accept_admin`/`cancel_admin_transfer` called with nothing proposed.",
             "name": "NoPendingAdmin",
-            "value": 42
+            "value": 1042
           },
           {
             "doc": "#344: `accept_guardian`/`cancel_guardian_transfer` with nothing proposed.",
             "name": "NoPendingGuardian",
-            "value": 53
+            "value": 1053
           },
           {
             "doc": "#344: no guardian act is scheduled for this market.",
             "name": "NoPendingGuardianAct",
-            "value": 51
+            "value": 1051
           },
           {
             "doc": "",
             "name": "NoProposal",
-            "value": 16
+            "value": 1016
           },
           {
             "doc": "",
             "name": "NotInitialized",
-            "value": 1
+            "value": 1001
           },
           {
             "doc": "",
             "name": "NotSigner",
-            "value": 11
+            "value": 1011
           },
           {
             "doc": "#344: the caller is not a member of the veto committee.",
             "name": "NotVetoMember",
-            "value": 55
+            "value": 1055
           },
           {
             "doc": "A proposed admin handover was not accepted within its `expires_at`.",
             "name": "PendingAdminExpired",
-            "value": 43
+            "value": 1043
           },
           {
             "doc": "#344: the guardian proposal expired.",
             "name": "PendingGuardianExpired",
-            "value": 54
+            "value": 1054
           },
           {
             "doc": "",
             "name": "PriceUnavailable",
-            "value": 8
+            "value": 1008
           },
           {
             "doc": "",
             "name": "RegistryCallFailed",
-            "value": 1056
+            "value": 1113
           },
           {
             "doc": "",
             "name": "ResolutionAvailable",
-            "value": 20
+            "value": 1020
           },
           {
             "doc": "",
             "name": "RotationBoundExceeded",
-            "value": 29
+            "value": 1029
           },
           {
             "doc": "",
             "name": "RotationNotReady",
-            "value": 28
+            "value": 1028
           },
           {
             "doc": "",
             "name": "RotationPending",
-            "value": 27
+            "value": 1027
           },
           {
             "doc": "",
             "name": "SnapshotExists",
-            "value": 41
+            "value": 1041
           },
           {
             "doc": "",
             "name": "SpecHashMismatch",
-            "value": 18
+            "value": 1018
           },
           {
             "doc": "",
             "name": "StalePrice",
-            "value": 9
+            "value": 1009
           },
           {
             "doc": "",
             "name": "StaleRound",
-            "value": 22
+            "value": 1022
           },
           {
             "doc": "",
             "name": "ThresholdNotReached",
-            "value": 13
+            "value": 1013
           },
           {
             "doc": "",
             "name": "TooManyCancels",
-            "value": 40
+            "value": 1040
           },
           {
             "doc": "",
             "name": "TooManySignatures",
-            "value": 23
+            "value": 1023
           },
           {
             "doc": "",
             "name": "Unauthorized",
-            "value": 2
+            "value": 1002
           },
           {
             "doc": "",
             "name": "WrongMode",
-            "value": 6
+            "value": 1006
           }
         ],
         "doc": "",
@@ -4379,6 +4493,32 @@
         ],
         "prefix_topics": [
           "bounty_paid"
+        ]
+      }
+    },
+    "BountyRefundable": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#514: a bounty pool became refundable (no push transfer performed).",
+        "lib": "",
+        "name": "BountyRefundable",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "total",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "bounty_refundable"
         ]
       }
     },

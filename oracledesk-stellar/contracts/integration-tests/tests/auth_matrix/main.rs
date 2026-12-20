@@ -1041,13 +1041,13 @@ fn auth_treasury_admin_actions_and_role_separation() {
             address: &w.agent,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "withdraw",
-                args: (w.random.clone(), 1i128).into_val(&w.env),
+                fn_name: "propose_op",
+                args: (treasury::AdminOp::AllocateToYield(1i128),).into_val(&w.env),
                 sub_invokes: &[],
             },
         }])
-        .try_withdraw(&w.random, &1i128);
-    assert!(result.is_err(), "agent must not withdraw vault capital");
+        .try_propose_op(&treasury::AdminOp::AllocateToYield(1i128));
+    assert!(result.is_err(), "agent must not queue capital-moving admin ops");
 
     w.env.set_auths(&[]);
     let result = w
@@ -1082,28 +1082,30 @@ fn auth_treasury_admin_actions_and_role_separation() {
 }
 
 #[test]
-fn auth_treasury_admin_withdraw_and_collect_market_fees() {
+fn auth_treasury_admin_propose_op_and_collect_market_fees() {
+    // There is no admin withdraw (#500): capital-moving powers are queued.
     let w = World::new();
     w.env.set_auths(&[]);
-    let args: Vec<Val> = (w.random.clone(), 1i128).into_val(&w.env);
+    let op = treasury::AdminOp::SetDrawdownConfig(1_000i128, 7u32);
+    let args: Vec<Val> = (op.clone(),).into_val(&w.env);
     w.treasury
         .mock_auths(&[soroban_sdk::testutils::MockAuth {
             address: &w.admin,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "withdraw",
+                fn_name: "propose_op",
                 args: args.clone(),
                 sub_invokes: &[],
             },
         }])
-        .withdraw(&w.random, &1i128);
+        .propose_op(&op);
     assert_eq!(
         w.env.auths(),
         vec![invocation(
             &w.env,
             &w.admin,
             &w.treasury_id,
-            "withdraw",
+            "propose_op",
             args.clone(),
             vec![],
         )]
@@ -1292,8 +1294,8 @@ fn auth_registry_publish_trace_is_agent_only() {
     w.env.set_auths(&[]);
     let args: Vec<Val> = (
         w.agent.clone(),
-        7u64,
-        String::from_str(&w.env, "buy"),
+        0u64,
+        integration_tests::reasoning_registry::TraceAction::Buy,
         BytesN::from_array(&w.env, &[9u8; 32]),
         String::from_str(&w.env, "ipfs://trace"),
     )
@@ -1310,8 +1312,8 @@ fn auth_registry_publish_trace_is_agent_only() {
         }])
         .publish_trace(
             &w.agent,
-            &7u64,
-            &String::from_str(&w.env, "buy"),
+            &0u64,
+            &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
         );
@@ -1337,8 +1339,8 @@ fn auth_registry_publish_trace_is_agent_only() {
                 fn_name: "publish_trace",
                 args: (
                     w.random.clone(),
-                    7u64,
-                    String::from_str(&w.env, "buy"),
+                    0u64,
+                    integration_tests::reasoning_registry::TraceAction::Buy,
                     BytesN::from_array(&w.env, &[9u8; 32]),
                     String::from_str(&w.env, "ipfs://trace"),
                 )
@@ -1348,8 +1350,8 @@ fn auth_registry_publish_trace_is_agent_only() {
         }])
         .try_publish_trace(
             &w.random,
-            &7u64,
-            &String::from_str(&w.env, "buy"),
+            &0u64,
+            &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
         );
@@ -1394,8 +1396,8 @@ fn auth_registry_consumer_path() {
                 fn_name: "publish_trace",
                 args: (
                     w.agent.clone(),
-                    7u64,
-                    String::from_str(&w.env, "buy"),
+                    0u64,
+                    integration_tests::reasoning_registry::TraceAction::Buy,
                     BytesN::from_array(&w.env, &[9u8; 32]),
                     String::from_str(&w.env, "ipfs://trace"),
                 )
@@ -1405,8 +1407,8 @@ fn auth_registry_consumer_path() {
         }])
         .publish_trace(
             &w.agent,
-            &7u64,
-            &String::from_str(&w.env, "buy"),
+            &0u64,
+            &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
         );
@@ -1425,7 +1427,7 @@ fn auth_registry_consumer_path() {
             },
         }])
         .consume_trace(&w.treasury_id, &0u64);
-    assert_eq!(trace.market_id, 7);
+    assert_eq!(trace.market_id, 0);
     assert_eq!(
         w.env.auths(),
         vec![invocation(
@@ -1467,7 +1469,7 @@ fn resolve_price(w: &World) {
 }
 
 #[test]
-fn treasury_admin_cannot_trade_and_agent_cannot_withdraw() {
+fn treasury_admin_cannot_trade_and_agent_cannot_queue_capital_ops() {
     // Covered from both directions in the two tests above; keep the named
     // acceptance check as a single, obvious regression.
     let w = World::new();
@@ -1500,19 +1502,19 @@ fn treasury_admin_cannot_trade_and_agent_cannot_withdraw() {
     assert!(admin_trade.is_err());
 
     w.env.set_auths(&[]);
-    let agent_withdraw = w
+    let agent_op = w
         .treasury
         .mock_auths(&[soroban_sdk::testutils::MockAuth {
             address: &w.agent,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "withdraw",
-                args: (w.random.clone(), 1i128).into_val(&w.env),
+                fn_name: "propose_op",
+                args: (treasury::AdminOp::AllocateToYield(1i128),).into_val(&w.env),
                 sub_invokes: &[],
             },
         }])
-        .try_withdraw(&w.random, &1i128);
-    assert!(agent_withdraw.is_err());
+        .try_propose_op(&treasury::AdminOp::AllocateToYield(1i128));
+    assert!(agent_op.is_err());
 }
 
 
@@ -1530,7 +1532,7 @@ use std::sync::Mutex;
 
 /// Signer rows register themselves from their positive exact-tree tests. The
 /// checker below fails on a row that has no test (or a stale test name).
-static TESTED_SIGNERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TESTED_SIGNERS: Mutex<std::vec::Vec<std::string::String>> = Mutex::new(std::vec::Vec::new());
 
 macro_rules! signer_test {
     ($contract:expr, $($function:expr),+ $(,)?) => {{
@@ -1610,7 +1612,7 @@ fn udt_type(contract: &str, name: &str) -> Option<Json> {
 
 fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
     let Some(def) = udt_type(contract, name).and_then(|t| t.get("spec").cloned()) else {
-        return Val::VOID;
+        return Val::VOID.into();
     };
     if let Some(fields) = def.get("fields").and_then(Json::as_array) {
         let mut map = soroban_sdk::Map::<Symbol, Val>::new(env);
@@ -1632,7 +1634,7 @@ fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
                     .get("name")
                     .and_then(Json::as_str)
                     .unwrap_or("Default");
-                let mut out = Vec::new(env);
+                let mut out: Vec<Val> = Vec::new(env);
                 out.push_back(Symbol::new(env, variant_name).into_val(env));
                 return out.into_val(env);
             }
@@ -1641,7 +1643,7 @@ fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
                     .get("name")
                     .and_then(Json::as_str)
                     .unwrap_or("Default");
-                let mut out = Vec::new(env);
+                let mut out: Vec<Val> = Vec::new(env);
                 out.push_back(Symbol::new(env, variant_name).into_val(env));
                 if let Some(types) = variant.get("type_").and_then(Json::as_array) {
                     for ty in types {
@@ -1652,7 +1654,7 @@ fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
             }
         }
     }
-    Val::VOID
+    Val::VOID.into()
 }
 
 fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
@@ -1669,7 +1671,7 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
             "bytes" => soroban_sdk::Bytes::new(env).into_val(env),
             "vec" => Vec::<Val>::new(env).into_val(env),
             "map" => soroban_sdk::Map::<Val, Val>::new(env).into_val(env),
-            _ => Val::VOID,
+            _ => Val::VOID.into(),
         },
         Json::Object(obj) => {
             if let Some(udt) = obj.get("udt") {
@@ -1688,7 +1690,7 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
                 if let Some(inner) = option.get("value_type") {
                     return dummy_val(env, contract, inner, signer);
                 }
-                return Val::VOID;
+                return Val::VOID.into();
             }
             if obj.contains_key("vec") {
                 return Vec::<Val>::new(env).into_val(env);
@@ -1702,9 +1704,9 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
                 }
                 return out.into_val(env);
             }
-            Val::VOID
+            Val::VOID.into()
         }
-        _ => Val::VOID,
+        _ => Val::VOID.into(),
     }
 }
 
@@ -1724,8 +1726,8 @@ fn spec_args(env: &Env, contract: &str, function: &str, signer: &Address) -> Vec
         .and_then(|f| f.get("spec"))
         .and_then(|s| s.get("inputs"))
         .and_then(Json::as_array)
-        .map(|args| args.iter().filter_map(|arg| arg.get("type_")).collect::<Vec<_>>());
-    let inputs = curated.map(|args| args.iter().collect::<Vec<_>>()).or(generated);
+        .map(|args| args.iter().filter_map(|arg| arg.get("type_")).collect::<std::vec::Vec<_>>());
+    let inputs = curated.map(|args| args.iter().collect::<std::vec::Vec<_>>()).or(generated);
     let mut out = Vec::new(env);
     if let Some(inputs) = inputs {
         for ty in inputs {
@@ -1865,7 +1867,7 @@ fn register_agent_and_publish_trace(w: &World) {
             args: (
                 w.agent.clone(),
                 0u64,
-                String::from_str(&w.env, "buy"),
+                integration_tests::reasoning_registry::TraceAction::Buy,
                 BytesN::from_array(&w.env, &[9u8; 32]),
                 String::from_str(&w.env, "ipfs://trace"),
             )
@@ -1876,7 +1878,7 @@ fn register_agent_and_publish_trace(w: &World) {
     w.registry.publish_trace(
         &w.agent,
         &0u64,
-        &String::from_str(&w.env, "buy"),
+        &integration_tests::reasoning_registry::TraceAction::Buy,
         &BytesN::from_array(&w.env, &[9u8; 32]),
         &String::from_str(&w.env, "ipfs://trace"),
     );
@@ -1898,11 +1900,11 @@ fn every_entrypoint_has_a_row() {
             "duplicate row {contract}::{function}"
         );
     }
-    let missing: std::vec::Vec<String> = expected
+    let missing: std::vec::Vec<std::string::String> = expected
         .difference(&actual)
         .map(|(c, f)| format!("{c}::{f}"))
         .collect();
-    let stale: std::vec::Vec<String> = actual
+    let stale: std::vec::Vec<std::string::String> = actual
         .difference(&expected)
         .map(|(c, f)| format!("{c}::{f}"))
         .collect();
@@ -2059,13 +2061,13 @@ fn every_signer_row_has_a_positive_and_wrong_role_test() {
 #[test]
 fn signer_rows_are_tested() {
     register_all_signer_rows();
-    let tested: HashSet<String> = TESTED_SIGNERS
+    let tested: HashSet<std::string::String> = TESTED_SIGNERS
         .lock()
         .expect("signer registry poisoned")
         .iter()
         .cloned()
         .collect();
-    let missing: std::vec::Vec<String> = ROWS
+    let missing: std::vec::Vec<std::string::String> = ROWS
         .iter()
         .filter(|(_, _, class)| matches!(class, Class::Signer(_)))
         .map(|(c, f, _)| format!("{c}::{f}"))
@@ -2077,9 +2079,9 @@ fn signer_rows_are_tested() {
     );
 }
 
-fn markdown() -> String {
+fn markdown() -> std::string::String {
     use std::fmt::Write as _;
-    let mut out = String::new();
+    let mut out = std::string::String::new();
     writeln!(out, "# Cross-contract authorization matrix").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.").unwrap();
@@ -2501,4 +2503,129 @@ fn spec_functions(wasm: &[u8]) -> std::vec::Vec<std::string::String> {
         })
         .filter(|name| name != "__constructor")
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Decision-bearing traces (#502) and the treasury's registry view (#503)
+// ---------------------------------------------------------------------------
+
+/// `publish_decision_trace` / `publish_chained_decision_trace` need exactly
+/// the agent; `consume_trace_for` needs exactly the consumer. A wrong signer
+/// is refused for each.
+#[test]
+fn auth_registry_decision_publishes_and_consume_trace_for() {
+    use integration_tests::reasoning_registry::TraceAction;
+    let w = World::new();
+    // The treasury's registry view needs no signer. Checked first: mocking
+    // the treasury as consumer below re-registers its address as the SDK's
+    // mock-auth contract.
+    w.env.set_auths(&[]);
+    let _ = w.treasury.trace_registry();
+    assert!(w.env.auths().is_empty(), "trace_registry is a view");
+
+    let one = |who: &Address, contract: &Address, f: &'static str, args: Vec<Val>| {
+        w.env.set_auths(&[]);
+        w.env.mock_auths(&[MockAuth {
+            address: who,
+            invoke: &MockAuthInvoke {
+                contract,
+                fn_name: f,
+                args,
+                sub_invokes: &[],
+            },
+        }]);
+    };
+    one(&w.admin, &w.registry_id, "register_agent", (w.agent.clone(),).into_val(&w.env));
+    w.registry.register_agent(&w.agent);
+    one(&w.admin, &w.registry_id, "register_consumer", (w.treasury_id.clone(),).into_val(&w.env));
+    w.registry.register_consumer(&w.treasury_id);
+
+    let market = w.price_market;
+    let hash = BytesN::from_array(&w.env, &[9u8; 32]);
+    let cid = String::from_str(&w.env, "ipfs://trace");
+    let decision = BytesN::from_array(&w.env, &[4u8; 32]);
+
+    // Unchained decision publish: the agent only.
+    let args: Vec<Val> = (
+        w.agent.clone(),
+        market,
+        TraceAction::Buy,
+        hash.clone(),
+        cid.clone(),
+        decision.clone(),
+    )
+        .into_val(&w.env);
+    one(&w.agent, &w.registry_id, "publish_decision_trace", args.clone());
+    let id = w
+        .registry
+        .publish_decision_trace(&w.agent, &market, &TraceAction::Buy, &hash, &cid, &decision);
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(&w.env, &w.agent, &w.registry_id, "publish_decision_trace", args, vec![])]
+    );
+    // Someone else cannot publish in the agent's name.
+    let args: Vec<Val> =
+        (w.agent.clone(), market, TraceAction::Buy, hash.clone(), cid.clone(), decision.clone())
+            .into_val(&w.env);
+    one(&w.random, &w.registry_id, "publish_decision_trace", args);
+    assert!(w
+        .registry
+        .try_publish_decision_trace(&w.agent, &market, &TraceAction::Buy, &hash, &cid, &decision)
+        .is_err());
+
+    // Consume: the consumer only.
+    let args: Vec<Val> =
+        (w.treasury_id.clone(), id, w.agent.clone(), market, TraceAction::Buy, 10u32).into_val(&w.env);
+    one(&w.random, &w.registry_id, "consume_trace_for", args.clone());
+    assert!(w
+        .registry
+        .try_consume_trace_for(&w.treasury_id, &id, &w.agent, &market, &TraceAction::Buy, &10)
+        .is_err());
+    one(&w.treasury_id, &w.registry_id, "consume_trace_for", args.clone());
+    let info = w
+        .registry
+        .consume_trace_for(&w.treasury_id, &id, &w.agent, &market, &TraceAction::Buy, &10);
+    assert_eq!(info.decision, Some(decision.clone()));
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(&w.env, &w.treasury_id, &w.registry_id, "consume_trace_for", args, vec![])]
+    );
+
+    // Chained decision publish: the agent only. The agent's chain is empty,
+    // so the expected head is seq 1 after the zero hash.
+    let zero = BytesN::from_array(&w.env, &[0u8; 32]);
+    let args: Vec<Val> = (
+        w.agent.clone(),
+        market,
+        TraceAction::Sell,
+        hash.clone(),
+        cid.clone(),
+        1u64,
+        zero.clone(),
+        decision.clone(),
+    )
+        .into_val(&w.env);
+    one(&w.random, &w.registry_id, "publish_chained_decision_trace", args.clone());
+    assert!(w
+        .registry
+        .try_publish_chained_decision_trace(
+            &w.agent, &market, &TraceAction::Sell, &hash, &cid, &1, &zero, &decision
+        )
+        .is_err());
+    one(&w.agent, &w.registry_id, "publish_chained_decision_trace", args.clone());
+    w.registry.publish_chained_decision_trace(
+        &w.agent, &market, &TraceAction::Sell, &hash, &cid, &1, &zero, &decision,
+    );
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(
+            &w.env,
+            &w.agent,
+            &w.registry_id,
+            "publish_chained_decision_trace",
+            args,
+            vec![]
+        )]
+    );
+
 }

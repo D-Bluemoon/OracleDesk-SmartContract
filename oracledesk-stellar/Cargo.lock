@@ -1092,6 +1092,7 @@ checksum = "8e04e2fd2b8188ea827b32ef11de88377086d690286ab35747ef7f9bf3ccb590"
 name = "integration-tests"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "market-core",
  "proptest",
  "reasoning-registry",
@@ -1099,6 +1100,7 @@ dependencies = [
  "router",
  "serde",
  "serde_json",
+ "soroban-env-host",
  "soroban-sdk",
  "stellar-xdr",
  "timelock",
@@ -1595,6 +1597,7 @@ dependencies = [
 name = "router"
 version = "0.1.0"
 dependencies = [
+ "soroban-env-host",
  "soroban-sdk",
 ]
 

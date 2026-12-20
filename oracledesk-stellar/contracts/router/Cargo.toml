@@ -17,3 +17,6 @@ soroban-sdk = { version = "=27.0.6", features = ["experimental_spec_shaking_v2"]
 
 [dev-dependencies]
 soroban-sdk = { version = "=27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
+# Only for `InvocationResourceLimits` in the test fixture; the version is the
+# one soroban-sdk already pins.
+soroban-env-host = { version = "=27.0.1", features = ["testutils"] }

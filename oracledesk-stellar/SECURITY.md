@@ -51,17 +51,41 @@ this repo's usage of them is what's exploitable).
 
 The treasury is a share vault (`docs/adr/0005-treasury-vault.md`): deposits
 mint shares and only a share's owner can burn it. There is no admin
-`withdraw`. Configuration that would let the *agents* spend more (raised
+`withdraw`: no entrypoint transfers collateral to an admin-chosen address
+(#500). Configuration that would let the *agents* spend more (raised
 caps, new or widened agents, a looser price policy, a market-core or
 collateral switch) waits `config_delay` (at least one day) after a public
-`*Proposed` event, while tightening applies at once. Capital-moving admin
-ops (`set_yield_venue`, `allocate_to_yield`, `set_successor`,
-`migrate_markets`) use the same queue (`propose_op` / `execute_op` /
-`cancel_op`). What this does **not** protect against: the admin can still
-pause the treasury instantly, and can propose `set_successor` +
-`migrate_markets` to move positions to another address, so
-a compromised admin key remains a custody risk for open positions. A
-governance timelock over all admin roles is separate work.
+`*Proposed` event, while tightening applies at once.
+
+Capital-moving and breaker-weakening admin powers go through the delayed
+admin-op queue (`propose_op` / `execute_op` / `cancel_op` / `pending_op`).
+An op becomes executable `config_delay` after an `AdminOpProposed` event,
+anyone may execute it then, it lapses `OP_EXPIRY_SECS` (7 days) later, and
+it is re-validated against live state when it executes. Exactly five ops
+are queued:
+
+- `SetYieldVenue(pool, max_allocation)`: refused at execution while yield
+  principal is outstanding (`VenueHasPrincipal`).
+- `AllocateToYield(amount)`: bound to the venue live at proposal time
+  (`VenueChanged` if it was swapped), refused while paused, and never
+  moves collateral reserved for queued withdrawal tickets or below the
+  idle floor.
+- `SetDrawdownConfig(max_drawdown, window_days)`: carries the newest
+  realized-PnL days instead of wiping them, and never clears a trip.
+- `ResetPnlWindow`: refused while the drawdown breaker is tripped.
+- `RaiseDataGlobalCap(cap)`: raising or removing (`0`) the data-budget
+  ceiling.
+
+Instant, because they only reduce risk: `recall_from_yield`,
+`disable_yield`, pausing, lowering the data-budget ceiling with
+`set_data_global_cap`, and tightening through `propose_config`.
+
+What this does **not** protect against: the admin can still pause the
+treasury instantly, and can run the announced custody migration
+(`begin_migration`, then `migrate_markets` after the exit window) to move
+positions to a successor, so a compromised admin key remains a custody
+risk for open positions. A governance timelock over all admin roles is
+separate work.
 
 In scope for reports: anything that lets a depositor withdraw more than
 their pro-rata share of NAV (share inflation, rounding, NAV manipulation

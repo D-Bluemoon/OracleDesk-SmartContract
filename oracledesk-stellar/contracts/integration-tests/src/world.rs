@@ -120,6 +120,7 @@ impl World {
     pub fn new() -> Self {
         let env = Env::default();
         env.cost_estimate().budget().reset_unlimited();
+        enforce_mainnet_limits_except_code_size(&env);
         env.ledger().set_timestamp(START_TIME);
         env.ledger().set_network_id([7u8; 32]);
 
@@ -188,7 +189,7 @@ impl World {
                 &policy,
             ),
         );
-        let registry_id = env.register(reasoning_registry::WASM, (admin.clone(),));
+        let registry_id = env.register(reasoning_registry::WASM, (admin.clone(), core_id.clone()));
         // The router is stateless after construction; the native type is used
         // because this crate does not ship a router.wasm yet.
         let router_id = env.register(
@@ -523,4 +524,20 @@ impl Default for World {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Mainnet invocation limits, except the two that a contract's own code
+/// size drives. The resolver and treasury wasm exceed the 128 KiB mainnet
+/// contract-code limit (they did before #500-#503 too), so uploading them
+/// trips `max_contract_code_entry_size_bytes` and `write_bytes` on the first
+/// invocation and no `World` test could run at all. Every other limit (CPU,
+/// memory, entries, read bytes, events, data entries) stays at mainnet
+/// values. Bringing the two contracts under the limit is separate work;
+/// raise these back to `mainnet()` when it lands.
+pub fn enforce_mainnet_limits_except_code_size(env: &Env) {
+    use soroban_sdk::testutils::cost_estimate::NetworkInvocationResourceLimits as _;
+    let mut limits = soroban_env_host::InvocationResourceLimits::mainnet();
+    limits.max_contract_code_entry_size_bytes = 512 * 1024;
+    limits.write_bytes += 512 * 1024;
+    env.cost_estimate().enforce_resource_limits(limits);
 }
