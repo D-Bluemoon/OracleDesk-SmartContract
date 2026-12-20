@@ -1294,8 +1294,8 @@ fn auth_registry_publish_trace_is_agent_only() {
     w.env.set_auths(&[]);
     let args: Vec<Val> = (
         w.agent.clone(),
-        7u64,
-        String::from_str(&w.env, "buy"),
+        0u64,
+        integration_tests::reasoning_registry::TraceAction::Buy,
         BytesN::from_array(&w.env, &[9u8; 32]),
         String::from_str(&w.env, "ipfs://trace"),
     )
@@ -1312,7 +1312,7 @@ fn auth_registry_publish_trace_is_agent_only() {
         }])
         .publish_trace(
             &w.agent,
-            &7u64,
+            &0u64,
             &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
@@ -1339,8 +1339,8 @@ fn auth_registry_publish_trace_is_agent_only() {
                 fn_name: "publish_trace",
                 args: (
                     w.random.clone(),
-                    7u64,
-                    String::from_str(&w.env, "buy"),
+                    0u64,
+                    integration_tests::reasoning_registry::TraceAction::Buy,
                     BytesN::from_array(&w.env, &[9u8; 32]),
                     String::from_str(&w.env, "ipfs://trace"),
                 )
@@ -1350,7 +1350,7 @@ fn auth_registry_publish_trace_is_agent_only() {
         }])
         .try_publish_trace(
             &w.random,
-            &7u64,
+            &0u64,
             &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
@@ -1396,8 +1396,8 @@ fn auth_registry_consumer_path() {
                 fn_name: "publish_trace",
                 args: (
                     w.agent.clone(),
-                    7u64,
-                    String::from_str(&w.env, "buy"),
+                    0u64,
+                    integration_tests::reasoning_registry::TraceAction::Buy,
                     BytesN::from_array(&w.env, &[9u8; 32]),
                     String::from_str(&w.env, "ipfs://trace"),
                 )
@@ -1407,7 +1407,7 @@ fn auth_registry_consumer_path() {
         }])
         .publish_trace(
             &w.agent,
-            &7u64,
+            &0u64,
             &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
@@ -1427,7 +1427,7 @@ fn auth_registry_consumer_path() {
             },
         }])
         .consume_trace(&w.treasury_id, &0u64);
-    assert_eq!(trace.market_id, 7);
+    assert_eq!(trace.market_id, 0);
     assert_eq!(
         w.env.auths(),
         vec![invocation(
@@ -1867,7 +1867,7 @@ fn register_agent_and_publish_trace(w: &World) {
             args: (
                 w.agent.clone(),
                 0u64,
-                String::from_str(&w.env, "buy"),
+                integration_tests::reasoning_registry::TraceAction::Buy,
                 BytesN::from_array(&w.env, &[9u8; 32]),
                 String::from_str(&w.env, "ipfs://trace"),
             )
@@ -2503,4 +2503,129 @@ fn spec_functions(wasm: &[u8]) -> std::vec::Vec<std::string::String> {
         })
         .filter(|name| name != "__constructor")
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Decision-bearing traces (#502) and the treasury's registry view (#503)
+// ---------------------------------------------------------------------------
+
+/// `publish_decision_trace` / `publish_chained_decision_trace` need exactly
+/// the agent; `consume_trace_for` needs exactly the consumer. A wrong signer
+/// is refused for each.
+#[test]
+fn auth_registry_decision_publishes_and_consume_trace_for() {
+    use integration_tests::reasoning_registry::TraceAction;
+    let w = World::new();
+    // The treasury's registry view needs no signer. Checked first: mocking
+    // the treasury as consumer below re-registers its address as the SDK's
+    // mock-auth contract.
+    w.env.set_auths(&[]);
+    let _ = w.treasury.trace_registry();
+    assert!(w.env.auths().is_empty(), "trace_registry is a view");
+
+    let one = |who: &Address, contract: &Address, f: &'static str, args: Vec<Val>| {
+        w.env.set_auths(&[]);
+        w.env.mock_auths(&[MockAuth {
+            address: who,
+            invoke: &MockAuthInvoke {
+                contract,
+                fn_name: f,
+                args,
+                sub_invokes: &[],
+            },
+        }]);
+    };
+    one(&w.admin, &w.registry_id, "register_agent", (w.agent.clone(),).into_val(&w.env));
+    w.registry.register_agent(&w.agent);
+    one(&w.admin, &w.registry_id, "register_consumer", (w.treasury_id.clone(),).into_val(&w.env));
+    w.registry.register_consumer(&w.treasury_id);
+
+    let market = w.price_market;
+    let hash = BytesN::from_array(&w.env, &[9u8; 32]);
+    let cid = String::from_str(&w.env, "ipfs://trace");
+    let decision = BytesN::from_array(&w.env, &[4u8; 32]);
+
+    // Unchained decision publish: the agent only.
+    let args: Vec<Val> = (
+        w.agent.clone(),
+        market,
+        TraceAction::Buy,
+        hash.clone(),
+        cid.clone(),
+        decision.clone(),
+    )
+        .into_val(&w.env);
+    one(&w.agent, &w.registry_id, "publish_decision_trace", args.clone());
+    let id = w
+        .registry
+        .publish_decision_trace(&w.agent, &market, &TraceAction::Buy, &hash, &cid, &decision);
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(&w.env, &w.agent, &w.registry_id, "publish_decision_trace", args, vec![])]
+    );
+    // Someone else cannot publish in the agent's name.
+    let args: Vec<Val> =
+        (w.agent.clone(), market, TraceAction::Buy, hash.clone(), cid.clone(), decision.clone())
+            .into_val(&w.env);
+    one(&w.random, &w.registry_id, "publish_decision_trace", args);
+    assert!(w
+        .registry
+        .try_publish_decision_trace(&w.agent, &market, &TraceAction::Buy, &hash, &cid, &decision)
+        .is_err());
+
+    // Consume: the consumer only.
+    let args: Vec<Val> =
+        (w.treasury_id.clone(), id, w.agent.clone(), market, TraceAction::Buy, 10u32).into_val(&w.env);
+    one(&w.random, &w.registry_id, "consume_trace_for", args.clone());
+    assert!(w
+        .registry
+        .try_consume_trace_for(&w.treasury_id, &id, &w.agent, &market, &TraceAction::Buy, &10)
+        .is_err());
+    one(&w.treasury_id, &w.registry_id, "consume_trace_for", args.clone());
+    let info = w
+        .registry
+        .consume_trace_for(&w.treasury_id, &id, &w.agent, &market, &TraceAction::Buy, &10);
+    assert_eq!(info.decision, Some(decision.clone()));
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(&w.env, &w.treasury_id, &w.registry_id, "consume_trace_for", args, vec![])]
+    );
+
+    // Chained decision publish: the agent only. The agent's chain is empty,
+    // so the expected head is seq 1 after the zero hash.
+    let zero = BytesN::from_array(&w.env, &[0u8; 32]);
+    let args: Vec<Val> = (
+        w.agent.clone(),
+        market,
+        TraceAction::Sell,
+        hash.clone(),
+        cid.clone(),
+        1u64,
+        zero.clone(),
+        decision.clone(),
+    )
+        .into_val(&w.env);
+    one(&w.random, &w.registry_id, "publish_chained_decision_trace", args.clone());
+    assert!(w
+        .registry
+        .try_publish_chained_decision_trace(
+            &w.agent, &market, &TraceAction::Sell, &hash, &cid, &1, &zero, &decision
+        )
+        .is_err());
+    one(&w.agent, &w.registry_id, "publish_chained_decision_trace", args.clone());
+    w.registry.publish_chained_decision_trace(
+        &w.agent, &market, &TraceAction::Sell, &hash, &cid, &1, &zero, &decision,
+    );
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(
+            &w.env,
+            &w.agent,
+            &w.registry_id,
+            "publish_chained_decision_trace",
+            args,
+            vec![]
+        )]
+    );
+
 }
