@@ -235,8 +235,22 @@ jobs:
       - name: Fail if committed bindings are stale
         run: git diff --exit-code -- packages/bindings
 
+      - name: events.md matches the interface manifests
+        run: node --test scripts/gen-contract-docs/events-doc.test.mjs
+
+      - name: agents/core/fpmm.ts matches packages/core/src/fpmm.ts
+        run: node scripts/sync-core-copies.mjs --check
+
       - name: Install and build bindings packages
         run: ./scripts/ci/install-bindings.sh
+
+      # @oracledesk/core must exist before x402/agents resolve its dist exports.
+      - name: core — install, build, test (@oracledesk/core)
+        run: |
+          cd packages/core
+          npm install --no-audit --no-fund
+          npm run build
+          npm test
 
       - name: x402 — install, typecheck, test
         env:

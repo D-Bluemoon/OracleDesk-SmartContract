@@ -27,21 +27,15 @@ export interface ChainMarket {
 
 export interface PortfolioState {
   treasury: string;
-  config: {
-    agent: string;
-    maxTrade: bigint;
-    maxMarket: bigint;
-    maxDaily: bigint;
-  };
   availableCapital: bigint;
-  daily: { dayStart: bigint; amount: bigint };
   positions: Map<bigint, { yes: bigint; no: bigint }>;
 }
 
 export interface Snapshot {
   ledgers: { min: number; max: number };
   consistent: boolean;
-  ledgerCloseTime: bigint;
+  /** Close time of the ledger the snapshot was read at; undefined when unknown. */
+  ledgerCloseTime: bigint | undefined;
   markets: Map<bigint, ChainMarket>;
   portfolio: PortfolioState;
   errors: Array<{ scope: string; marketId?: bigint; message: string }>;

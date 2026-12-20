@@ -428,6 +428,14 @@ correction loop, so they can disagree with the contract by a few units.
 Prefer `sell_shares` / `quote_sell_shares` on-chain, or `calcSellShares` /
 `calc_sell_shares` off-chain.
 
+The same code ships as the dependency-free workspace package
+`@oracledesk/core` (`packages/core`): import `@oracledesk/core/fpmm` for the
+FPMM math, plus the `/canonical`, `/merkle`, and `/decision` subpath exports
+for trace canonicalization/hashing, Merkle proofs, and decision hashing. The
+package needs neither `node:crypto` nor `Buffer`, so it runs in browsers as
+well as Node. Golden vectors for every module are committed under
+`packages/core/vectors/` and replayed by the package's tests.
+
 ### Bindings interface versions
 
 `packages/bindings/*` start at `0.1.0`. A breaking interface change requires a

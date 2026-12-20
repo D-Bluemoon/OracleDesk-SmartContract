@@ -367,6 +367,8 @@ pub const ROWS: &[Row] = &[
     ("treasury", "set_successor", Class::Signer(&[Role::Admin])),
     ("treasury", "migrate_markets", Class::Signer(&[Role::Admin, Role::Agent])),
     ("treasury", "unwind_sell", Class::Signer(&[Role::Agent])),
+    ("treasury", "migrate_epochs", Class::Permissionless("moves epoch records between storage types; content unchanged")),
+    ("treasury", "epoch_migration_status", Class::View),
     // ── reasoning-registry ──
     ("reasoning-registry", "action_grace", Class::View),
     ("reasoning-registry", "agent_chain_trace_at", Class::View),
@@ -830,6 +832,8 @@ pub const SPEC_FNS: &[(&str, &[&str])] = &[
         "transfer_ticket",
         "unattributed_net",
         "withdraw",
+        "migrate_epochs",
+        "epoch_migration_status",
     ]),
     ("reasoning-registry", &[
         "__constructor",

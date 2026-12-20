@@ -312,6 +312,11 @@ export const EnvSchema = z.object({
   EXIT_LIMIT_TOLERANCE_BPS: bpsField(200),
   MARKET_CLOSE_IN_SECS: intField(3600, 1, 365 * 86_400),
   AGENT_STARTUP_PROBE_TIMEOUT_MS: intField(DEFAULT_PROBE_TIMEOUT_MS, 1, 600_000),
+  // #495 chain-state reader bounds.
+  AGENT_MAX_LEDGER_DRIFT: intField(2, 0, 1_000),
+  AGENT_RPC_TIMEOUT_MS: intField(30_000, 100, 600_000),
+  STATE_KEYS_PER_CALL: intField(100, 1, 200),
+  STATE_READ_CONCURRENCY: intField(4, 1, 32),
   AGENT_ALLOW_MAINNET: z.string().optional(),
   AGENT_CHANNEL_SECRETS: z.string().optional(),
   AGENT_CHANNEL_MIN_XLM: stroopsField(50_000_000n, 1n),
@@ -683,6 +688,14 @@ export interface MakerConfig {
   closeInSecs: number;
 }
 
+/** Chain-state reader bounds (#495): chunked ledger reads and consistency. */
+export interface StateReadConfig {
+  maxLedgerDrift: number;
+  rpcTimeoutMs: number;
+  keysPerCall: number;
+  readConcurrency: number;
+}
+
 /** The settings a trader or maker run needs that do not depend on a deployment. */
 export interface Tunables {
   /** The first of `rpcUrls`, kept for callers that use one endpoint. */
@@ -699,6 +712,7 @@ export interface Tunables {
   arb: ArbConfig;
   restore: RestoreConfig;
   traceChain: TraceChainSettings;
+  state: StateReadConfig;
   /** #482: optional so test-built Tunables need not set it. */
   tracePublish?: TracePublishSettings;
   /** Runtime knobs (lease, state file, backoff, trace store selection) still
@@ -849,6 +863,11 @@ function tunablesFrom(e: ParsedEnv, env: NodeJS.ProcessEnv): Tunables {
       signerPubkey: e.TRACE_SIGNER_PUBKEY,
       batch: e.TRACE_PUBLISH_BATCH!,
     },
+    state: {
+      maxLedgerDrift: e.AGENT_MAX_LEDGER_DRIFT!,
+      rpcTimeoutMs: e.AGENT_RPC_TIMEOUT_MS!,
+      keysPerCall: e.STATE_KEYS_PER_CALL!,
+      readConcurrency: e.STATE_READ_CONCURRENCY!,
     tracePublish: {
       maxAttempts: e.TRACE_MAX_ATTEMPTS!,
       backoffBaseMs: e.TRACE_BACKOFF_BASE_MS!,

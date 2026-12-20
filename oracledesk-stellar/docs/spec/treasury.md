@@ -19,6 +19,9 @@ This document specifies the treasury contract, which manages agent risk limits a
 | `I[MarketCore]` | `Address` | The market-core contract. |
 | `I[Resolver]` | `Address` | The resolver contract. |
 | `I[TreasuryBalance]` | `i128` | Current balance in collateral. |
+| `I[CurrentEpoch]` | `u64` | Epoch `close_epoch` closes next. |
+| `I[EpochMigrationCursor]` | `u64` | Next epoch id that may still live in instance storage; removed once the migration finishes. |
+| `I[EpochsMigrated]` | `bool` | Set when every `Epoch(n)` record has been moved to persistent storage. |
 
 ---
 
@@ -30,6 +33,7 @@ This document specifies the treasury contract, which manages agent risk limits a
 | `P[Exposure(agent, market_id)]` | `i128` | Cumulative exposure for this agent in this market. |
 | `P[DailyUsageTimestamp(agent)]` | `u64` | Ledger timestamp of last daily reset. |
 | `P[DailyUsageAmount(agent)]` | `i128` | Current daily usage sum. |
+| `P[Epoch(id)]` | `Epoch` | Per-epoch NAV/supply snapshot (`id`, `starts_at`, `nav`, `supply`, `closed`). Written by `close_epoch`, read by `epoch(id)` and the settlement readers; extended while it still has pending claims. |
 
 **RiskConfig struct:**
 

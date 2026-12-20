@@ -209,6 +209,8 @@ pub const MAX_REFRESH_BATCH: u32 = 10;
 /// index, 10 exceed the transaction's memory and footprint limits.
 pub const MAX_SWEEP_BATCH: u32 = 5;
 pub const MAX_MIGRATE_BATCH: u32 = 16;
+/// Most instance `Epoch(n)` records one `migrate_epochs` call moves.
+pub const MAX_EPOCH_MIGRATE_BATCH: u32 = 64;
 pub const DEFAULT_MAX_MARK_AGE_LEDGERS: u32 = 17_280;
 /// Smallest `deposit` (10 USDC): keeps share prices away from dust rounding.
 pub const MIN_DEPOSIT: i128 = 10 * 10_000_000;
@@ -1054,6 +1056,12 @@ pub enum DataKey {
     /// finalized, so cached marks need no closure check. Only
     /// `sweep_closed_markets` raises it.
     NextClosable,
+    // ── #492 epoch records in persistent storage ─────────────────────────
+    /// Instance: next epoch id that may still live in instance storage.
+    EpochMigrationCursor,
+    /// Instance flag: every `Epoch(n)` record has been moved to persistent
+    /// storage, so the instance fallback in `load_epoch` is off.
+    EpochsMigrated,
 }
 
 #[contracttype]
@@ -1826,6 +1834,27 @@ pub struct YieldVenueSet {
     pub max_allocation: i128,
 }
 
+/// V1 event: an epoch was closed and its NAV/supply snapshot written.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EpochClosed {
+    #[topic]
+    pub id: u64,
+    pub nav: i128,
+    pub supply: i128,
+    pub starts_at: u64,
+    pub closed_at: u64,
+}
+
+/// V1 event: epoch records relocated from instance to persistent storage.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EpochsMigrated {
+    pub from: u64,
+    pub to: u64,
+    pub remaining: u64,
+}
+
 /// Outcome of comparing a proposed config against the current one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Change {
@@ -2058,7 +2087,8 @@ impl Treasury {
         storage.set(&DataKey::DrawdownTripped, &false);
         storage.set(&DataKey::DrawdownAcknowledged, &false);
         storage.set(&DataKey::CurrentEpoch, &0u64);
-        storage.set(
+        Self::put_persistent(
+            &env,
             &DataKey::Epoch(0),
             &Epoch {
                 id: 0,
@@ -2068,6 +2098,7 @@ impl Treasury {
                 closed: false,
             },
         );
+        storage.set(&DataKey::EpochsMigrated, &true);
         storage.set(&DataKey::PendingDepositTotal, &0i128);
         storage.set(&DataKey::ModeState, &ModeState::normal());
         storage.set(
@@ -3318,11 +3349,7 @@ impl Treasury {
             .instance()
             .get(&DataKey::CurrentEpoch)
             .unwrap_or(0);
-        let mut epoch: Epoch = env
-            .storage()
-            .instance()
-            .get(&DataKey::Epoch(current))
-            .ok_or(Error::EpochNotReady)?;
+        let mut epoch: Epoch = Self::load_epoch(&env, current).ok_or(Error::EpochNotReady)?;
         if epoch.closed {
             return Ok(current);
         }
@@ -3336,14 +3363,12 @@ impl Treasury {
         epoch.nav = nav;
         epoch.supply = supply;
         epoch.closed = true;
-        env.storage()
-            .instance()
-            .set(&DataKey::Epoch(current), &epoch);
+        Self::save_epoch(&env, &epoch);
 
         let next = current + 1;
         env.storage().instance().set(&DataKey::CurrentEpoch, &next);
-        env.storage().instance().set(
-            &DataKey::Epoch(next),
+        Self::save_epoch(
+            &env,
             &Epoch {
                 id: next,
                 starts_at: now,
@@ -3352,6 +3377,14 @@ impl Treasury {
                 closed: false,
             },
         );
+        EpochClosed {
+            id: current,
+            nav,
+            supply,
+            starts_at: epoch.starts_at,
+            closed_at: now,
+        }
+        .publish(&env);
         Ok(current)
     }
 
@@ -3361,11 +3394,8 @@ impl Treasury {
             .persistent()
             .get(&DataKey::PendingDeposit(owner.clone()))
             .ok_or(Error::EpochNotClosed)?;
-        let epoch: Epoch = env
-            .storage()
-            .instance()
-            .get(&DataKey::Epoch(pending.epoch))
-            .ok_or(Error::EpochNotClosed)?;
+        Self::extend_epoch_ttl(&env, pending.epoch);
+        let epoch: Epoch = Self::load_epoch(&env, pending.epoch).ok_or(Error::EpochNotClosed)?;
         if !epoch.closed {
             return Err(Error::EpochNotClosed);
         }
@@ -3391,11 +3421,8 @@ impl Treasury {
             .persistent()
             .get(&DataKey::PendingRedeem(owner.clone()))
             .ok_or(Error::EpochNotClosed)?;
-        let epoch: Epoch = env
-            .storage()
-            .instance()
-            .get(&DataKey::Epoch(pending.epoch))
-            .ok_or(Error::EpochNotClosed)?;
+        Self::extend_epoch_ttl(&env, pending.epoch);
+        let epoch: Epoch = Self::load_epoch(&env, pending.epoch).ok_or(Error::EpochNotClosed)?;
         if !epoch.closed {
             return Err(Error::EpochNotClosed);
         }
@@ -3409,7 +3436,68 @@ impl Treasury {
     }
 
     pub fn epoch(env: Env, id: u64) -> Option<Epoch> {
-        env.storage().instance().get(&DataKey::Epoch(id))
+        Self::load_epoch(&env, id)
+    }
+
+    /// Moves up to `min(max, MAX_EPOCH_MIGRATE_BATCH)` epoch records from
+    /// instance storage into persistent storage, oldest first. Permissionless:
+    /// it only relocates records and never changes their content. Returns how
+    /// many records still need moving (0 once the migration is complete).
+    pub fn migrate_epochs(env: Env, max: u32) -> Result<u32, Error> {
+        if Self::epochs_migrated(&env) {
+            return Ok(0);
+        }
+        let limit = max.min(MAX_EPOCH_MIGRATE_BATCH);
+        let inst = env.storage().instance();
+        let current: u64 = inst.get(&DataKey::CurrentEpoch).unwrap_or(0);
+        let mut cursor: u64 = inst.get(&DataKey::EpochMigrationCursor).unwrap_or(0);
+        let start = cursor;
+        let mut moved = 0u32;
+        while cursor <= current && moved < limit {
+            let key = DataKey::Epoch(cursor);
+            if let Some(e) = inst.get::<_, Epoch>(&key) {
+                if !env.storage().persistent().has(&key) {
+                    Self::put_persistent(&env, &key, &e);
+                }
+                inst.remove(&key);
+            }
+            cursor += 1;
+            moved += 1;
+        }
+        let remaining = current.saturating_add(1).saturating_sub(cursor);
+        if remaining == 0 {
+            inst.remove(&DataKey::EpochMigrationCursor);
+            inst.set(&DataKey::EpochsMigrated, &true);
+        } else {
+            inst.set(&DataKey::EpochMigrationCursor, &cursor);
+        }
+        EpochsMigrated {
+            from: start,
+            to: cursor,
+            remaining,
+        }
+        .publish(&env);
+        Ok(remaining as u32)
+    }
+
+    /// `(cursor, current_epoch)`: the next epoch id that may still live in
+    /// instance storage (past the end once migration finished) and the epoch
+    /// `close_epoch` will close next.
+    pub fn epoch_migration_status(env: Env) -> (u64, u64) {
+        let current: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentEpoch)
+            .unwrap_or(0);
+        let cursor: u64 = if Self::epochs_migrated(&env) {
+            current.saturating_add(1)
+        } else {
+            env.storage()
+                .instance()
+                .get(&DataKey::EpochMigrationCursor)
+                .unwrap_or(0)
+        };
+        (cursor, current)
     }
 
     pub fn pending_deposit(env: Env, owner: Address) -> Option<PendingDeposit> {
@@ -5425,6 +5513,45 @@ impl Treasury {
         env.storage()
             .persistent()
             .extend_ttl(key, BUMP_THRESHOLD, BUMP_TO);
+    }
+
+    /// Reads an epoch record: persistent first, then — until the migration
+    /// finishes — the legacy instance copy.
+    fn load_epoch(env: &Env, id: u64) -> Option<Epoch> {
+        let key = DataKey::Epoch(id);
+        if let Some(e) = env.storage().persistent().get::<_, Epoch>(&key) {
+            return Some(e);
+        }
+        if Self::epochs_migrated(env) {
+            return None;
+        }
+        env.storage().instance().get(&key)
+    }
+
+    /// Writes an epoch record to persistent storage and drops any stale
+    /// instance twin, so an id can never differ between the two.
+    fn save_epoch(env: &Env, e: &Epoch) {
+        let key = DataKey::Epoch(e.id);
+        Self::put_persistent(env, &key, e);
+        if !Self::epochs_migrated(env) {
+            env.storage().instance().remove(&key);
+        }
+    }
+
+    fn epochs_migrated(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::EpochsMigrated)
+            .unwrap_or(false)
+    }
+
+    /// TTL of an epoch that still has claims against it. A no-op while the
+    /// record only exists in instance storage (pre-migration deployments).
+    fn extend_epoch_ttl(env: &Env, id: u64) {
+        let key = DataKey::Epoch(id);
+        if env.storage().persistent().has(&key) {
+            Self::bump_persistent(env, &key);
+        }
     }
 
     // ----- config ------------------------------------------------------------
@@ -14113,6 +14240,138 @@ impl Treasury {
         assert_eq!(f.treasury.protocol_windfall(), 0);
     }
 
+    both_modes!(
+        nav_unchanged_except_windfall_across_external_finalize,
+        settle_market_after_finalize_books_own_share_and_closes,
+        settle_closed_books_lp_share,
+    );
+
+    // ----- #492 epoch records in persistent storage --------------------------
+
+    #[test]
+    fn fresh_deployment_stores_epoch0_persistently() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            let inst = &f.env.storage().instance();
+            assert!(inst.get::<_, Epoch>(&DataKey::Epoch(0)).is_none());
+            assert_eq!(inst.get::<_, bool>(&DataKey::EpochsMigrated), Some(true));
+            let stored: Epoch = f
+                .env
+                .storage()
+                .persistent()
+                .get(&DataKey::Epoch(0))
+                .expect("epoch 0 lives in persistent storage");
+            assert_eq!(stored.id, 0);
+            assert!(!stored.closed);
+        });
+    }
+
+    #[test]
+    fn close_epoch_never_writes_instance_epoch_records() {
+        let f = fixture();
+        let starts_at = f.env.as_contract(&f.treasury_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .get::<_, Epoch>(&DataKey::Epoch(0))
+                .expect("epoch 0")
+                .starts_at
+        });
+        let closed_at = starts_at + EPOCH_SECS;
+        f.env.ledger().set_timestamp(closed_at);
+
+        assert_eq!(f.treasury.close_epoch(), 0);
+        // Read the snapshot back without a client call: `Events::all()`
+        // reports only the last invocation's events.
+        let closed = f
+            .env
+            .as_contract(&f.treasury_id, || {
+                f.env
+                    .storage()
+                    .persistent()
+                    .get::<_, Epoch>(&DataKey::Epoch(0))
+                    .expect("closed epoch")
+            });
+        assert!(has_event(
+            &f,
+            &EpochClosed {
+                id: 0,
+                nav: closed.nav,
+                supply: closed.supply,
+                starts_at,
+                closed_at,
+            }
+        ));
+        f.env.as_contract(&f.treasury_id, || {
+            let inst = &f.env.storage().instance();
+            assert!(inst.get::<_, Epoch>(&DataKey::Epoch(0)).is_none());
+            assert!(inst.get::<_, Epoch>(&DataKey::Epoch(1)).is_none());
+            assert_eq!(inst.get::<_, u64>(&DataKey::CurrentEpoch), Some(1));
+        });
+        assert!(closed.closed);
+        let open = f.treasury.epoch(&1).expect("open epoch");
+        assert!(!open.closed);
+        // Already closed: idempotent, no second close.
+        assert_eq!(f.treasury.close_epoch(), 0);
+    }
+
+    #[test]
+    fn legacy_instance_epochs_migrate_to_persistent_storage() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            let inst = &f.env.storage().instance();
+            inst.remove(&DataKey::EpochsMigrated);
+            inst.set(&DataKey::CurrentEpoch, &99u64);
+            for id in 0..100u64 {
+                inst.set(
+                    &DataKey::Epoch(id),
+                    &Epoch {
+                        id,
+                        starts_at: 1_000,
+                        nav: 0,
+                        supply: 0,
+                        closed: id < 50,
+                    },
+                );
+            }
+        });
+
+        // The instance fallback keeps not-yet-migrated records readable.
+        assert_eq!(f.treasury.epoch(&42).map(|e| e.id), Some(42));
+
+        assert_eq!(f.treasury.migrate_epochs(&64), 36);
+        assert!(has_event(
+            &f,
+            &EpochsMigrated {
+                from: 0,
+                to: 64,
+                remaining: 36,
+            }
+        ));
+        assert_eq!(f.treasury.migrate_epochs(&64), 0);
+        assert!(has_event(
+            &f,
+            &EpochsMigrated {
+                from: 64,
+                to: 100,
+                remaining: 0,
+            }
+        ));
+
+        f.env.as_contract(&f.treasury_id, || {
+            let inst = &f.env.storage().instance();
+            assert_eq!(inst.get::<_, bool>(&DataKey::EpochsMigrated), Some(true));
+            assert!(inst.get::<_, u64>(&DataKey::EpochMigrationCursor).is_none());
+            for id in 0..100u64 {
+                assert!(inst.get::<_, Epoch>(&DataKey::Epoch(id)).is_none());
+            }
+        });
+        assert_eq!(
+            f.treasury.epoch(&42).map(|e| (e.id, e.closed)),
+            Some((42, true))
+        );
+        // Post-migration calls are no-ops.
+        assert_eq!(f.treasury.migrate_epochs(&64), 0);
     // ----- trade bound policy (#483 draft) ------------------------------------
 
     const BOUND_POLICY_ON: TradeBoundPolicy = TradeBoundPolicy {
