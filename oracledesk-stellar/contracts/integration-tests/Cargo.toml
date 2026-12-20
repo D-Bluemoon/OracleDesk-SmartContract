@@ -22,6 +22,9 @@ reasoning-registry = { path = "../reasoning-registry" }
 # their generated interface.json so every exported function is classified.
 router = { path = "../router" }
 timelock = { path = "../timelock" }
+# Only for `InvocationResourceLimits` in `World::new` (see the comment
+# there); the version is the one soroban-sdk already pins.
+soroban-env-host = { version = "=27.0.1", features = ["testutils"] }
 
 [dev-dependencies]
 wasmparser = "0.116"

@@ -1099,6 +1099,7 @@ dependencies = [
  "router",
  "serde",
  "serde_json",
+ "soroban-env-host",
  "soroban-sdk",
  "stellar-xdr",
  "timelock",
