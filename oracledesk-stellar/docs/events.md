@@ -111,11 +111,13 @@ All new events introduced in this issue carry an explicit version topic to enabl
 | **AgentSold** | version(u32), market_id, outcome | collateral_out, shares_in | agent_sell | Agent liquidates position |
 | **AgentRedeemed** | version(u32), market_id | payout | agent_redeem | Agent redeems shares after market resolution |
 | **AgentPoolClaimed** | version(u32), market_id | payout | agent_claim_pool_remainder | Agent claims LP remainder |
+| **MigrationCarriedCapped** | — | reported, basis | request_withdraw, migrate_markets, migrate_idle | The successor reported more than this vault ever sent it; NAV used `basis` (#496) |
 | **DataBudgetProposed** | agent, account | max_daily, executable_at | set_data_budget | A data-budget proposal is waiting out the config delay (#478) |
 | **DataSpendFunded** | agent, account | amount, purpose_hash, agent_window_used, global_window_used | fund_data_spend | Collateral moved to a data-budget account (#478) |
 
 **Emission Rules**:
 - `Deposited` / `Withdrawn`: Track flows in and out of treasury
+- `MigrationCarriedCapped`: Stop encouraging withdrawals and investigate the successor before they resume
 - `TreasuryPausedSet`: Named distinctly from market-core's `PausedSet` (decoder can distinguish without contract address if needed)
 - `AgentSold` / `AgentRedeemed` / `AgentPoolClaimed`: Emitted by treasury, tracking agent actions
   - Even though market-core emits `Redeemed`, treasury emits `AgentRedeemed` to track agent-initiated redemptions separately

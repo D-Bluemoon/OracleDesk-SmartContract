@@ -34,7 +34,9 @@ for ws in "${WORKSPACES[@]}"; do
     errors=$((errors + 1))
     continue
   fi
-  if ! cargo metadata --locked --manifest-path "${abs}/Cargo.toml" --no-deps --format-version 1 > /dev/null 2>&1; then
+  # `--locked` without `--no-deps`: only a full resolution notices a missing
+  # path edge (e.g. a new `foo = { path = "../foo" }` in a member crate).
+  if ! cargo metadata --locked --manifest-path "${abs}/Cargo.toml" --format-version 1 > /dev/null 2>&1; then
     echo "STALE: Cargo.lock is out of date for workspace ${ws}" >&2
     echo "  Run: cargo update --manifest-path ${abs}/Cargo.toml" >&2
     errors=$((errors + 1))
