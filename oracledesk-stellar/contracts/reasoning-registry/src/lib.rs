@@ -1661,8 +1661,6 @@ impl ReasoningRegistry {
                 return Err(Error::AvailabilityToggleTooSoon);
             }
         }
-        let trace = Self::get_trace(env.clone(), trace_id)?;
-        let target = Self::market_target(env, trace.market_id);
         let flag = TraceFlag {
             reason: reason.clone(),
             flagged_at: env.ledger().timestamp(),
@@ -1688,8 +1686,6 @@ impl ReasoningRegistry {
         } else {
             env.storage().persistent().remove(&owner_key);
         }
-        Self::put(env, &history_key, &flag);
-        Self::put(env, &count_key, &(count + 1));
         Self::put_class(
             env,
             &DataKey::AvailHistory(trace_id, seq % AVAIL_HISTORY_SLOTS),

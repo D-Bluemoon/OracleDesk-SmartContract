@@ -1311,7 +1311,7 @@ fn auth_registry_publish_trace_is_agent_only() {
         .publish_trace(
             &w.agent,
             &7u64,
-            &String::from_str(&w.env, "buy"),
+            &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
         );
@@ -1349,7 +1349,7 @@ fn auth_registry_publish_trace_is_agent_only() {
         .try_publish_trace(
             &w.random,
             &7u64,
-            &String::from_str(&w.env, "buy"),
+            &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
         );
@@ -1406,7 +1406,7 @@ fn auth_registry_consumer_path() {
         .publish_trace(
             &w.agent,
             &7u64,
-            &String::from_str(&w.env, "buy"),
+            &integration_tests::reasoning_registry::TraceAction::Buy,
             &BytesN::from_array(&w.env, &[9u8; 32]),
             &String::from_str(&w.env, "ipfs://trace"),
         );
@@ -1530,7 +1530,7 @@ use std::sync::Mutex;
 
 /// Signer rows register themselves from their positive exact-tree tests. The
 /// checker below fails on a row that has no test (or a stale test name).
-static TESTED_SIGNERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TESTED_SIGNERS: Mutex<std::vec::Vec<std::string::String>> = Mutex::new(std::vec::Vec::new());
 
 macro_rules! signer_test {
     ($contract:expr, $($function:expr),+ $(,)?) => {{
@@ -1610,7 +1610,7 @@ fn udt_type(contract: &str, name: &str) -> Option<Json> {
 
 fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
     let Some(def) = udt_type(contract, name).and_then(|t| t.get("spec").cloned()) else {
-        return Val::VOID;
+        return Val::VOID.into();
     };
     if let Some(fields) = def.get("fields").and_then(Json::as_array) {
         let mut map = soroban_sdk::Map::<Symbol, Val>::new(env);
@@ -1632,7 +1632,7 @@ fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
                     .get("name")
                     .and_then(Json::as_str)
                     .unwrap_or("Default");
-                let mut out = Vec::new(env);
+                let mut out: Vec<Val> = Vec::new(env);
                 out.push_back(Symbol::new(env, variant_name).into_val(env));
                 return out.into_val(env);
             }
@@ -1641,7 +1641,7 @@ fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
                     .get("name")
                     .and_then(Json::as_str)
                     .unwrap_or("Default");
-                let mut out = Vec::new(env);
+                let mut out: Vec<Val> = Vec::new(env);
                 out.push_back(Symbol::new(env, variant_name).into_val(env));
                 if let Some(types) = variant.get("type_").and_then(Json::as_array) {
                     for ty in types {
@@ -1652,7 +1652,7 @@ fn dummy_udt(env: &Env, contract: &str, name: &str, signer: &Address) -> Val {
             }
         }
     }
-    Val::VOID
+    Val::VOID.into()
 }
 
 fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
@@ -1669,7 +1669,7 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
             "bytes" => soroban_sdk::Bytes::new(env).into_val(env),
             "vec" => Vec::<Val>::new(env).into_val(env),
             "map" => soroban_sdk::Map::<Val, Val>::new(env).into_val(env),
-            _ => Val::VOID,
+            _ => Val::VOID.into(),
         },
         Json::Object(obj) => {
             if let Some(udt) = obj.get("udt") {
@@ -1688,7 +1688,7 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
                 if let Some(inner) = option.get("value_type") {
                     return dummy_val(env, contract, inner, signer);
                 }
-                return Val::VOID;
+                return Val::VOID.into();
             }
             if obj.contains_key("vec") {
                 return Vec::<Val>::new(env).into_val(env);
@@ -1702,9 +1702,9 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
                 }
                 return out.into_val(env);
             }
-            Val::VOID
+            Val::VOID.into()
         }
-        _ => Val::VOID,
+        _ => Val::VOID.into(),
     }
 }
 
@@ -1724,8 +1724,8 @@ fn spec_args(env: &Env, contract: &str, function: &str, signer: &Address) -> Vec
         .and_then(|f| f.get("spec"))
         .and_then(|s| s.get("inputs"))
         .and_then(Json::as_array)
-        .map(|args| args.iter().filter_map(|arg| arg.get("type_")).collect::<Vec<_>>());
-    let inputs = curated.map(|args| args.iter().collect::<Vec<_>>()).or(generated);
+        .map(|args| args.iter().filter_map(|arg| arg.get("type_")).collect::<std::vec::Vec<_>>());
+    let inputs = curated.map(|args| args.iter().collect::<std::vec::Vec<_>>()).or(generated);
     let mut out = Vec::new(env);
     if let Some(inputs) = inputs {
         for ty in inputs {
@@ -1876,7 +1876,7 @@ fn register_agent_and_publish_trace(w: &World) {
     w.registry.publish_trace(
         &w.agent,
         &0u64,
-        &String::from_str(&w.env, "buy"),
+        &integration_tests::reasoning_registry::TraceAction::Buy,
         &BytesN::from_array(&w.env, &[9u8; 32]),
         &String::from_str(&w.env, "ipfs://trace"),
     );
@@ -1898,11 +1898,11 @@ fn every_entrypoint_has_a_row() {
             "duplicate row {contract}::{function}"
         );
     }
-    let missing: std::vec::Vec<String> = expected
+    let missing: std::vec::Vec<std::string::String> = expected
         .difference(&actual)
         .map(|(c, f)| format!("{c}::{f}"))
         .collect();
-    let stale: std::vec::Vec<String> = actual
+    let stale: std::vec::Vec<std::string::String> = actual
         .difference(&expected)
         .map(|(c, f)| format!("{c}::{f}"))
         .collect();
@@ -2059,13 +2059,13 @@ fn every_signer_row_has_a_positive_and_wrong_role_test() {
 #[test]
 fn signer_rows_are_tested() {
     register_all_signer_rows();
-    let tested: HashSet<String> = TESTED_SIGNERS
+    let tested: HashSet<std::string::String> = TESTED_SIGNERS
         .lock()
         .expect("signer registry poisoned")
         .iter()
         .cloned()
         .collect();
-    let missing: std::vec::Vec<String> = ROWS
+    let missing: std::vec::Vec<std::string::String> = ROWS
         .iter()
         .filter(|(_, _, class)| matches!(class, Class::Signer(_)))
         .map(|(c, f, _)| format!("{c}::{f}"))
@@ -2077,9 +2077,9 @@ fn signer_rows_are_tested() {
     );
 }
 
-fn markdown() -> String {
+fn markdown() -> std::string::String {
     use std::fmt::Write as _;
-    let mut out = String::new();
+    let mut out = std::string::String::new();
     writeln!(out, "# Cross-contract authorization matrix").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.").unwrap();

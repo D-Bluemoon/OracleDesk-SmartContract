@@ -3,7 +3,7 @@
 ## 0.2.2
 
 - #490: exhaustive market-core error mapping. New errors
-  `MarketCoreNotClosedYet` (1057) and `MarketCoreNotInitialized` (1058).
+  `MarketCoreNotClosedYet` (1114) and `MarketCoreNotInitialized` (1115); the draft codes 1057/1058 collided with the #514 bounty errors.
 
 ## 0.2.1
 

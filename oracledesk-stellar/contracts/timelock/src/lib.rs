@@ -481,7 +481,7 @@ impl Timelock {
         // For now, this function checks operation 0 and removes it if expired,
         // and returns the count pruned (0 or 1 for a single-op example).
         // A full implementation would require scanning all operation keys.
-        let op: Operation = Self::load_op(&env, 0).ok();
+        let op: Option<Operation> = Self::load_op(&env, 0).ok();
         if let Some(op) = op {
             if now > op.expires {
                 env.storage().persistent().remove(&DataKey::Op(0));

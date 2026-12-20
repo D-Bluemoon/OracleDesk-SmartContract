@@ -166,7 +166,7 @@ with a comment in the source; they are not a wildcard.
 
 | market-core | code | treasury | resolver | reachable from |
 |---|---:|---|---|---|
-| `NotInitialized` | 1 | `MarketCoreCallFailed` | `MarketCoreNotInitialized` (1058) | resolver `get_config`, `resolve`/`void_market` wiring lookup |
+| `NotInitialized` | 1 | `MarketCoreCallFailed` | `MarketCoreNotInitialized` (1115) | resolver `get_config`, `resolve`/`void_market` wiring lookup |
 | `Paused` | 2 | `MarketCorePaused` (110) | `MarketCoreCallFailed` | treasury `create_market`, `buy_v2`, `sell_v2` |
 | `InvalidFee` | 3 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
 | `InvalidAmount` | 4 | `MarketCoreInvalidAmount` (37) | `MarketCoreInvalidAmount` (1052) | both |
@@ -175,7 +175,7 @@ with a comment in the source; they are not a wildcard.
 | `MarketNotFound` | 7 | `MarketCoreMarketNotFound` (29) | `MarketCoreMarketNotFound` (1044) | both |
 | `MarketNotOpen` | 8 | `MarketCoreMarketNotOpen` (31) | `MarketCoreMarketNotOpen` (1046) | both |
 | `MarketClosed` | 9 | `MarketCoreMarketClosed` (32) | `MarketCoreMarketClosed` (1047) | both |
-| `NotClosedYet` | 10 | `MarketCoreCallFailed` | `MarketCoreNotClosedYet` (1057) | resolver `resolve` before `close_time` |
+| `NotClosedYet` | 10 | `MarketCoreCallFailed` | `MarketCoreNotClosedYet` (1114) | resolver `resolve` before `close_time` |
 | `NotFinal` | 11 | `MarketCoreNotFinal` (30) | `MarketCoreNotFinal` (1045) | both |
 | `SlippageExceeded` | 12 | `SlippageExceeded` (27) via `core_trade`, else `MarketCoreSlippageExceeded` (39) | `MarketCoreSlippageExceeded` (1054) | both |
 | `InsufficientShares` | 13 | `MarketCoreInsufficientShares` (34) | `MarketCoreInsufficientShares` (1049) | both |

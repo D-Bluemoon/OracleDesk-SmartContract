@@ -384,7 +384,7 @@ impl SignerStakeContract {
         );
 
         // Pay reporter reward if a reporter was provided.
-        if let Some(reporter) = reporter {
+        if let Some(reporter) = reporter.clone() {
             let reward = slash_amount
                 .checked_mul(config.reporter_reward_bps as i128)
                 .unwrap_or_else(|| {
