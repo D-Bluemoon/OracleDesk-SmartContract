@@ -253,19 +253,19 @@ Funds a per-market resolution bounty.
 **RS-FUND_BOUNTY-PRE-1** `P[Market(market_id)]` exists, else the market-core error `MarketCoreMarketNotFound(1044)`.
 **RS-FUND_BOUNTY-PRE-2** `now < P[Market(market_id)].close_time` else `BountyFundingClosed(46)`.
 **RS-FUND_BOUNTY-PRE-3** `amount > 0` else `InvalidBounty(45)`.
-**RS-FUND_BOUNTY-PRE-4** No bounty exists, or existing bounty has the same funder (single funder constraint; design choice). Otherwise `BountyFunderMismatch(47)`.
+**RS-FUND_BOUNTY-PRE-4** First contribution from a new funder must be >= `MIN_BOUNTY_CONTRIBUTION` else `BountyBelowMinimum(1057)`. Funders count must be < `MAX_BOUNTY_FUNDERS` else `BountyFundersFull(1058)`.
 **RS-FUND_BOUNTY-PRE-5** Market not yet final (`resolution_state` is not terminal) else `AlreadyFinalized(17)`. Bounty token configured else `BountyTokenNotSet(44)`.
 
-**RS-FUND_BOUNTY-POST-1** `P[Bounty(market_id)]` updated or created with new amount and funder.
+**RS-FUND_BOUNTY-POST-1** `P[BountyV2(market_id)]` and `P[BountyShare(market_id,funder)]` are updated or created (legacy `Bounty` is converted on first write).
 **RS-FUND_BOUNTY-POST-2** `token.transfer(funder, resolver, amount)` executed.
-**RS-FUND_BOUNTY-POST-3** Bounty entry TTL-bumped.
+**RS-FUND_BOUNTY-POST-3** Pool and share entries TTL-bumped to the market target.
 
 **RS-FUND_BOUNTY-EVT-1** `BountyFunded { market_id, funder, amount, total }`.
 
 **RS-FUND_BOUNTY-ERR-1** `MarketCoreMarketNotFound(1044)` if market does not exist.
 **RS-FUND_BOUNTY-ERR-2** `BountyFundingClosed(46)` if `now >= close_time`.
 **RS-FUND_BOUNTY-ERR-3** `InvalidBounty(45)` if `amount <= 0`.
-**RS-FUND_BOUNTY-ERR-4** `BountyFunderMismatch(47)` if the bounty already has a different funder.
+**RS-FUND_BOUNTY-ERR-4** `BountyBelowMinimum(1057)` if a first contribution is below the minimum. `BountyFundersFull(1058)` if the funder cap is reached.
 
 ---
 
@@ -327,7 +327,7 @@ Returns an unpaid escrow to its funder once the market is final. This covers mar
 
 **RS-RECLAIM_BOUNTY-PRE-1** `P[Market(market_id)]` status is terminal (`Finalized`) else `BountyNotFinal(49)`.
 **RS-RECLAIM_BOUNTY-PRE-2** `P[Bounty(market_id)]` exists else `NoBounty(48)`.
-**RS-RECLAIM_BOUNTY-PRE-3** `P[Bounty(market_id)].funder == funder` else `BountyFunderMismatch(47)`.
+**RS-RECLAIM_BOUNTY-PRE-3** `P[BountyShare(market_id,funder)] > 0` (or legacy funder match) else `NoBounty(1048)`. If pool is `Paid`, share is removed and 0 is returned.
 
 **RS-RECLAIM_BOUNTY-POST-1** If `paid == false`: `P[Bounty(market_id)].paid` = `true` and `token.transfer(resolver, funder, amount)` executed. Returns `amount`.
 **RS-RECLAIM_BOUNTY-POST-2** If `paid == true`: no transfer, returns `0`.
@@ -336,7 +336,7 @@ Returns an unpaid escrow to its funder once the market is final. This covers mar
 
 **RS-RECLAIM_BOUNTY-ERR-1** `BountyNotFinal(49)` if the market is not final.
 **RS-RECLAIM_BOUNTY-ERR-2** `NoBounty(48)` if no escrow exists.
-**RS-RECLAIM_BOUNTY-ERR-3** `BountyFunderMismatch(47)` if the caller is not the funder.
+**RS-RECLAIM_BOUNTY-ERR-3** `NoBounty(1048)` if the caller has no reclaimable share.
 
 ---
 
@@ -374,7 +374,7 @@ Returns the current proposal state for a market (read-only snapshot).
 | 44 | `BountyTokenNotSet` | Bounty token not configured (`set_bounty_token`). |
 | 45 | `InvalidBounty` | Bounty amount is zero or negative, or the escrow would overflow. |
 | 46 | `BountyFundingClosed` | Bounty can't be funded at or after close_time. |
-| 47 | `BountyFunderMismatch` | A different address already funds this market's bounty. |
+| 47 | `BountyFunderMismatch` | Legacy: different funder on old single-funder escrow (not returned by `fund_bounty`). |\n| 1057 | `BountyBelowMinimum` | First bounty contribution is below the minimum. |\n| 1058 | `BountyFundersFull` | Bounty funder cap reached. |
 | 48 | `NoBounty` | No bounty was funded for this market. |
 | 49 | `BountyNotFinal` | Bounty reclaim attempted before the market is final. |
 

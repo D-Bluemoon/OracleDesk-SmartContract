@@ -163,7 +163,33 @@ export const Errors = {
   /**
    * The same trace was toggled again before `AVAIL_MIN_TOGGLE_SECS` elapsed (#325).
    */
-  3059: {message:"AvailabilityToggleTooSoon"}
+  3059: {message:"AvailabilityToggleTooSoon"},
+  /**
+   * The trace was published at or after its agent's revocation `effective_from`.
+   */
+  3061: {message:"TraceAgentRevoked"},
+  /**
+   * The trace's signing key was reported compromised at or before `published_at`.
+   */
+  3062: {message:"TraceKeyCompromised"},
+  /**
+   * The agent's missed reveals reached `missed_reveal_limit` (> 0): it may
+   * not open commits and its traces cannot back actions until forgiven.
+   */
+  3063: {message:"RevealPenaltyActive"},
+  /**
+   * The trace was revealed after its commit's deadline and can never back
+   * an action.
+   */
+  3064: {message:"TraceRevealedLate"},
+  /**
+   * `mark_reveal_missed` before the commit's `reveal_deadline` has passed.
+   */
+  3065: {message:"RevealWindowOpen"},
+  /**
+   * `mark_reveal_missed` on a commit whose missed deadline was already counted.
+   */
+  3066: {message:"AlreadyMarkedMissed"}
 }
 
 
@@ -228,6 +254,17 @@ total: u64;
 }
 
 
+/**
+ * #509: the retained window of a trace's admin flag history. Sequence
+ * numbers are absolute; `[oldest_seq, next_seq)` is what `trace_flags` can
+ * still return.
+ */
+export interface FlagWindow {
+  next_seq: u32;
+  oldest_seq: u32;
+}
+
+
 export interface TraceBatch {
   agent: string;
   leaf_count: u32;
@@ -247,6 +284,23 @@ export type AgentStatus = {tag: "Active", values: void} | {tag: "Retired", value
 export type TraceAction = {tag: "CreateMarket", values: void} | {tag: "ProposeMarket", values: void} | {tag: "Buy", values: void} | {tag: "Sell", values: void} | {tag: "Skip", values: void} | {tag: "Redeem", values: void} | {tag: "ClaimRemainder", values: void} | {tag: "Resolve", values: void} | {tag: "Other", values: readonly [string]};
 
 
+/**
+ * A pending trace commitment stored before the reveal.
+ */
+export interface TraceCommit {
+  action: TraceAction;
+  agent: string;
+  commitment: Buffer;
+  committed_at: u64;
+  market_id: u64;
+  reveal_deadline: u64;
+  /**
+ * True after `reveal_trace` succeeds; the record is kept for auditing.
+ */
+revealed: boolean;
+}
+
+
 
 /**
  * A proposed admin handover (#62). Absent when no transfer is pending.
@@ -257,6 +311,7 @@ export interface PendingAdmin {
 }
 
 export type TraceVerdict = {tag: "Valid", values: void} | {tag: "HashMismatch", values: void} | {tag: "Flagged", values: readonly [string]} | {tag: "AgentRevokedAfter", values: readonly [u64]} | {tag: "KeyCompromised", values: readonly [u64]} | {tag: "Late", values: void};
+
 
 
 
@@ -276,6 +331,7 @@ export interface TracePageEntry {
 
 
 
+
 /**
  * #299: Verdict for a trace's signature alone (independent of hash/flag/agent).
  */
@@ -287,6 +343,9 @@ export interface SigningKeyRecord {
   public_key: Buffer;
   retired_at: Option<u64>;
 }
+
+
+
 
 
 
@@ -324,6 +383,8 @@ export interface Client {
 
   /**
    * Construct and simulate a flag_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Admin moderation flag. Never fails on history size (#509): the admin
+   * history is a ring of `FLAG_HISTORY_SLOTS` entries.
    */
   flag_trace: ({trace_id, reason}: {trace_id: u64, reason: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
@@ -362,6 +423,10 @@ export interface Client {
 
   /**
    * Construct and simulate a trace_flags transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Pages the admin flag history (#509). `start` is an absolute sequence
+   * number; it is clamped up to `trace_flag_window().oldest_seq`, because
+   * older entries were overwritten in the `FLAG_HISTORY_SLOTS` ring, and
+   * up to `limit` retained entries from there are returned.
    */
   trace_flags: ({trace_id, start, limit}: {trace_id: u64, start: u32, limit: u32}, options?: MethodOptions) => Promise<AssembledTransaction<Result<Array<TraceFlag>>>>
 
@@ -375,6 +440,14 @@ export interface Client {
    * Current post-close grace window for Buy/Sell traces, in seconds.
    */
   action_grace: (options?: MethodOptions) => Promise<AssembledTransaction<u64>>
+
+  /**
+   * Construct and simulate a commit_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Stores a commitment for a future unchained trace. Returns the commit id.
+   * The agent must reveal within `reveal_deadline_secs` (capped to
+   * `DEFAULT_REVEAL_DEADLINE_SECS` when zero).
+   */
+  commit_trace: ({agent, market_id, action, commitment, reveal_deadline_secs}: {agent: string, market_id: u64, action: TraceAction, commitment: Buffer, reveal_deadline_secs: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
 
   /**
    * Construct and simulate a extend_agent transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -398,6 +471,20 @@ export interface Client {
   retire_agent: ({agent}: {agent: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
+   * Construct and simulate a reveal_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Reveals a previously committed unchained trace. Verifies the
+   * commitment and publishes the trace through the normal `write_trace`
+   * path. Refused with `ChainedAgentMustChain` for a chained commit or an
+   * agent that already keeps a chain (#506): use `reveal_chained_trace`.
+   * 
+   * A reveal after the deadline is still accepted, counted once as a
+   * missed reveal unless `mark_reveal_missed` already counted it, and the
+   * trace is marked `TraceRevealedLate` so it can never back an action
+   * (#505).
+   */
+  reveal_trace: ({agent, commit_id, trace_hash, salt, ipfs_cid}: {agent: string, commit_id: u64, trace_hash: Buffer, salt: Buffer, ipfs_cid: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
    * Construct and simulate a revoke_agent transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   revoke_agent: ({agent, effective_from, reason}: {agent: string, effective_from: u64, reason: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
@@ -417,6 +504,12 @@ export interface Client {
    * Marks a trace as having backed an action, exactly once (#50). Only an
    * allow-listed consumer contract can call it; the treasury passes its own
    * address, which satisfies `require_auth` as the direct invoker.
+   * 
+   * #504: the trace must still be valid evidence (`check_consumable`):
+   * not admin-flagged, its agent active and not revoked at or before
+   * publication, its signing key not compromised, and (#505) not revealed
+   * late nor from a penalised agent. Validity is checked before replay, so
+   * a flagged trace that was also consumed reports `TraceFlagged`.
    */
   consume_trace: ({consumer, trace_id}: {consumer: string, trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<Trace>>>
 
@@ -490,6 +583,9 @@ export interface Client {
 
   /**
    * Construct and simulate a get_trace_flag transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * The flag that currently applies (#509): an active admin flag, else an
+   * active availability flag, else the last (inactive) admin flag, else
+   * the last availability state.
    */
   get_trace_flag: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Option<TraceFlag>>>
 
@@ -545,6 +641,12 @@ export interface Client {
    * Pure read (#329): views never extend TTL.
    */
   get_signing_keys: ({agent}: {agent: string}, options?: MethodOptions) => Promise<AssembledTransaction<Array<Buffer>>>
+
+  /**
+   * Construct and simulate a get_trace_commit transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Returns a pending commitment record by its id.
+   */
+  get_trace_commit: ({commit_id}: {commit_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Option<TraceCommit>>>
 
   /**
    * Construct and simulate a get_trace_ledger transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -606,6 +708,12 @@ export interface Client {
   clear_unavailable: ({reporter, trace_id}: {reporter: string, trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
+   * Construct and simulate a is_commit_chained transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Whether a commit was made through `commit_chained_trace` (#506).
+   */
+  is_commit_chained: ({commit_id}: {commit_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<boolean>>
+
+  /**
    * Construct and simulate a key_affected_from transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * #299: Binary search for the first trace index whose `published_at >=
    * compromised_since`. Returns the index, or `total` if none qualify.
@@ -632,11 +740,27 @@ export interface Client {
   signature_verdict: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<SignatureVerdict>>>
 
   /**
+   * Construct and simulate a trace_flag_window transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Retained admin flag history window `[oldest_seq, next_seq)` (#509).
+   */
+  trace_flag_window: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<FlagWindow>>>
+
+  /**
    * Construct and simulate a verify_commitment transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Checks a commit-reveal commitment (#51):
    * `commitment == sha256("oracledesk.trace.commit.v1" || trace_hash || salt)`.
    */
   verify_commitment: ({trace_hash, salt, commitment}: {trace_hash: Buffer, salt: Buffer, commitment: Buffer}, options?: MethodOptions) => Promise<AssembledTransaction<boolean>>
+
+  /**
+   * Construct and simulate a mark_reveal_missed transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Records a missed reveal deadline without the agent's cooperation
+   * (#505). Permissionless: the inputs are on-chain facts and the caller
+   * pays the fee. Succeeds only for an unrevealed commit strictly after its
+   * `reveal_deadline`, at most once per commit. Returns the agent's new
+   * missed-reveal total.
+   */
+  mark_reveal_missed: ({commit_id}: {commit_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
 
   /**
    * Construct and simulate a market_trace_count transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -677,6 +801,12 @@ export interface Client {
   get_trace_signature: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Option<readonly [Buffer, Buffer]>>>
 
   /**
+   * Construct and simulate a missed_reveal_limit transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Missed reveals that trigger the penalty (default 3, 0 = off).
+   */
+  missed_reveal_limit: (options?: MethodOptions) => Promise<AssembledTransaction<u32>>
+
+  /**
    * Construct and simulate a publish_trace_batch transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Anchors a Merkle batch of N traces off-chain, storing only the 32-byte root
    * and manifest CID on-chain (#54).
@@ -700,9 +830,30 @@ export interface Client {
   agent_chain_trace_at: ({agent, seq}: {agent: string, seq: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
 
   /**
+   * Construct and simulate a commit_chained_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Stores a commitment for a future chained trace (#506). Same checks as
+   * `commit_trace`; the intent is recorded in `CommitChained(id)` (a side
+   * key, so the `TraceCommit` XDR is unchanged) and enforced at reveal:
+   * the commit can only be revealed through `reveal_chained_trace`.
+   */
+  commit_chained_trace: ({agent, market_id, action, commitment, reveal_deadline_secs}: {agent: string, market_id: u64, action: TraceAction, commitment: Buffer, reveal_deadline_secs: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
    * Construct and simulate a publish_trace_signed transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   publish_trace_signed: ({agent, market_id, action, trace_hash, ipfs_cid, signing_key, signature}: {agent: string, market_id: u64, action: TraceAction, trace_hash: Buffer, ipfs_cid: string, signing_key: Buffer, signature: Buffer}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
+   * Construct and simulate a reveal_chained_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Reveals a commit into the agent's hash chain (#506): the chain position
+   * is taken at reveal time, with the same head check, writes and
+   * `TraceChained` event as `publish_chained_trace`. A stale
+   * `expected_seq`/`prev_trace_hash` fails with `ChainHeadMismatch` before
+   * any write, so the commit stays unrevealed and retryable. Unchained
+   * commits may be revealed here too (an agent that started chaining after
+   * committing).
+   */
+  reveal_chained_trace: ({agent, commit_id, trace_hash, salt, ipfs_cid, expected_seq, prev_trace_hash}: {agent: string, commit_id: u64, trace_hash: Buffer, salt: Buffer, ipfs_cid: string, expected_seq: u64, prev_trace_hash: Buffer}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
 
   /**
    * Construct and simulate a availability_reporter transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -715,6 +866,12 @@ export interface Client {
   cancel_admin_transfer: (options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
+   * Construct and simulate a get_availability_flag transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Reporter-owned availability state of a trace, if any (#509).
+   */
+  get_availability_flag: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Option<TraceFlag>>>
+
+  /**
    * Construct and simulate a publish_chained_trace transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Publishes a trace that extends `agent`'s hash chain (#52). Fails with
    * `ChainHeadMismatch` unless `expected_seq == head.seq + 1` and
@@ -722,6 +879,19 @@ export interface Client {
    * a gap and a fork is impossible.
    */
   publish_chained_trace: ({agent, market_id, action, trace_hash, ipfs_cid, expected_seq, prev_trace_hash}: {agent: string, market_id: u64, action: TraceAction, trace_hash: Buffer, ipfs_cid: string, expected_seq: u64, prev_trace_hash: Buffer}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
+   * Construct and simulate a forgive_missed_reveals transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Lowers an agent's missed-reveal count (#505). Fails with
+   * `LimitExceeded` if `new_count` is above the current count. Admin only.
+   */
+  forgive_missed_reveals: ({agent, new_count}: {agent: string, new_count: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
+   * Construct and simulate a is_trace_revealed_late transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Whether a trace was revealed after its commit's deadline (#505).
+   */
+  is_trace_revealed_late: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<boolean>>
 
   /**
    * Construct and simulate a market_action_trace_at transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -741,11 +911,32 @@ export interface Client {
   verify_trace_signature: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<boolean>>>
 
   /**
+   * Construct and simulate a set_missed_reveal_limit transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Sets the missed-reveal penalty limit (#505); 0 disables the penalty.
+   * Lowering it immediately penalises agents already at or above the new
+   * limit; that is intended. Admin only.
+   */
+  set_missed_reveal_limit: ({limit}: {limit: u32}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
    * Construct and simulate a traces_by_market_action transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * A page of every trace for `(market_id, action)`, in publish order
    * (#57) — e.g. every `Buy` decision on market 7.
    */
   traces_by_market_action: ({market_id, action, start, limit}: {market_id: u64, action: TraceAction, start: u64, limit: u32}, options?: MethodOptions) => Promise<AssembledTransaction<Result<TracePage>>>
+
+  /**
+   * Construct and simulate a trace_availability_flags transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * The at most `AVAIL_HISTORY_SLOTS` retained availability toggles,
+   * oldest first (#509).
+   */
+  trace_availability_flags: ({trace_id}: {trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<Array<TraceFlag>>>>
+
+  /**
+   * Construct and simulate a agent_missed_reveal_count transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Number of traces an agent missed the reveal deadline for.
+   */
+  agent_missed_reveal_count: ({agent}: {agent: string}, options?: MethodOptions) => Promise<AssembledTransaction<u64>>
 
   /**
    * Construct and simulate a market_action_trace_count transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -790,7 +981,7 @@ export class Client extends ContractClient {
   }
   constructor(public readonly options: ContractClientOptions) {
     super(
-      new ContractSpec([ "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAAOwAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAC7kAAAAAAAAADFVuYXV0aG9yaXplZAAAC7oAAAAAAAAAFkFnZW50QWxyZWFkeVJlZ2lzdGVyZWQAAAAAC7sAAAAAAAAAEkFnZW50Tm90UmVnaXN0ZXJlZAAAAAALvAAAAAAAAAANVHJhY2VOb3RGb3VuZAAAAAAAC70AAAAAAAAAC0VtcHR5QWN0aW9uAAAAC74AAAAAAAAACEVtcHR5Q2lkAAALvwAAAE1gZXhwZWN0ZWRfc2VxYCAvIGBwcmV2X3RyYWNlX2hhc2hgIGRvbid0IGV4dGVuZCB0aGUgYWdlbnQncyBjaGFpbiBoZWFkICgjNTIpLgAAAAAAABFDaGFpbkhlYWRNaXNtYXRjaAAAAAAAC8AAAABJQWdlbnQgYWxyZWFkeSBoYXMgYSBjaGFpbiwgc28gdW5jaGFpbmVkIGBwdWJsaXNoX3RyYWNlYCBpcyByZWZ1c2VkICgjNTIpLgAAAAAAABVDaGFpbmVkQWdlbnRNdXN0Q2hhaW4AAAAAAAvBAAAAJVRyYWNlIGFscmVhZHkgYmFja2VkIGFuIGFjdGlvbiAoIzUwKS4AAAAAAAAUVHJhY2VBbHJlYWR5Q29uc3VtZWQAAAvCAAAARGBhY2NlcHRfYWRtaW5gL2BjYW5jZWxfYWRtaW5fdHJhbnNmZXJgIGNhbGxlZCB3aXRoIG5vdGhpbmcgcHJvcG9zZWQuAAAADk5vUGVuZGluZ0FkbWluAAAAAAvDAAAAQ0EgcHJvcG9zZWQgYWRtaW4gaGFuZG92ZXIgd2FzIG5vdCBhY2NlcHRlZCB3aXRoaW4gaXRzIGBleHBpcmVzX2F0YC4AAAAAE1BlbmRpbmdBZG1pbkV4cGlyZWQAAAALxAAAAAAAAAAXQ2Fubm90UmVhY3RpdmF0ZVJldm9rZWQAAAALxQAAAAAAAAAPRmxhZ0hpc3RvcnlGdWxsAAAAC8YAAAAAAAAAFEludmFsaWRFZmZlY3RpdmVUaW1lAAALxwAAAAAAAAANVW5rbm93bk1hcmtldAAAAAAAC8gAAAAAAAAADk1hcmtldFJlcXVpcmVkAAAAAAvJAAAAAAAAABdQcm9wb3NhbE11c3RVc2VOb01hcmtldAAAAAvKAAAAAAAAABJVc2VDYW5vbmljYWxBY3Rpb24AAAAAC8sAAAAAAAAADUJhdGNoTm90Rm91bmQAAAAAAAvMAAAAAAAAAAxJbnZhbGlkQmF0Y2gAAAvNAAAAAAAAAAxJbnZhbGlkUHJvb2YAAAvOAAAAAAAAAAtUb29NYW55S2V5cwAAAAvPAAAAAAAAAA9LZXlBbHJlYWR5Qm91bmQAAAAL0AAAAAAAAAAKSW52YWxpZEtleQAAAAAL0QAAAAAAAAAQSW52YWxpZFNpZ25hdHVyZQAAC9IAAAAAAAAADlRyYWNlTm90U2lnbmVkAAAAAAvTAAAAAAAAAA5BZ2VudE5vdEFjdGl2ZQAAAAAL1AAAAAAAAAANQWN0aW9uVG9vTG9uZwAAAAAAC9UAAAAAAAAACkNpZFRvb0xvbmcAAAAAC9YAAAAAAAAADFBhZ2VUb29MYXJnZQAAC9cAAAAAAAAADFRyYWNlRmxhZ2dlZAAAC9gAAAAAAAAAC1RyYWNlVG9vT2xkAAAAC9kAAAAAAAAAFFRyYWNlRGVjaXNpb25NaXNzaW5nAAAL2gAAAAAAAAASVHJhY2VBZ2VudE1pc21hdGNoAAAAAAvbAAAAAAAAAA1UcmFjZU1pc21hdGNoAAAAAAAL3AAAAAAAAAAOQWxyZWFkeVJldGlyZWQAAAAAC90AAAAAAAAACk5vdFJldGlyZWQAAAAAC94AAAAAAAAAElNpZ25pbmdLZXlOb3RGb3VuZAAAAAAL3wAAAAAAAAASVG9vTWFueVNpZ25pbmdLZXlzAAAAAAvgAAAAAAAAABZTaWduaW5nS2V5QWxyZWFkeUJvdW5kAAAAAAvhAAAASGBhdXRob3JpemVfY29uc3VtZXJgIGNhbGxlZCBhZnRlciBhZ2VudCBoYXMgcmVhY2hlZCBNQVhfQUdFTlRfQ09OU1VNRVJTLgAAABBUb29NYW55Q29uc3VtZXJzAAAL4gAAAEhgY29uc3VtZV90cmFjZWAgY2FsbGVkIGJ5IGEgY29uc3VtZXIgdGhlIHB1Ymxpc2hpbmcgYWdlbnQgbmV2ZXIgZ3JhbnRlZC4AAAAVQ29uc3VtZXJOb3RBdXRob3JpemVkAAAAAAAL4wAAAE5gY29uc3VtZV90cmFjZWAgY2FsbGVkIGJ5IGEgY29uc3VtZXIgb3RoZXIgdGhhbiB0aGUgb25lIHRoZSB0cmFjZSBpcyBib3VuZCB0by4AAAAAABNUcmFjZUJvdW5kRWxzZXdoZXJlAAAAC+QAAABoYHNldF9kZWZhdWx0X2NvbnN1bWVyYCBvciBgYmluZF90cmFjZV9jb25zdW1lcmAgY2FsbGVkIHdpdGggYSBjb25zdW1lciB0aGUKYWdlbnQgaGFzIG5vdCB5ZXQgYXV0aG9yaXNlZC4AAAAVQ29uc3VtZXJHcmFudFJlcXVpcmVkAAAAAAAL5QAAAENgYmluZF90cmFjZV9jb25zdW1lcmAgY2FsbGVkIG9uIGEgdHJhY2UgdGhhdCBhbHJlYWR5IGhhcyBhIGJpbmRpbmcuAAAAABFUcmFjZUFscmVhZHlCb3VuZAAAAAAAC+YAAAA+YGdyYW50X2NvbnN1bWVyX2xlZ2FjeWAgY2FsbGVkIGFmdGVyIHNjb3BpbmcgaGFzIGJlZW4gZW5hYmxlZC4AAAAAABVTY29waW5nQWxyZWFkeUVuYWJsZWQAAAAAAAvnAAAARCMyOTk6IEtleSBhbHJlYWR5IHJldm9rZWQgYW5kIGBjb21wcm9taXNlZF9zaW5jZWAgY2Fubm90IG1vdmUgbGF0ZXIuAAAADkFscmVhZHlSZXZva2VkAAAAAAvoAAAASiMzMjk6IGFuIGFyY2hpdmlzdCBjYWxsIGFza2VkIHRvIGV4dGVuZCBtb3JlIGVudHJpZXMgdGhhbiBvbmUgY2FsbCBhbGxvd3MuAAAAAAAOVG9vTWFueUVudHJpZXMAAAAAC+kAAABEQnV5L1NlbGwgb24gYSBtYXJrZXQgdGhhdCBpcyBub3Qgb3Blbiwgb3IgcGFzdCBgY2xvc2VfdGltZSArIGdyYWNlYC4AAAAMTWFya2V0Q2xvc2VkAAAL6gAAADVSZWRlZW0vQ2xhaW1SZW1haW5kZXIgb24gYSBtYXJrZXQgdGhhdCBpcyBzdGlsbCBvcGVuLgAAAAAAAA5NYXJrZXROb3RGaW5hbAAAAAAL6wAAAGlDcmVhdGVNYXJrZXQgYnkgYW4gYWdlbnQgdGhhdCBuZWl0aGVyIGNyZWF0ZWQgdGhlIG1hcmtldCBub3IgYWN0cwp0aHJvdWdoIGEgcmVnaXN0ZXJlZCBjb25zdW1lciB0aGF0IGRpZC4AAAAAAAAQTm90TWFya2V0Q3JlYXRvcgAAC+wAAAA8UmVzb2x2ZSBieSBhbiBhZ2VudCB3aXRoIG5vIHJvbGUgaW4gdGhlIG1hcmtldCdzIHJlc29sdXRpb24uAAAAE05vdFJlc29sdXRpb25TaWduZXIAAAAL7QAAADhSZXNvbHZlIChvciBDcmVhdGVNYXJrZXQgYWZ0ZXIgY2xvc2UpIGF0IHRoZSB3cm9uZyB0aW1lLgAAAA9NYXJrZXROb3RDbG9zZWQAAAAL7gAAADRgT3RoZXIoU3ltYm9sKWAgdGhhdCBpcyBub3Qgb24gdGhlIGFkbWluIGFsbG93LWxpc3QuAAAAElVua25vd25PdGhlckFjdGlvbgAAAAAL7wAAAD1UaGUgYE90aGVyYCBhbGxvdy1saXN0IGlzIGZ1bGwsIG9yIGEgZ3JhY2UgYWJvdmUgdGhlIG1heGltdW0uAAAAAAAADUxpbWl0RXhjZWVkZWQAAAAAAAvwAAAAP0NhbGxlciBpcyBub3QgYW4gYWRtaW4tcmVnaXN0ZXJlZCBhdmFpbGFiaWxpdHkgcmVwb3J0ZXIgKCMzMjUpLgAAAAAXTm90QXZhaWxhYmlsaXR5UmVwb3J0ZXIAAAAL8QAAAD1UaGUgdHJhY2UgaGFzIG5vIGFjdGl2ZSByZXBvcnRlci1vd25lZCBgdW5hdmFpbGAgZmxhZyAoIzMyNSkuAAAAAAAAE05vdEF2YWlsYWJpbGl0eUZsYWcAAAAL8gAAAE9UaGUgc2FtZSB0cmFjZSB3YXMgdG9nZ2xlZCBhZ2FpbiBiZWZvcmUgYEFWQUlMX01JTl9UT0dHTEVfU0VDU2AgZWxhcHNlZCAoIzMyNSkuAAAAABlBdmFpbGFiaWxpdHlUb2dnbGVUb29Tb29uAAAAAAAL8w==",
+      new ContractSpec([ "AAAABAAAAAAAAAAAAAAABUVycm9yAAAAAAAAQQAAAAAAAAAOTm90SW5pdGlhbGl6ZWQAAAAAC7kAAAAAAAAADFVuYXV0aG9yaXplZAAAC7oAAAAAAAAAFkFnZW50QWxyZWFkeVJlZ2lzdGVyZWQAAAAAC7sAAAAAAAAAEkFnZW50Tm90UmVnaXN0ZXJlZAAAAAALvAAAAAAAAAANVHJhY2VOb3RGb3VuZAAAAAAAC70AAAAAAAAAC0VtcHR5QWN0aW9uAAAAC74AAAAAAAAACEVtcHR5Q2lkAAALvwAAAE1gZXhwZWN0ZWRfc2VxYCAvIGBwcmV2X3RyYWNlX2hhc2hgIGRvbid0IGV4dGVuZCB0aGUgYWdlbnQncyBjaGFpbiBoZWFkICgjNTIpLgAAAAAAABFDaGFpbkhlYWRNaXNtYXRjaAAAAAAAC8AAAABJQWdlbnQgYWxyZWFkeSBoYXMgYSBjaGFpbiwgc28gdW5jaGFpbmVkIGBwdWJsaXNoX3RyYWNlYCBpcyByZWZ1c2VkICgjNTIpLgAAAAAAABVDaGFpbmVkQWdlbnRNdXN0Q2hhaW4AAAAAAAvBAAAAJVRyYWNlIGFscmVhZHkgYmFja2VkIGFuIGFjdGlvbiAoIzUwKS4AAAAAAAAUVHJhY2VBbHJlYWR5Q29uc3VtZWQAAAvCAAAARGBhY2NlcHRfYWRtaW5gL2BjYW5jZWxfYWRtaW5fdHJhbnNmZXJgIGNhbGxlZCB3aXRoIG5vdGhpbmcgcHJvcG9zZWQuAAAADk5vUGVuZGluZ0FkbWluAAAAAAvDAAAAQ0EgcHJvcG9zZWQgYWRtaW4gaGFuZG92ZXIgd2FzIG5vdCBhY2NlcHRlZCB3aXRoaW4gaXRzIGBleHBpcmVzX2F0YC4AAAAAE1BlbmRpbmdBZG1pbkV4cGlyZWQAAAALxAAAAAAAAAAXQ2Fubm90UmVhY3RpdmF0ZVJldm9rZWQAAAALxQAAAAAAAAAPRmxhZ0hpc3RvcnlGdWxsAAAAC8YAAAAAAAAAFEludmFsaWRFZmZlY3RpdmVUaW1lAAALxwAAAAAAAAANVW5rbm93bk1hcmtldAAAAAAAC8gAAAAAAAAADk1hcmtldFJlcXVpcmVkAAAAAAvJAAAAAAAAABdQcm9wb3NhbE11c3RVc2VOb01hcmtldAAAAAvKAAAAAAAAABJVc2VDYW5vbmljYWxBY3Rpb24AAAAAC8sAAAAAAAAADUJhdGNoTm90Rm91bmQAAAAAAAvMAAAAAAAAAAxJbnZhbGlkQmF0Y2gAAAvNAAAAAAAAAAxJbnZhbGlkUHJvb2YAAAvOAAAAAAAAAAtUb29NYW55S2V5cwAAAAvPAAAAAAAAAA9LZXlBbHJlYWR5Qm91bmQAAAAL0AAAAAAAAAAKSW52YWxpZEtleQAAAAAL0QAAAAAAAAAQSW52YWxpZFNpZ25hdHVyZQAAC9IAAAAAAAAADlRyYWNlTm90U2lnbmVkAAAAAAvTAAAAAAAAAA5BZ2VudE5vdEFjdGl2ZQAAAAAL1AAAAAAAAAANQWN0aW9uVG9vTG9uZwAAAAAAC9UAAAAAAAAACkNpZFRvb0xvbmcAAAAAC9YAAAAAAAAADFBhZ2VUb29MYXJnZQAAC9cAAAAAAAAADFRyYWNlRmxhZ2dlZAAAC9gAAAAAAAAAC1RyYWNlVG9vT2xkAAAAC9kAAAAAAAAAFFRyYWNlRGVjaXNpb25NaXNzaW5nAAAL2gAAAAAAAAASVHJhY2VBZ2VudE1pc21hdGNoAAAAAAvbAAAAAAAAAA1UcmFjZU1pc21hdGNoAAAAAAAL3AAAAAAAAAAOQWxyZWFkeVJldGlyZWQAAAAAC90AAAAAAAAACk5vdFJldGlyZWQAAAAAC94AAAAAAAAAElNpZ25pbmdLZXlOb3RGb3VuZAAAAAAL3wAAAAAAAAASVG9vTWFueVNpZ25pbmdLZXlzAAAAAAvgAAAAAAAAABZTaWduaW5nS2V5QWxyZWFkeUJvdW5kAAAAAAvhAAAASGBhdXRob3JpemVfY29uc3VtZXJgIGNhbGxlZCBhZnRlciBhZ2VudCBoYXMgcmVhY2hlZCBNQVhfQUdFTlRfQ09OU1VNRVJTLgAAABBUb29NYW55Q29uc3VtZXJzAAAL4gAAAEhgY29uc3VtZV90cmFjZWAgY2FsbGVkIGJ5IGEgY29uc3VtZXIgdGhlIHB1Ymxpc2hpbmcgYWdlbnQgbmV2ZXIgZ3JhbnRlZC4AAAAVQ29uc3VtZXJOb3RBdXRob3JpemVkAAAAAAAL4wAAAE5gY29uc3VtZV90cmFjZWAgY2FsbGVkIGJ5IGEgY29uc3VtZXIgb3RoZXIgdGhhbiB0aGUgb25lIHRoZSB0cmFjZSBpcyBib3VuZCB0by4AAAAAABNUcmFjZUJvdW5kRWxzZXdoZXJlAAAAC+QAAABoYHNldF9kZWZhdWx0X2NvbnN1bWVyYCBvciBgYmluZF90cmFjZV9jb25zdW1lcmAgY2FsbGVkIHdpdGggYSBjb25zdW1lciB0aGUKYWdlbnQgaGFzIG5vdCB5ZXQgYXV0aG9yaXNlZC4AAAAVQ29uc3VtZXJHcmFudFJlcXVpcmVkAAAAAAAL5QAAAENgYmluZF90cmFjZV9jb25zdW1lcmAgY2FsbGVkIG9uIGEgdHJhY2UgdGhhdCBhbHJlYWR5IGhhcyBhIGJpbmRpbmcuAAAAABFUcmFjZUFscmVhZHlCb3VuZAAAAAAAC+YAAAA+YGdyYW50X2NvbnN1bWVyX2xlZ2FjeWAgY2FsbGVkIGFmdGVyIHNjb3BpbmcgaGFzIGJlZW4gZW5hYmxlZC4AAAAAABVTY29waW5nQWxyZWFkeUVuYWJsZWQAAAAAAAvnAAAARCMyOTk6IEtleSBhbHJlYWR5IHJldm9rZWQgYW5kIGBjb21wcm9taXNlZF9zaW5jZWAgY2Fubm90IG1vdmUgbGF0ZXIuAAAADkFscmVhZHlSZXZva2VkAAAAAAvoAAAASiMzMjk6IGFuIGFyY2hpdmlzdCBjYWxsIGFza2VkIHRvIGV4dGVuZCBtb3JlIGVudHJpZXMgdGhhbiBvbmUgY2FsbCBhbGxvd3MuAAAAAAAOVG9vTWFueUVudHJpZXMAAAAAC+kAAABEQnV5L1NlbGwgb24gYSBtYXJrZXQgdGhhdCBpcyBub3Qgb3Blbiwgb3IgcGFzdCBgY2xvc2VfdGltZSArIGdyYWNlYC4AAAAMTWFya2V0Q2xvc2VkAAAL6gAAADVSZWRlZW0vQ2xhaW1SZW1haW5kZXIgb24gYSBtYXJrZXQgdGhhdCBpcyBzdGlsbCBvcGVuLgAAAAAAAA5NYXJrZXROb3RGaW5hbAAAAAAL6wAAAGlDcmVhdGVNYXJrZXQgYnkgYW4gYWdlbnQgdGhhdCBuZWl0aGVyIGNyZWF0ZWQgdGhlIG1hcmtldCBub3IgYWN0cwp0aHJvdWdoIGEgcmVnaXN0ZXJlZCBjb25zdW1lciB0aGF0IGRpZC4AAAAAAAAQTm90TWFya2V0Q3JlYXRvcgAAC+wAAAA8UmVzb2x2ZSBieSBhbiBhZ2VudCB3aXRoIG5vIHJvbGUgaW4gdGhlIG1hcmtldCdzIHJlc29sdXRpb24uAAAAE05vdFJlc29sdXRpb25TaWduZXIAAAAL7QAAADhSZXNvbHZlIChvciBDcmVhdGVNYXJrZXQgYWZ0ZXIgY2xvc2UpIGF0IHRoZSB3cm9uZyB0aW1lLgAAAA9NYXJrZXROb3RDbG9zZWQAAAAL7gAAADRgT3RoZXIoU3ltYm9sKWAgdGhhdCBpcyBub3Qgb24gdGhlIGFkbWluIGFsbG93LWxpc3QuAAAAElVua25vd25PdGhlckFjdGlvbgAAAAAL7wAAAD1UaGUgYE90aGVyYCBhbGxvdy1saXN0IGlzIGZ1bGwsIG9yIGEgZ3JhY2UgYWJvdmUgdGhlIG1heGltdW0uAAAAAAAADUxpbWl0RXhjZWVkZWQAAAAAAAvwAAAAP0NhbGxlciBpcyBub3QgYW4gYWRtaW4tcmVnaXN0ZXJlZCBhdmFpbGFiaWxpdHkgcmVwb3J0ZXIgKCMzMjUpLgAAAAAXTm90QXZhaWxhYmlsaXR5UmVwb3J0ZXIAAAAL8QAAAD1UaGUgdHJhY2UgaGFzIG5vIGFjdGl2ZSByZXBvcnRlci1vd25lZCBgdW5hdmFpbGAgZmxhZyAoIzMyNSkuAAAAAAAAE05vdEF2YWlsYWJpbGl0eUZsYWcAAAAL8gAAAE9UaGUgc2FtZSB0cmFjZSB3YXMgdG9nZ2xlZCBhZ2FpbiBiZWZvcmUgYEFWQUlMX01JTl9UT0dHTEVfU0VDU2AgZWxhcHNlZCAoIzMyNSkuAAAAABlBdmFpbGFiaWxpdHlUb2dnbGVUb29Tb29uAAAAAAAL8wAAAExUaGUgdHJhY2Ugd2FzIHB1Ymxpc2hlZCBhdCBvciBhZnRlciBpdHMgYWdlbnQncyByZXZvY2F0aW9uIGBlZmZlY3RpdmVfZnJvbWAuAAAAEVRyYWNlQWdlbnRSZXZva2VkAAAAAAAL9QAAAE1UaGUgdHJhY2UncyBzaWduaW5nIGtleSB3YXMgcmVwb3J0ZWQgY29tcHJvbWlzZWQgYXQgb3IgYmVmb3JlIGBwdWJsaXNoZWRfYXRgLgAAAAAAABNUcmFjZUtleUNvbXByb21pc2VkAAAAC/YAAACKVGhlIGFnZW50J3MgbWlzc2VkIHJldmVhbHMgcmVhY2hlZCBgbWlzc2VkX3JldmVhbF9saW1pdGAgKD4gMCk6IGl0IG1heQpub3Qgb3BlbiBjb21taXRzIGFuZCBpdHMgdHJhY2VzIGNhbm5vdCBiYWNrIGFjdGlvbnMgdW50aWwgZm9yZ2l2ZW4uAAAAAAATUmV2ZWFsUGVuYWx0eUFjdGl2ZQAAAAv3AAAAUFRoZSB0cmFjZSB3YXMgcmV2ZWFsZWQgYWZ0ZXIgaXRzIGNvbW1pdCdzIGRlYWRsaW5lIGFuZCBjYW4gbmV2ZXIgYmFjawphbiBhY3Rpb24uAAAAEVRyYWNlUmV2ZWFsZWRMYXRlAAAAAAAL+AAAAEZgbWFya19yZXZlYWxfbWlzc2VkYCBiZWZvcmUgdGhlIGNvbW1pdCdzIGByZXZlYWxfZGVhZGxpbmVgIGhhcyBwYXNzZWQuAAAAAAAQUmV2ZWFsV2luZG93T3BlbgAAC/kAAABLYG1hcmtfcmV2ZWFsX21pc3NlZGAgb24gYSBjb21taXQgd2hvc2UgbWlzc2VkIGRlYWRsaW5lIHdhcyBhbHJlYWR5IGNvdW50ZWQuAAAAABNBbHJlYWR5TWFya2VkTWlzc2VkAAAAC/o=",
         "AAAAAQAAAAAAAAAAAAAABVRyYWNlAAAAAAAABgAAAAAAAAAGYWN0aW9uAAAAAAfQAAAAC1RyYWNlQWN0aW9uAAAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAAhpcGZzX2NpZAAAABAAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAADHB1Ymxpc2hlZF9hdAAAAAYAAAAAAAAACnRyYWNlX2hhc2gAAAAAA+4AAAAg",
         "AAAAAgAAADJXaGljaCBzZWNvbmRhcnkgaW5kZXggYGV4dGVuZF9pbmRleGAgd2Fsa3MgKCMzMjkpLgAAAAAAAAAAAAhJbmRleEtleQAAAAMAAAABAAAAPGBNYXJrZXRUcmFjZShtYXJrZXRfaWQsIGkpYCAvIGBNYXJrZXRUcmFjZUNvdW50KG1hcmtldF9pZClgLgAAAAZNYXJrZXQAAAAAAAEAAAAGAAAAAQAAADRgQWdlbnRUcmFjZUF0KGFnZW50LCBpKWAgLyBgQWdlbnRUcmFjZUNvdW50KGFnZW50KWAuAAAABUFnZW50AAAAAAAAAQAAABMAAAABAAAAOGBNYXJrZXRBY3Rpb25UcmFjZUF0KG1hcmtldF9pZCwgYWN0aW9uLCBpKWAgLyBpdHMgY291bnQuAAAADE1hcmtldEFjdGlvbgAAAAIAAAAGAAAH0AAAAAtUcmFjZUFjdGlvbgA=",
         "AAAAAQAAAFtIZWFkIG9mIGFuIGFnZW50J3MgYXBwZW5kLW9ubHkgdHJhY2UgbG9nICgjNTIpLiBHZW5lc2lzIGlzIGBzZXEgPSAwYAp3aXRoIGFuIGFsbC16ZXJvIGhhc2guAAAAAAAAAAAJQ2hhaW5IZWFkAAAAAAAAAwAAAAAAAAAJaGVhZF9oYXNoAAAAAAAD7gAAACAAAAAAAAAADWhlYWRfdHJhY2VfaWQAAAAAAAPoAAAABgAAAAAAAAADc2VxAAAAAAY=",
@@ -798,10 +989,12 @@ export class Client extends ContractClient {
         "AAAAAgAAAElNYXJrZXQgcnVsZSBvZiBhbiBhbGxvdy1saXN0ZWQgYFRyYWNlQWN0aW9uOjpPdGhlcihTeW1ib2wpYCAoaXNzdWUgIzMyMikuAAAAAAAAAAAAAAlPdGhlclJ1bGUAAAAAAAADAAAAAAAAABVNdXN0IHVzZSBgTk9fTUFSS0VUYC4AAAAAAAAMTm9NYXJrZXRPbmx5AAAAAAAAACJNdXN0IHJlZmVyZW5jZSBhbiBleGlzdGluZyBtYXJrZXQuAAAAAAAKTWFya2V0T25seQAAAAAAAAAAAAdFaXRoZXIuAAAAAANBbnkA",
         "AAAAAQAAAAAAAAAAAAAACVRyYWNlRmxhZwAAAAAAAAMAAAAAAAAABmFjdGl2ZQAAAAAAAQAAAAAAAAAKZmxhZ2dlZF9hdAAAAAAABgAAAAAAAAAGcmVhc29uAAAAAAAR",
         "AAAAAQAAAJBBIHBhZ2Ugb2YgdHJhY2VzIHJldHVybmVkIGJ5IG9uZSBzaW11bGF0aW9uLCBwbHVzIHRoZSBjdXJzb3IgdG8gZmV0Y2ggdGhlCm5leHQgcGFnZSAoIzU3KS4gYG5leHQgPT0gdG90YWxgIG1lYW5zIHRoZSBjYWxsZXIgaGFzIHNlZW4gZXZlcnl0aGluZy4AAAAAAAAACVRyYWNlUGFnZQAAAAAAAAMAAAAAAAAAB2VudHJpZXMAAAAD6gAAB9AAAAAOVHJhY2VQYWdlRW50cnkAAAAAADZJbmRleCBvZiB0aGUgZmlyc3QgZW50cnkgdGhlICpuZXh0KiBwYWdlIHdvdWxkIHJldHVybi4AAAAAAARuZXh0AAAABgAAAClUb3RhbCBlbnRyaWVzIGluIHRoaXMgaW5kZXggYXQgcmVhZCB0aW1lLgAAAAAAAAV0b3RhbAAAAAAAAAY=",
+        "AAAAAQAAAJojNTA5OiB0aGUgcmV0YWluZWQgd2luZG93IG9mIGEgdHJhY2UncyBhZG1pbiBmbGFnIGhpc3RvcnkuIFNlcXVlbmNlCm51bWJlcnMgYXJlIGFic29sdXRlOyBgW29sZGVzdF9zZXEsIG5leHRfc2VxKWAgaXMgd2hhdCBgdHJhY2VfZmxhZ3NgIGNhbgpzdGlsbCByZXR1cm4uAAAAAAAAAAAACkZsYWdXaW5kb3cAAAAAAAIAAAAAAAAACG5leHRfc2VxAAAABAAAAAAAAAAKb2xkZXN0X3NlcQAAAAAABA==",
         "AAAAAQAAAAAAAAAAAAAAClRyYWNlQmF0Y2gAAAAAAAUAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAAKbGVhZl9jb3VudAAAAAAABAAAAAAAAAAMbWFuaWZlc3RfY2lkAAAAEAAAAAAAAAAMcHVibGlzaGVkX2F0AAAABgAAAAAAAAAEcm9vdAAAA+4AAAAg",
         "AAAAAQAAAAAAAAAAAAAAC0FnZW50UmVjb3JkAAAAAAIAAAAAAAAADXJlZ2lzdGVyZWRfYXQAAAAAAAAGAAAAAAAAAAZzdGF0dXMAAAAAB9AAAAALQWdlbnRTdGF0dXMA",
         "AAAAAgAAAAAAAAAAAAAAC0FnZW50U3RhdHVzAAAAAAMAAAAAAAAAAAAAAAZBY3RpdmUAAAAAAAEAAAAAAAAAB1JldGlyZWQAAAAAAQAAAAYAAAABAAAAAAAAAAdSZXZva2VkAAAAAAIAAAAGAAAAEQ==",
         "AAAAAgAAAAAAAAAAAAAAC1RyYWNlQWN0aW9uAAAAAAkAAAAAAAAAAAAAAAxDcmVhdGVNYXJrZXQAAAAAAAAAAAAAAA1Qcm9wb3NlTWFya2V0AAAAAAAAAAAAAAAAAAADQnV5AAAAAAAAAAAAAAAABFNlbGwAAAAAAAAAAAAAAARTa2lwAAAAAAAAAAAAAAAGUmVkZWVtAAAAAAAAAAAAAAAAAA5DbGFpbVJlbWFpbmRlcgAAAAAAAAAAAAAAAAAHUmVzb2x2ZQAAAAABAAAAAAAAAAVPdGhlcgAAAAAAAAEAAAAR",
+        "AAAAAQAAADRBIHBlbmRpbmcgdHJhY2UgY29tbWl0bWVudCBzdG9yZWQgYmVmb3JlIHRoZSByZXZlYWwuAAAAAAAAAAtUcmFjZUNvbW1pdAAAAAAHAAAAAAAAAAZhY3Rpb24AAAAAB9AAAAALVHJhY2VBY3Rpb24AAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACmNvbW1pdG1lbnQAAAAAA+4AAAAgAAAAAAAAAAxjb21taXR0ZWRfYXQAAAAGAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAAAAAA9yZXZlYWxfZGVhZGxpbmUAAAAABgAAAERUcnVlIGFmdGVyIGByZXZlYWxfdHJhY2VgIHN1Y2NlZWRzOyB0aGUgcmVjb3JkIGlzIGtlcHQgZm9yIGF1ZGl0aW5nLgAAAAhyZXZlYWxlZAAAAAE=",
         "AAAABQAAAAAAAAAAAAAAC1RyYWNlU2lnbmVkAAAAAAEAAAAMdHJhY2Vfc2lnbmVkAAAAAwAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAAAAAAAALc2lnbmluZ19rZXkAAAAD7gAAACAAAAABAAAAAg==",
         "AAAAAQAAAERBIHByb3Bvc2VkIGFkbWluIGhhbmRvdmVyICgjNjIpLiBBYnNlbnQgd2hlbiBubyB0cmFuc2ZlciBpcyBwZW5kaW5nLgAAAAAAAAAMUGVuZGluZ0FkbWluAAAAAgAAAAAAAAAHYWRkcmVzcwAAAAATAAAAAAAAAApleHBpcmVzX2F0AAAAAAAG",
         "AAAAAgAAAAAAAAAAAAAADFRyYWNlVmVyZGljdAAAAAYAAAAAAAAAAAAAAAVWYWxpZAAAAAAAAAAAAAAAAAAADEhhc2hNaXNtYXRjaAAAAAEAAAAAAAAAB0ZsYWdnZWQAAAAAAQAAABEAAAABAAAAAAAAABFBZ2VudFJldm9rZWRBZnRlcgAAAAAAAAEAAAAGAAAAAQAAAGsjMjk5OiBUaGUgc2lnbmluZyBrZXkgd2FzIHJldHJvYWN0aXZlbHkgcmV2b2tlZDsgdHJhY2VzIHNpZ25lZCBhdCBvcgphZnRlciBgY29tcHJvbWlzZWRfc2luY2VgIGFyZSB0YWludGVkLgAAAAAOS2V5Q29tcHJvbWlzZWQAAAAAAAEAAAAGAAAAAAAAALEjMzIyOiBhIEJ1eS9TZWxsIHRyYWNlIHB1Ymxpc2hlZCBhZnRlciB0aGUgbWFya2V0J3MgYGNsb3NlX3RpbWVgLAppbnNpZGUgdGhlIGdyYWNlIHdpbmRvdy4gT25seSByZXBvcnRlZCB3aGVuIHRoZSBoYXNoIG1hdGNoZXMgYW5kIG5vCmZsYWcsIHJldm9jYXRpb24gb3Iga2V5IGNvbXByb21pc2UgYXBwbGllcy4AAAAAAAAETGF0ZQ==",
@@ -810,8 +1003,10 @@ export class Client extends ContractClient {
         "AAAABQAAAAAAAAAAAAAADFRyYWNlQ2hhaW5lZAAAAAEAAAANdHJhY2VfY2hhaW5lZAAAAAAAAAUAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAAAAAAAA3NlcQAAAAAGAAAAAQAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAAAAAAAPcHJldl90cmFjZV9oYXNoAAAAA+4AAAAgAAAAAAAAAAAAAAAKdHJhY2VfaGFzaAAAAAAD7gAAACAAAAAAAAAAAg==",
         "AAAABQAAAAAAAAAAAAAADFRyYWNlRmxhZ2dlZAAAAAEAAAANdHJhY2VfZmxhZ2dlZAAAAAAAAAIAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAAAAAAABnJlYXNvbgAAAAAAEQAAAAAAAAAC",
         "AAAABQAAAAAAAAAAAAAADVRyYWNlQ29uc3VtZWQAAAAAAAABAAAADnRyYWNlX2NvbnN1bWVkAAAAAAACAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAAAAAAAAhjb25zdW1lcgAAABMAAAAAAAAAAg==",
+        "AAAABQAAAAAAAAAAAAAADVRyYWNlUmV2ZWFsZWQAAAAAAAABAAAADnRyYWNlX3JldmVhbGVkAAAAAAADAAAAAAAAAAljb21taXRfaWQAAAAAAAAGAAAAAQAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAAI=",
         "AAAAAQAAADBPbmUgYCh0cmFjZV9pZCwgVHJhY2UpYCBwYWlyIGluIGEgW2BUcmFjZVBhZ2VgXS4AAAAAAAAADlRyYWNlUGFnZUVudHJ5AAAAAAACAAAAAAAAAAV0cmFjZQAAAAAAB9AAAAAFVHJhY2UAAAAAAAAAAAAACHRyYWNlX2lkAAAABg==",
         "AAAABQAAAAAAAAAAAAAADkJhdGNoUHVibGlzaGVkAAAAAAABAAAAD2JhdGNoX3B1Ymxpc2hlZAAAAAAGAAAAAAAAAAhiYXRjaF9pZAAAAAYAAAABAAAAAAAAAAVhZ2VudAAAAAAAABMAAAABAAAAAAAAAARyb290AAAD7gAAACAAAAAAAAAAAAAAAApsZWFmX2NvdW50AAAAAAAEAAAAAAAAAAAAAAAMbWFuaWZlc3RfY2lkAAAAEAAAAAAAAAAAAAAADHB1Ymxpc2hlZF9hdAAAAAYAAAAAAAAAAg==",
+        "AAAABQAAAAAAAAAAAAAADlRyYWNlQ29tbWl0dGVkAAAAAAABAAAAD3RyYWNlX2NvbW1pdHRlZAAAAAAFAAAAAAAAAAljb21taXRfaWQAAAAAAAAGAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAAAAAAAAAAACmNvbW1pdG1lbnQAAAAAA+4AAAAgAAAAAAAAAAAAAAAPcmV2ZWFsX2RlYWRsaW5lAAAAAAYAAAAAAAAAAg==",
         "AAAABQAAAAAAAAAAAAAADlRyYWNlUHVibGlzaGVkAAAAAAABAAAAD3RyYWNlX3B1Ymxpc2hlZAAAAAAHAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAAAAAAAAGYWN0aW9uAAAAAAfQAAAAC1RyYWNlQWN0aW9uAAAAAAAAAAAAAAAACnRyYWNlX2hhc2gAAAAAA+4AAAAgAAAAAAAAAAAAAAAIaXBmc19jaWQAAAAQAAAAAAAAAAAAAAAMcHVibGlzaGVkX2F0AAAABgAAAAAAAAAC",
         "AAAABQAAAAAAAAAAAAAADlRyYWNlVW5mbGFnZ2VkAAAAAAABAAAAD3RyYWNlX3VuZmxhZ2dlZAAAAAACAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAAAAAAAAZyZWFzb24AAAAAABEAAAAAAAAAAg==",
         "AAAAAAAAAAAAAAAFYWRtaW4AAAAAAAAAAAAAAQAAA+kAAAATAAAAAw==",
@@ -825,29 +1020,34 @@ export class Client extends ContractClient {
         "AAAAAAAAAAAAAAAJZ2V0X2FnZW50AAAAAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAA+gAAAfQAAAAC0FnZW50UmVjb3JkAA==",
         "AAAAAAAAAAAAAAAJZ2V0X2JhdGNoAAAAAAAAAQAAAAAAAAAIYmF0Y2hfaWQAAAAGAAAAAQAAA+kAAAfQAAAAClRyYWNlQmF0Y2gAAAAAAAM=",
         "AAAAAAAAAK1QdXJlIHJlYWQgKCMzMjkpOiB2aWV3cyBuZXZlciBleHRlbmQgVFRMLCBzbyBzaW11bGF0aW9ucyBoYXZlIGEKcmVhZC1vbmx5IGZvb3RwcmludC4gUmV0ZW50aW9uIGNvbWVzIGZyb20gd3JpdGUtdGltZSB0YXJnZXRzIGFuZCB0aGUKYXJjaGl2aXN0IGVudHJ5cG9pbnRzIChgZXh0ZW5kX3RyYWNlc2ApLgAAAAAAAAlnZXRfdHJhY2UAAAAAAAABAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAD6QAAB9AAAAAFVHJhY2UAAAAAAAAD",
-        "AAAAAAAAAAAAAAAKZmxhZ190cmFjZQAAAAAAAgAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAAZyZWFzb24AAAAAABEAAAABAAAD6QAAAAIAAAAD",
+        "AAAAAAAAAHdBZG1pbiBtb2RlcmF0aW9uIGZsYWcuIE5ldmVyIGZhaWxzIG9uIGhpc3Rvcnkgc2l6ZSAoIzUwOSk6IHRoZSBhZG1pbgpoaXN0b3J5IGlzIGEgcmluZyBvZiBgRkxBR19ISVNUT1JZX1NMT1RTYCBlbnRyaWVzLgAAAAAKZmxhZ190cmFjZQAAAAAAAgAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAAZyZWFzb24AAAAAABEAAAABAAAD6QAAAAIAAAAD",
         "AAAAAAAAAC8jMjk5OiBQYWdlZCBsaXN0IG9mIHRyYWNlIGlkcyBhIGtleSBoYXMgc2lnbmVkLgAAAAAKa2V5X3RyYWNlcwAAAAAAAwAAAAAAAAAKcHVibGljX2tleQAAAAAD7gAAACAAAAAAAAAABXN0YXJ0AAAAAAAABgAAAAAAAAAFbGltaXQAAAAAAAAEAAAAAQAAA+kAAAPqAAAABgAAAAM=",
         "AAAABQAAAAAAAAAAAAAAFEFnZW50U2lnbmluZ0tleUFkZGVkAAAAAQAAABdhZ2VudF9zaWduaW5nX2tleV9hZGRlZAAAAAACAAAAAAAAAAVhZ2VudAAAAAAAABMAAAABAAAAAAAAAApwdWJsaWNfa2V5AAAAAAPuAAAAIAAAAAEAAAAC",
         "AAAABQAAAAAAAAAAAAAAFENvbnN1bWVyVW5yZWdpc3RlcmVkAAAAAQAAABVjb25zdW1lcl91bnJlZ2lzdGVyZWQAAAAAAAABAAAAAAAAAAhjb25zdW1lcgAAABMAAAABAAAAAg==",
+        "AAAABQAAAEIjNTA1OiB0aGUgYWRtaW4gY2hhbmdlZCB0aGUgbWlzc2VkLXJldmVhbCBwZW5hbHR5IGxpbWl0ICgwID0gb2ZmKS4AAAAAAAAAAAAUTWlzc2VkUmV2ZWFsTGltaXRTZXQAAAABAAAAF21pc3NlZF9yZXZlYWxfbGltaXRfc2V0AAAAAAIAAAAAAAAABGZyb20AAAAEAAAAAAAAAAAAAAACdG8AAAAAAAQAAAAAAAAAAg==",
+        "AAAABQAAAAAAAAAAAAAAFFJldmVhbERlYWRsaW5lTWlzc2VkAAAAAQAAABZyZXZlYWxfZGVhZGxpbmVfbWlzc2VkAAAAAAADAAAAAAAAAAljb21taXRfaWQAAAAAAAAGAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAAAAAAAAMbWlzc2VkX3RvdGFsAAAABgAAAAAAAAAC",
         "AAAAAAAAAAAAAAALYmF0Y2hfY291bnQAAAAAAAAAAAEAAAAG",
         "AAAAAAAAAAAAAAALaXNfY29uc3VtZWQAAAAAAQAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAAAE=",
         "AAAAAAAAAAAAAAALaXNfY29uc3VtZXIAAAAAAQAAAAAAAAAIY29uc3VtZXIAAAATAAAAAQAAAAE=",
         "AAAAAAAAAAAAAAALcmV0aXJlX3NlbGYAAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAAIhSZWFkcyB0aGUgaW5zdGFuY2UncyBgTmV4dElkYC4gUHVyZSByZWFkICgjMzI5KTogdGhlIGluc3RhbmNlIGlzIGtlcHQKYWxpdmUgYnkgbXV0YXRpbmcgZW50cnlwb2ludHMgKGFuZCBgZXh0ZW5kX3RyYWNlc2ApLCBub3QgYnkgdmlld3MuAAAAC3RyYWNlX2NvdW50AAAAAAAAAAABAAAABg==",
-        "AAAAAAAAAAAAAAALdHJhY2VfZmxhZ3MAAAAAAwAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAAVzdGFydAAAAAAAAAQAAAAAAAAABWxpbWl0AAAAAAAABAAAAAEAAAPpAAAD6gAAB9AAAAAJVHJhY2VGbGFnAAAAAAAAAw==",
+        "AAAAAAAAAQdQYWdlcyB0aGUgYWRtaW4gZmxhZyBoaXN0b3J5ICgjNTA5KS4gYHN0YXJ0YCBpcyBhbiBhYnNvbHV0ZSBzZXF1ZW5jZQpudW1iZXI7IGl0IGlzIGNsYW1wZWQgdXAgdG8gYHRyYWNlX2ZsYWdfd2luZG93KCkub2xkZXN0X3NlcWAsIGJlY2F1c2UKb2xkZXIgZW50cmllcyB3ZXJlIG92ZXJ3cml0dGVuIGluIHRoZSBgRkxBR19ISVNUT1JZX1NMT1RTYCByaW5nLCBhbmQKdXAgdG8gYGxpbWl0YCByZXRhaW5lZCBlbnRyaWVzIGZyb20gdGhlcmUgYXJlIHJldHVybmVkLgAAAAALdHJhY2VfZmxhZ3MAAAAAAwAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAAVzdGFydAAAAAAAAAQAAAAAAAAABWxpbWl0AAAAAAAABAAAAAEAAAPpAAAD6gAAB9AAAAAJVHJhY2VGbGFnAAAAAAAAAw==",
         "AAAABQAAAAAAAAAAAAAAFUFkbWluVHJhbnNmZXJQcm9wb3NlZAAAAAAAAAEAAAAXYWRtaW5fdHJhbnNmZXJfcHJvcG9zZWQAAAAAAQAAAAAAAAAJbmV3X2FkbWluAAAAAAAAEwAAAAAAAAAC",
+        "AAAABQAAADcjNTA1OiB0aGUgYWRtaW4gbG93ZXJlZCBhbiBhZ2VudCdzIG1pc3NlZC1yZXZlYWwgY291bnQuAAAAAAAAAAAVTWlzc2VkUmV2ZWFsc0ZvcmdpdmVuAAAAAAAAAQAAABdtaXNzZWRfcmV2ZWFsc19mb3JnaXZlbgAAAAADAAAAAAAAAAVhZ2VudAAAAAAAABMAAAABAAAAAAAAAARmcm9tAAAABgAAAAAAAAAAAAAAAnRvAAAAAAAGAAAAAAAAAAI=",
         "AAAAAAAAAAAAAAAMYWNjZXB0X2FkbWluAAAAAAAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAEBDdXJyZW50IHBvc3QtY2xvc2UgZ3JhY2Ugd2luZG93IGZvciBCdXkvU2VsbCB0cmFjZXMsIGluIHNlY29uZHMuAAAADGFjdGlvbl9ncmFjZQAAAAAAAAABAAAABg==",
+        "AAAAAAAAALJTdG9yZXMgYSBjb21taXRtZW50IGZvciBhIGZ1dHVyZSB1bmNoYWluZWQgdHJhY2UuIFJldHVybnMgdGhlIGNvbW1pdCBpZC4KVGhlIGFnZW50IG11c3QgcmV2ZWFsIHdpdGhpbiBgcmV2ZWFsX2RlYWRsaW5lX3NlY3NgIChjYXBwZWQgdG8KYERFRkFVTFRfUkVWRUFMX0RFQURMSU5FX1NFQ1NgIHdoZW4gemVybykuAAAAAAAMY29tbWl0X3RyYWNlAAAABQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAAAAAAZhY3Rpb24AAAAAB9AAAAALVHJhY2VBY3Rpb24AAAAAAAAAAApjb21taXRtZW50AAAAAAPuAAAAIAAAAAAAAAAUcmV2ZWFsX2RlYWRsaW5lX3NlY3MAAAAGAAAAAQAAA+kAAAAGAAAAAw==",
         "AAAAAAAAAMJFeHRlbmRzIGFuIGFnZW50J3MgYElkZW50aXR5YCBlbnRyaWVzIChyZWdpc3RyYXRpb24sIGNoYWluIGhlYWQsCnNpZ25pbmcga2V5cyBhbmQgdXAgdG8gYHJldGVudGlvbjo6TUFYX0VYVEVORF9LRVlfSElTVE9SWWAgaGlzdG9yeQpyZWNvcmRzKSB0byB0aGUgbG9uZy1saXZlZCB0YXJnZXQuIEEgbm8tb3AgZm9yIHVua25vd24gYWdlbnRzLgAAAAAADGV4dGVuZF9hZ2VudAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAL9FeHRlbmRzIGluZGV4IGVudHJpZXMgYFtmcm9tLCB0bylgIChjbGFtcGVkIHRvIHRoZSBpbmRleCBsZW5ndGgpIGFuZAp0aGUgaW5kZXgncyBjb3VudCB0byBhdCBsZWFzdCB0aGUgdGFyZ2V0IG9mIGVhY2ggcmVmZXJlbmNlZCB0cmFjZS4KQXQgbW9zdCBgcmV0ZW50aW9uOjpNQVhfRVhURU5EX0lOREVYYCBlbnRyaWVzIHBlciBjYWxsLgAAAAAMZXh0ZW5kX2luZGV4AAAAAwAAAAAAAAADa2V5AAAAB9AAAAAISW5kZXhLZXkAAAAAAAAABGZyb20AAAAGAAAAAAAAAAJ0bwAAAAAABgAAAAEAAAPpAAAABAAAAAM=",
         "AAAAAAAAAAAAAAAMcmV0aXJlX2FnZW50AAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAA+kAAAACAAAAAw==",
+        "AAAAAAAAAd5SZXZlYWxzIGEgcHJldmlvdXNseSBjb21taXR0ZWQgdW5jaGFpbmVkIHRyYWNlLiBWZXJpZmllcyB0aGUKY29tbWl0bWVudCBhbmQgcHVibGlzaGVzIHRoZSB0cmFjZSB0aHJvdWdoIHRoZSBub3JtYWwgYHdyaXRlX3RyYWNlYApwYXRoLiBSZWZ1c2VkIHdpdGggYENoYWluZWRBZ2VudE11c3RDaGFpbmAgZm9yIGEgY2hhaW5lZCBjb21taXQgb3IgYW4KYWdlbnQgdGhhdCBhbHJlYWR5IGtlZXBzIGEgY2hhaW4gKCM1MDYpOiB1c2UgYHJldmVhbF9jaGFpbmVkX3RyYWNlYC4KCkEgcmV2ZWFsIGFmdGVyIHRoZSBkZWFkbGluZSBpcyBzdGlsbCBhY2NlcHRlZCwgY291bnRlZCBvbmNlIGFzIGEKbWlzc2VkIHJldmVhbCB1bmxlc3MgYG1hcmtfcmV2ZWFsX21pc3NlZGAgYWxyZWFkeSBjb3VudGVkIGl0LCBhbmQgdGhlCnRyYWNlIGlzIG1hcmtlZCBgVHJhY2VSZXZlYWxlZExhdGVgIHNvIGl0IGNhbiBuZXZlciBiYWNrIGFuIGFjdGlvbgooIzUwNSkuAAAAAAAMcmV2ZWFsX3RyYWNlAAAABQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAAljb21taXRfaWQAAAAAAAAGAAAAAAAAAAp0cmFjZV9oYXNoAAAAAAPuAAAAIAAAAAAAAAAEc2FsdAAAA+4AAAAgAAAAAAAAAAhpcGZzX2NpZAAAABAAAAABAAAD6QAAAAYAAAAD",
         "AAAAAAAAAAAAAAAMcmV2b2tlX2FnZW50AAAAAwAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAA5lZmZlY3RpdmVfZnJvbQAAAAAABgAAAAAAAAAGcmVhc29uAAAAAAARAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAAAAAAAAMdW5mbGFnX3RyYWNlAAAAAgAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAAZyZWFzb24AAAAAABEAAAABAAAD6QAAAAIAAAAD",
         "AAAAAAAAAAAAAAAMdmVyaWZ5X3RyYWNlAAAAAgAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAAAAAA1yZWNlaXZlZF9oYXNoAAAAAAAD7gAAACAAAAABAAAD6QAAAAEAAAAD",
         "AAAABQAAAAAAAAAAAAAAFkFkbWluVHJhbnNmZXJDYW5jZWxsZWQAAAAAAAEAAAAYYWRtaW5fdHJhbnNmZXJfY2FuY2VsbGVkAAAAAAAAAAI=",
         "AAAABQAAAAAAAAAAAAAAFkFnZW50U2lnbmluZ0tleVJldGlyZWQAAAAAAAEAAAAZYWdlbnRfc2lnbmluZ19rZXlfcmV0aXJlZAAAAAAAAAIAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAAAAAAACnB1YmxpY19rZXkAAAAAA+4AAAAgAAAAAQAAAAI=",
         "AAAAAAAAAAAAAAANX19jb25zdHJ1Y3RvcgAAAAAAAAIAAAAAAAAABWFkbWluAAAAAAAAEwAAAAAAAAALbWFya2V0X2NvcmUAAAAAEwAAAAA=",
-        "AAAAAAAAAMxNYXJrcyBhIHRyYWNlIGFzIGhhdmluZyBiYWNrZWQgYW4gYWN0aW9uLCBleGFjdGx5IG9uY2UgKCM1MCkuIE9ubHkgYW4KYWxsb3ctbGlzdGVkIGNvbnN1bWVyIGNvbnRyYWN0IGNhbiBjYWxsIGl0OyB0aGUgdHJlYXN1cnkgcGFzc2VzIGl0cyBvd24KYWRkcmVzcywgd2hpY2ggc2F0aXNmaWVzIGByZXF1aXJlX2F1dGhgIGFzIHRoZSBkaXJlY3QgaW52b2tlci4AAAANY29uc3VtZV90cmFjZQAAAAAAAAIAAAAAAAAACGNvbnN1bWVyAAAAEwAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAA+kAAAfQAAAABVRyYWNlAAAAAAAAAw==",
+        "AAAAAAAAAh1NYXJrcyBhIHRyYWNlIGFzIGhhdmluZyBiYWNrZWQgYW4gYWN0aW9uLCBleGFjdGx5IG9uY2UgKCM1MCkuIE9ubHkgYW4KYWxsb3ctbGlzdGVkIGNvbnN1bWVyIGNvbnRyYWN0IGNhbiBjYWxsIGl0OyB0aGUgdHJlYXN1cnkgcGFzc2VzIGl0cyBvd24KYWRkcmVzcywgd2hpY2ggc2F0aXNmaWVzIGByZXF1aXJlX2F1dGhgIGFzIHRoZSBkaXJlY3QgaW52b2tlci4KCiM1MDQ6IHRoZSB0cmFjZSBtdXN0IHN0aWxsIGJlIHZhbGlkIGV2aWRlbmNlIChgY2hlY2tfY29uc3VtYWJsZWApOgpub3QgYWRtaW4tZmxhZ2dlZCwgaXRzIGFnZW50IGFjdGl2ZSBhbmQgbm90IHJldm9rZWQgYXQgb3IgYmVmb3JlCnB1YmxpY2F0aW9uLCBpdHMgc2lnbmluZyBrZXkgbm90IGNvbXByb21pc2VkLCBhbmQgKCM1MDUpIG5vdCByZXZlYWxlZApsYXRlIG5vciBmcm9tIGEgcGVuYWxpc2VkIGFnZW50LiBWYWxpZGl0eSBpcyBjaGVja2VkIGJlZm9yZSByZXBsYXksIHNvCmEgZmxhZ2dlZCB0cmFjZSB0aGF0IHdhcyBhbHNvIGNvbnN1bWVkIHJlcG9ydHMgYFRyYWNlRmxhZ2dlZGAuAAAAAAAADWNvbnN1bWVfdHJhY2UAAAAAAAACAAAAAAAAAAhjb25zdW1lcgAAABMAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPpAAAH0AAAAAVUcmFjZQAAAAAAAAM=",
         "AAAAAAAAARFFeHRlbmRzIGV2ZXJ5IGtleSBvZiBlYWNoIHRyYWNlICh0aGUgdHJhY2UgcGx1cyBpdHMgc2lkZSBrZXlzKSB0byBpdHMKcmV0ZW50aW9uIHRhcmdldC4gQXQgbW9zdCBgcmV0ZW50aW9uOjpNQVhfRVhURU5EX1RSQUNFU2AgaWRzOyB1bmtub3duCmlkcyBhcmUgc2tpcHBlZC4gUmV0dXJucyB0aGUgbnVtYmVyIG9mIGVudHJpZXMgZXh0ZW5kZWQuIEFsc28gYnVtcHMKdGhlIGluc3RhbmNlLCBzbyBhcmNoaXZpc3QgdHJhZmZpYyBhbG9uZSBrZWVwcyB0aGUgY29udHJhY3QgbGl2ZS4AAAAAAAANZXh0ZW5kX3RyYWNlcwAAAAAAAAEAAAAAAAAAA2lkcwAAAAPqAAAABgAAAAEAAAPpAAAABAAAAAM=",
         "AAAAAAAAAAAAAAANZ2V0X2tleV9hZ2VudAAAAAAAAAEAAAAAAAAACnB1YmxpY19rZXkAAAAAA+4AAAAgAAAAAQAAA+gAAAAT",
         "AAAAAAAAAIpSZWFkLW9ubHkgdmlldzogbm8gVFRMIHdyaXRlcywgc28gYW4gaW5kZXhlcidzIHNpbXVsYXRpb24gc3RheXMgY2hlYXAuClRoZSBgQWdlbnRgIGVudHJ5IGlzIHJlZnJlc2hlZCBieSBgcmVnaXN0ZXJfYWdlbnRgL2BwdWJsaXNoX3RyYWNlYC4AAAAAAA1pc19yZWdpc3RlcmVkAAAAAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAAAE=",
@@ -860,7 +1060,7 @@ export class Client extends ContractClient {
         "AAAABQAAAEMjMzI1OiBhZG1pbi1tYW5hZ2VkIGFsbG93LWxpc3Qgb2YgZGVsZWdhdGVkIGF2YWlsYWJpbGl0eSByZXBvcnRlcnMuAAAAAAAAAAAXQXZhaWxhYmlsaXR5UmVwb3J0ZXJTZXQAAAAAAQAAABlhdmFpbGFiaWxpdHlfcmVwb3J0ZXJfc2V0AAAAAAAAAgAAAAAAAAAIcmVwb3J0ZXIAAAATAAAAAQAAAAAAAAAHZW5hYmxlZAAAAAABAAAAAAAAAAI=",
         "AAAAAAAAAAAAAAAOYWdlbnRfYmF0Y2hfYXQAAAAAAAIAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAAFaW5kZXgAAAAAAAAGAAAAAQAAA+kAAAAGAAAAAw==",
         "AAAAAAAAAENUaGUgYGluZGV4YC10aCAoMC1iYXNlZCwgcHVibGlzaCBvcmRlcikgdHJhY2UgaWQgZm9yIGBhZ2VudGAgKCM1NykuAAAAAA5hZ2VudF90cmFjZV9hdAAAAAAAAgAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAAVpbmRleAAAAAAAAAYAAAABAAAD6QAAAAYAAAAD",
-        "AAAAAAAAAAAAAAAOZ2V0X3RyYWNlX2ZsYWcAAAAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPoAAAH0AAAAAlUcmFjZUZsYWcAAAA=",
+        "AAAAAAAAAKZUaGUgZmxhZyB0aGF0IGN1cnJlbnRseSBhcHBsaWVzICgjNTA5KTogYW4gYWN0aXZlIGFkbWluIGZsYWcsIGVsc2UgYW4KYWN0aXZlIGF2YWlsYWJpbGl0eSBmbGFnLCBlbHNlIHRoZSBsYXN0IChpbmFjdGl2ZSkgYWRtaW4gZmxhZywgZWxzZQp0aGUgbGFzdCBhdmFpbGFiaWxpdHkgc3RhdGUuAAAAAAAOZ2V0X3RyYWNlX2ZsYWcAAAAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPoAAAH0AAAAAlUcmFjZUZsYWcAAAA=",
         "AAAAAAAAADxDaGFpbiBsaW5rIGZvciBhIHRyYWNlOyBgTm9uZWAgZm9yIGxlZ2FjeSwgdW5jaGFpbmVkIHRyYWNlcy4AAAAOZ2V0X3RyYWNlX2xpbmsAAAAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPoAAAH0AAAAAlDaGFpbkxpbmsAAAA=",
         "AAAAAAAAAAAAAAAOcmVnaXN0ZXJfYWdlbnQAAAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAAAAAAAPYWRkX3NpZ25pbmdfa2V5AAAAAAMAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAAKcHVibGljX2tleQAAAAAD7gAAACAAAAAAAAAACXByb29mX3NpZwAAAAAAA+4AAABAAAAAAQAAA+kAAAACAAAAAw==",
@@ -870,6 +1070,7 @@ export class Client extends ContractClient {
         "AAAAAAAAAEBBIHBhZ2Ugb2YgZXZlcnkgdHJhY2UgYGFnZW50YCBwdWJsaXNoZWQsIGluIHB1Ymxpc2ggb3JkZXIgKCM1NykuAAAAD3RyYWNlc19ieV9hZ2VudAAAAAADAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAABXN0YXJ0AAAAAAAABgAAAAAAAAAFbGltaXQAAAAAAAAEAAAAAQAAA+kAAAfQAAAACVRyYWNlUGFnZQAAAAAAAAM=",
         "AAAAAAAAAEFDdXJyZW50IGNoYWluIGhlYWQgZm9yIGBhZ2VudGAgKGdlbmVzaXMgaWYgaXQgaGFzIG5ldmVyIGNoYWluZWQpLgAAAAAAABBhZ2VudF9jaGFpbl9oZWFkAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAB9AAAAAJQ2hhaW5IZWFkAAAA",
         "AAAAAAAAAClQdXJlIHJlYWQgKCMzMjkpOiB2aWV3cyBuZXZlciBleHRlbmQgVFRMLgAAAAAAABBnZXRfc2lnbmluZ19rZXlzAAAAAQAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAQAAA+oAAAPuAAAAIA==",
+        "AAAAAAAAAC5SZXR1cm5zIGEgcGVuZGluZyBjb21taXRtZW50IHJlY29yZCBieSBpdHMgaWQuAAAAAAAQZ2V0X3RyYWNlX2NvbW1pdAAAAAEAAAAAAAAACWNvbW1pdF9pZAAAAAAAAAYAAAABAAAD6AAAB9AAAAALVHJhY2VDb21taXQA",
         "AAAAAAAAAGRMZWRnZXIgc2VxdWVuY2UgdGhlIHRyYWNlIHdhcyB3cml0dGVuIGluICgjNTApLiBgTm9uZWAgZm9yIHRyYWNlcwp3cml0dGVuIGJlZm9yZSB0aGlzIGZpZWxkIGV4aXN0ZWQuAAAAEGdldF90cmFjZV9sZWRnZXIAAAABAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAD6AAAAAQ=",
         "AAAAAAAAAAAAAAAQcmVhY3RpdmF0ZV9hZ2VudAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAHFTZXRzIHRoZSBwb3N0LWNsb3NlIGdyYWNlIHdpbmRvdyBmb3IgQnV5L1NlbGwgdHJhY2VzIChpc3N1ZSAjMzIyKSwKYXQgbW9zdCBbYE1BWF9BQ1RJT05fR1JBQ0VfU0VDU2BdLiBBZG1pbiBvbmx5LgAAAAAAABBzZXRfYWN0aW9uX2dyYWNlAAAAAQAAAAAAAAAEc2VjcwAAAAYAAAABAAAD6QAAAAIAAAAD",
@@ -879,29 +1080,41 @@ export class Client extends ContractClient {
         "AAAAAAAAAAAAAAARYWdlbnRfYmF0Y2hfY291bnQAAAAAAAABAAAAAAAAAAVhZ2VudAAAAAAAABMAAAABAAAABg==",
         "AAAAAAAAACxOdW1iZXIgb2YgdHJhY2VzIHB1Ymxpc2hlZCBieSBgYWdlbnRgICgjNTcpLgAAABFhZ2VudF90cmFjZV9jb3VudAAAAAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAAG",
         "AAAAAAAAAIhDbGVhcnMgb25seSBhIGZsYWcgdGhpcyByZXBvcnRlciBwcmV2aW91c2x5IHJhaXNlZC4gQWRtaW4gZmxhZ3MgYXJlCm5ldmVyIHJlbW92YWJsZSB0aHJvdWdoIHRoaXMgZW50cnlwb2ludCwgZXZlbiB3aXRoIHJlYXNvbiBgdW5hdmFpbGAuAAAAEWNsZWFyX3VuYXZhaWxhYmxlAAAAAAAAAgAAAAAAAAAIcmVwb3J0ZXIAAAATAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAD6QAAAAIAAAAD",
+        "AAAAAAAAAEBXaGV0aGVyIGEgY29tbWl0IHdhcyBtYWRlIHRocm91Z2ggYGNvbW1pdF9jaGFpbmVkX3RyYWNlYCAoIzUwNikuAAAAEWlzX2NvbW1pdF9jaGFpbmVkAAAAAAAAAQAAAAAAAAAJY29tbWl0X2lkAAAAAAAABgAAAAEAAAAB",
         "AAAAAAAAAIcjMjk5OiBCaW5hcnkgc2VhcmNoIGZvciB0aGUgZmlyc3QgdHJhY2UgaW5kZXggd2hvc2UgYHB1Ymxpc2hlZF9hdCA+PQpjb21wcm9taXNlZF9zaW5jZWAuIFJldHVybnMgdGhlIGluZGV4LCBvciBgdG90YWxgIGlmIG5vbmUgcXVhbGlmeS4AAAAAEWtleV9hZmZlY3RlZF9mcm9tAAAAAAAAAgAAAAAAAAAKcHVibGljX2tleQAAAAAD7gAAACAAAAAAAAAAEWNvbXByb21pc2VkX3NpbmNlAAAAAAAABgAAAAEAAAPpAAAABgAAAAM=",
         "AAAAAAAAADdUaGUgbWFya2V0IHJ1bGUgb2YgYW4gYWxsb3ctbGlzdGVkIGBPdGhlcihzeW0pYCBhY3Rpb24uAAAAABFvdGhlcl9hY3Rpb25fcnVsZQAAAAAAAAEAAAAAAAAAA3N5bQAAAAARAAAAAQAAA+gAAAfQAAAACU90aGVyUnVsZQAAAA==",
         "AAAAAAAAAElBbGxvdy1saXN0cyBhIGNvbnRyYWN0IChlLmcuIHRoZSB0cmVhc3VyeSkgdG8gY2FsbCBgY29uc3VtZV90cmFjZWAgKCM1MCkuAAAAAAAAEXJlZ2lzdGVyX2NvbnN1bWVyAAAAAAAAAQAAAAAAAAAIY29uc3VtZXIAAAATAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAAH4jMjk5OiBSZXR1cm5zIHRoZSBzaWduYXR1cmUtbGV2ZWwgdmVyZGljdCBmb3IgYSB0cmFjZSwgaW5kZXBlbmRlbnQgb2YKaGFzaC9mbGFnL2FnZW50IGNoZWNrcy4gVXNlcyBhIGNvbnN0YW50IG51bWJlciBvZiByZWFkcy4AAAAAABFzaWduYXR1cmVfdmVyZGljdAAAAAAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPpAAAH0AAAABBTaWduYXR1cmVWZXJkaWN0AAAAAw==",
+        "AAAAAAAAAENSZXRhaW5lZCBhZG1pbiBmbGFnIGhpc3Rvcnkgd2luZG93IGBbb2xkZXN0X3NlcSwgbmV4dF9zZXEpYCAoIzUwOSkuAAAAABF0cmFjZV9mbGFnX3dpbmRvdwAAAAAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPpAAAH0AAAAApGbGFnV2luZG93AAAAAAAD",
         "AAAAAAAAAHRDaGVja3MgYSBjb21taXQtcmV2ZWFsIGNvbW1pdG1lbnQgKCM1MSk6CmBjb21taXRtZW50ID09IHNoYTI1Nigib3JhY2xlZGVzay50cmFjZS5jb21taXQudjEiIHx8IHRyYWNlX2hhc2ggfHwgc2FsdClgLgAAABF2ZXJpZnlfY29tbWl0bWVudAAAAAAAAAMAAAAAAAAACnRyYWNlX2hhc2gAAAAAA+4AAAAgAAAAAAAAAARzYWx0AAAD7gAAACAAAAAAAAAACmNvbW1pdG1lbnQAAAAAA+4AAAAgAAAAAQAAAAE=",
+        "AAAAAAAAASZSZWNvcmRzIGEgbWlzc2VkIHJldmVhbCBkZWFkbGluZSB3aXRob3V0IHRoZSBhZ2VudCdzIGNvb3BlcmF0aW9uCigjNTA1KS4gUGVybWlzc2lvbmxlc3M6IHRoZSBpbnB1dHMgYXJlIG9uLWNoYWluIGZhY3RzIGFuZCB0aGUgY2FsbGVyCnBheXMgdGhlIGZlZS4gU3VjY2VlZHMgb25seSBmb3IgYW4gdW5yZXZlYWxlZCBjb21taXQgc3RyaWN0bHkgYWZ0ZXIgaXRzCmByZXZlYWxfZGVhZGxpbmVgLCBhdCBtb3N0IG9uY2UgcGVyIGNvbW1pdC4gUmV0dXJucyB0aGUgYWdlbnQncyBuZXcKbWlzc2VkLXJldmVhbCB0b3RhbC4AAAAAABJtYXJrX3JldmVhbF9taXNzZWQAAAAAAAEAAAAAAAAACWNvbW1pdF9pZAAAAAAAAAYAAAABAAAD6QAAAAYAAAAD",
         "AAAAAAAAACtOdW1iZXIgb2YgdHJhY2VzIHB1Ymxpc2hlZCBmb3IgYG1hcmtldF9pZGAuAAAAABJtYXJrZXRfdHJhY2VfY291bnQAAAAAAAEAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAABAAAABg==",
         "AAAAAAAAAIxGbGFncyBhIHRyYWNlIHdob3NlIGJ5dGVzIG5vIGdhdGV3YXkgY2FuIHNlcnZlLiBPbmx5IHRoZSByZXBvcnRlciBrZXkKcmVnaXN0ZXJlZCBieSB0aGUgYWRtaW4gbWF5IGNhbGwgdGhpcywgYW5kIG9ubHkgd2l0aCByZWFzb24gYHVuYXZhaWxgLgAAABJyZXBvcnRfdW5hdmFpbGFibGUAAAAAAAIAAAAAAAAACHJlcG9ydGVyAAAAEwAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAAAAAAAAScmV0aXJlX3NpZ25pbmdfa2V5AAAAAAACAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACnB1YmxpY19rZXkAAAAAA+4AAAAgAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAATBSZXZva2VzIGEgc2lnbmluZyBrZXkgcmV0cm9hY3RpdmVseS4gVmVyZGljdHMgZm9yIHRyYWNlcyB0aGUga2V5IHNpZ25lZAphdCBvciBhZnRlciBgY29tcHJvbWlzZWRfc2luY2VgIGZsaXAgdG8gYEtleUNvbXByb21pc2VkYC4gQ2FsbGFibGUgYnkKdGhlIGFnZW50IG9yIHRoZSByZWdpc3RyeSBhZG1pbiwgaW5jbHVkaW5nIGZvciByZXRpcmVkIG9yIHJldm9rZWQKYWdlbnRzLiBSZXZvY2F0aW9uIGlzIHBlcm1hbmVudDsgYGNvbXByb21pc2VkX3NpbmNlYCBjYW4gb25seSBtb3ZlCmVhcmxpZXIgb24gYSBzdWJzZXF1ZW50IGNhbGwuAAAAEnJldm9rZV9zaWduaW5nX2tleQAAAAAABQAAAAAAAAAGY2FsbGVyAAAAAAATAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACnB1YmxpY19rZXkAAAAAA+4AAAAgAAAAAAAAABFjb21wcm9taXNlZF9zaW5jZQAAAAAAAAYAAAAAAAAABnJlYXNvbgAAAAAAEQAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAAAAAAATY29tcHV0ZV9tZXJrbGVfcm9vdAAAAAAEAAAAAAAAAApsZWFmX2NvdW50AAAAAAAEAAAAAAAAAAp0cmFjZV9oYXNoAAAAAAPuAAAAIAAAAAAAAAAFaW5kZXgAAAAAAAAEAAAAAAAAAAVwcm9vZgAAAAAAA+oAAAPuAAAAIAAAAAEAAAPpAAAD7gAAACAAAAAD",
         "AAAAAAAAAAAAAAATZ2V0X3RyYWNlX3NpZ25hdHVyZQAAAAABAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAD6AAAA+0AAAACAAAD7gAAACAAAAPuAAAAQA==",
+        "AAAAAAAAAD1NaXNzZWQgcmV2ZWFscyB0aGF0IHRyaWdnZXIgdGhlIHBlbmFsdHkgKGRlZmF1bHQgMywgMCA9IG9mZikuAAAAAAAAE21pc3NlZF9yZXZlYWxfbGltaXQAAAAAAAAAAAEAAAAE",
         "AAAAAAAAAGxBbmNob3JzIGEgTWVya2xlIGJhdGNoIG9mIE4gdHJhY2VzIG9mZi1jaGFpbiwgc3RvcmluZyBvbmx5IHRoZSAzMi1ieXRlIHJvb3QKYW5kIG1hbmlmZXN0IENJRCBvbi1jaGFpbiAoIzU0KS4AAAATcHVibGlzaF90cmFjZV9iYXRjaAAAAAAEAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAABHJvb3QAAAPuAAAAIAAAAAAAAAAKbGVhZl9jb3VudAAAAAAABAAAAAAAAAAMbWFuaWZlc3RfY2lkAAAAEAAAAAEAAAPpAAAABgAAAAM=",
         "AAAAAAAAAAAAAAATc2lnbmluZ19rZXlfaGlzdG9yeQAAAAADAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAABXN0YXJ0AAAAAAAABAAAAAAAAAAFbGltaXQAAAAAAAAEAAAAAQAAA+kAAAPqAAAH0AAAABBTaWduaW5nS2V5UmVjb3JkAAAAAw==",
         "AAAAAAAAAAAAAAATdW5yZWdpc3Rlcl9jb25zdW1lcgAAAAABAAAAAAAAAAhjb25zdW1lcgAAABMAAAABAAAD6QAAAAIAAAAD",
         "AAAAAAAAADhUcmFjZSBpZCBhdCBwb3NpdGlvbiBgc2VxYCAoMS1iYXNlZCkgb2YgYGFnZW50YCdzIGNoYWluLgAAABRhZ2VudF9jaGFpbl90cmFjZV9hdAAAAAIAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAADc2VxAAAAAAYAAAABAAAD6QAAAAYAAAAD",
+        "AAAAAAAAAQ9TdG9yZXMgYSBjb21taXRtZW50IGZvciBhIGZ1dHVyZSBjaGFpbmVkIHRyYWNlICgjNTA2KS4gU2FtZSBjaGVja3MgYXMKYGNvbW1pdF90cmFjZWA7IHRoZSBpbnRlbnQgaXMgcmVjb3JkZWQgaW4gYENvbW1pdENoYWluZWQoaWQpYCAoYSBzaWRlCmtleSwgc28gdGhlIGBUcmFjZUNvbW1pdGAgWERSIGlzIHVuY2hhbmdlZCkgYW5kIGVuZm9yY2VkIGF0IHJldmVhbDoKdGhlIGNvbW1pdCBjYW4gb25seSBiZSByZXZlYWxlZCB0aHJvdWdoIGByZXZlYWxfY2hhaW5lZF90cmFjZWAuAAAAABRjb21taXRfY2hhaW5lZF90cmFjZQAAAAUAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAAAAAAGYWN0aW9uAAAAAAfQAAAAC1RyYWNlQWN0aW9uAAAAAAAAAAAKY29tbWl0bWVudAAAAAAD7gAAACAAAAAAAAAAFHJldmVhbF9kZWFkbGluZV9zZWNzAAAABgAAAAEAAAPpAAAABgAAAAM=",
         "AAAAAAAAAAAAAAAUcHVibGlzaF90cmFjZV9zaWduZWQAAAAHAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAABmFjdGlvbgAAAAAH0AAAAAtUcmFjZUFjdGlvbgAAAAAAAAAACnRyYWNlX2hhc2gAAAAAA+4AAAAgAAAAAAAAAAhpcGZzX2NpZAAAABAAAAAAAAAAC3NpZ25pbmdfa2V5AAAAA+4AAAAgAAAAAAAAAAlzaWduYXR1cmUAAAAAAAPuAAAAQAAAAAEAAAPpAAAABgAAAAM=",
+        "AAAAAAAAAZxSZXZlYWxzIGEgY29tbWl0IGludG8gdGhlIGFnZW50J3MgaGFzaCBjaGFpbiAoIzUwNik6IHRoZSBjaGFpbiBwb3NpdGlvbgppcyB0YWtlbiBhdCByZXZlYWwgdGltZSwgd2l0aCB0aGUgc2FtZSBoZWFkIGNoZWNrLCB3cml0ZXMgYW5kCmBUcmFjZUNoYWluZWRgIGV2ZW50IGFzIGBwdWJsaXNoX2NoYWluZWRfdHJhY2VgLiBBIHN0YWxlCmBleHBlY3RlZF9zZXFgL2BwcmV2X3RyYWNlX2hhc2hgIGZhaWxzIHdpdGggYENoYWluSGVhZE1pc21hdGNoYCBiZWZvcmUKYW55IHdyaXRlLCBzbyB0aGUgY29tbWl0IHN0YXlzIHVucmV2ZWFsZWQgYW5kIHJldHJ5YWJsZS4gVW5jaGFpbmVkCmNvbW1pdHMgbWF5IGJlIHJldmVhbGVkIGhlcmUgdG9vIChhbiBhZ2VudCB0aGF0IHN0YXJ0ZWQgY2hhaW5pbmcgYWZ0ZXIKY29tbWl0dGluZykuAAAAFHJldmVhbF9jaGFpbmVkX3RyYWNlAAAABwAAAAAAAAAFYWdlbnQAAAAAAAATAAAAAAAAAAljb21taXRfaWQAAAAAAAAGAAAAAAAAAAp0cmFjZV9oYXNoAAAAAAPuAAAAIAAAAAAAAAAEc2FsdAAAA+4AAAAgAAAAAAAAAAhpcGZzX2NpZAAAABAAAAAAAAAADGV4cGVjdGVkX3NlcQAAAAYAAAAAAAAAD3ByZXZfdHJhY2VfaGFzaAAAAAPuAAAAIAAAAAEAAAPpAAAABgAAAAM=",
         "AAAAAAAAAAAAAAAVYXZhaWxhYmlsaXR5X3JlcG9ydGVyAAAAAAAAAQAAAAAAAAAIcmVwb3J0ZXIAAAATAAAAAQAAAAE=",
         "AAAAAAAAAAAAAAAVY2FuY2VsX2FkbWluX3RyYW5zZmVyAAAAAAAAAAAAAAEAAAPpAAAAAgAAAAM=",
+        "AAAAAAAAADxSZXBvcnRlci1vd25lZCBhdmFpbGFiaWxpdHkgc3RhdGUgb2YgYSB0cmFjZSwgaWYgYW55ICgjNTA5KS4AAAAVZ2V0X2F2YWlsYWJpbGl0eV9mbGFnAAAAAAAAAQAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAA+gAAAfQAAAACVRyYWNlRmxhZwAAAA==",
         "AAAAAAAAAOpQdWJsaXNoZXMgYSB0cmFjZSB0aGF0IGV4dGVuZHMgYGFnZW50YCdzIGhhc2ggY2hhaW4gKCM1MikuIEZhaWxzIHdpdGgKYENoYWluSGVhZE1pc21hdGNoYCB1bmxlc3MgYGV4cGVjdGVkX3NlcSA9PSBoZWFkLnNlcSArIDFgIGFuZApgcHJldl90cmFjZV9oYXNoID09IGhlYWQuaGVhZF9oYXNoYCwgc28gYSBza2lwcGVkIGRlY2lzaW9uIHNob3dzIHVwIGFzCmEgZ2FwIGFuZCBhIGZvcmsgaXMgaW1wb3NzaWJsZS4AAAAAABVwdWJsaXNoX2NoYWluZWRfdHJhY2UAAAAAAAAHAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAABmFjdGlvbgAAAAAH0AAAAAtUcmFjZUFjdGlvbgAAAAAAAAAACnRyYWNlX2hhc2gAAAAAA+4AAAAgAAAAAAAAAAhpcGZzX2NpZAAAABAAAAAAAAAADGV4cGVjdGVkX3NlcQAAAAYAAAAAAAAAD3ByZXZfdHJhY2VfaGFzaAAAAAPuAAAAIAAAAAEAAAPpAAAABgAAAAM=",
+        "AAAAAAAAAH9Mb3dlcnMgYW4gYWdlbnQncyBtaXNzZWQtcmV2ZWFsIGNvdW50ICgjNTA1KS4gRmFpbHMgd2l0aApgTGltaXRFeGNlZWRlZGAgaWYgYG5ld19jb3VudGAgaXMgYWJvdmUgdGhlIGN1cnJlbnQgY291bnQuIEFkbWluIG9ubHkuAAAAABZmb3JnaXZlX21pc3NlZF9yZXZlYWxzAAAAAAACAAAAAAAAAAVhZ2VudAAAAAAAABMAAAAAAAAACW5ld19jb3VudAAAAAAAAAYAAAABAAAD6QAAAAIAAAAD",
+        "AAAAAAAAAEBXaGV0aGVyIGEgdHJhY2Ugd2FzIHJldmVhbGVkIGFmdGVyIGl0cyBjb21taXQncyBkZWFkbGluZSAoIzUwNSkuAAAAFmlzX3RyYWNlX3JldmVhbGVkX2xhdGUAAAAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAAB",
         "AAAAAAAAAFFUaGUgYGluZGV4YC10aCAoMC1iYXNlZCwgcHVibGlzaCBvcmRlcikgdHJhY2UgaWQgZm9yCmAobWFya2V0X2lkLCBhY3Rpb24pYCAoIzU3KS4AAAAAAAAWbWFya2V0X2FjdGlvbl90cmFjZV9hdAAAAAAAAwAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAAAAAAGYWN0aW9uAAAAAAfQAAAAC1RyYWNlQWN0aW9uAAAAAAAAAAAFaW5kZXgAAAAAAAAGAAAAAQAAA+kAAAAGAAAAAw==",
         "AAAAAAAAAAAAAAAWdmVyaWZ5X3RyYWNlX2luY2x1c2lvbgAAAAAABAAAAAAAAAAIYmF0Y2hfaWQAAAAGAAAAAAAAAAp0cmFjZV9oYXNoAAAAAAPuAAAAIAAAAAAAAAAFaW5kZXgAAAAAAAAEAAAAAAAAAAVwcm9vZgAAAAAAA+oAAAPuAAAAIAAAAAEAAAPpAAAAAQAAAAM=",
         "AAAAAAAAAAAAAAAWdmVyaWZ5X3RyYWNlX3NpZ25hdHVyZQAAAAAAAQAAAAAAAAAIdHJhY2VfaWQAAAAGAAAAAQAAA+kAAAABAAAAAw==",
+        "AAAAAAAAAK5TZXRzIHRoZSBtaXNzZWQtcmV2ZWFsIHBlbmFsdHkgbGltaXQgKCM1MDUpOyAwIGRpc2FibGVzIHRoZSBwZW5hbHR5LgpMb3dlcmluZyBpdCBpbW1lZGlhdGVseSBwZW5hbGlzZXMgYWdlbnRzIGFscmVhZHkgYXQgb3IgYWJvdmUgdGhlIG5ldwpsaW1pdDsgdGhhdCBpcyBpbnRlbmRlZC4gQWRtaW4gb25seS4AAAAAABdzZXRfbWlzc2VkX3JldmVhbF9saW1pdAAAAAABAAAAAAAAAAVsaW1pdAAAAAAAAAQAAAABAAAD6QAAAAIAAAAD",
         "AAAAAAAAAHJBIHBhZ2Ugb2YgZXZlcnkgdHJhY2UgZm9yIGAobWFya2V0X2lkLCBhY3Rpb24pYCwgaW4gcHVibGlzaCBvcmRlcgooIzU3KSDigJQgZS5nLiBldmVyeSBgQnV5YCBkZWNpc2lvbiBvbiBtYXJrZXQgNy4AAAAAABd0cmFjZXNfYnlfbWFya2V0X2FjdGlvbgAAAAAEAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAAAAAAZhY3Rpb24AAAAAB9AAAAALVHJhY2VBY3Rpb24AAAAAAAAAAAVzdGFydAAAAAAAAAYAAAAAAAAABWxpbWl0AAAAAAAABAAAAAEAAAPpAAAH0AAAAAlUcmFjZVBhZ2UAAAAAAAAD",
+        "AAAAAAAAAFVUaGUgYXQgbW9zdCBgQVZBSUxfSElTVE9SWV9TTE9UU2AgcmV0YWluZWQgYXZhaWxhYmlsaXR5IHRvZ2dsZXMsCm9sZGVzdCBmaXJzdCAoIzUwOSkuAAAAAAAAGHRyYWNlX2F2YWlsYWJpbGl0eV9mbGFncwAAAAEAAAAAAAAACHRyYWNlX2lkAAAABgAAAAEAAAPpAAAD6gAAB9AAAAAJVHJhY2VGbGFnAAAAAAAAAw==",
+        "AAAAAAAAADlOdW1iZXIgb2YgdHJhY2VzIGFuIGFnZW50IG1pc3NlZCB0aGUgcmV2ZWFsIGRlYWRsaW5lIGZvci4AAAAAAAAZYWdlbnRfbWlzc2VkX3JldmVhbF9jb3VudAAAAAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAAG",
         "AAAAAAAAADpOdW1iZXIgb2YgdHJhY2VzIGZvciB0aGUgYChtYXJrZXRfaWQsIGFjdGlvbilgIHBhaXIgKCM1NykuAAAAAAAZbWFya2V0X2FjdGlvbl90cmFjZV9jb3VudAAAAAAAAAIAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAABmFjdGlvbgAAAAAH0AAAAAtUcmFjZUFjdGlvbgAAAAABAAAABg==",
         "AAAAAAAAAHpBZG1pbi1tYW5hZ2VkIGFsbG93LWxpc3QuIERpc2FibGluZyBhIHJlcG9ydGVyIGRvZXMgbm90IHJld3JpdGUgYW55CmZsYWdzIGl0IGFscmVhZHkgcmFpc2VkOyBpdCBvbmx5IHN0b3BzIGZ1dHVyZSB0b2dnbGVzLgAAAAAAGXNldF9hdmFpbGFiaWxpdHlfcmVwb3J0ZXIAAAAAAAACAAAAAAAAAAhyZXBvcnRlcgAAABMAAAAAAAAAB2VuYWJsZWQAAAAAAQAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAAAAAAAZc2lnbmluZ19rZXlfaGlzdG9yeV9jb3VudAAAAAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAAE",
@@ -924,9 +1137,11 @@ export class Client extends ContractClient {
         trace_flags: this.txFromJSON<Result<Array<TraceFlag>>>,
         accept_admin: this.txFromJSON<Result<void>>,
         action_grace: this.txFromJSON<u64>,
+        commit_trace: this.txFromJSON<Result<u64>>,
         extend_agent: this.txFromJSON<Result<void>>,
         extend_index: this.txFromJSON<Result<u32>>,
         retire_agent: this.txFromJSON<Result<void>>,
+        reveal_trace: this.txFromJSON<Result<u64>>,
         revoke_agent: this.txFromJSON<Result<void>>,
         unflag_trace: this.txFromJSON<Result<void>>,
         verify_trace: this.txFromJSON<Result<boolean>>,
@@ -952,6 +1167,7 @@ export class Client extends ContractClient {
         traces_by_agent: this.txFromJSON<Result<TracePage>>,
         agent_chain_head: this.txFromJSON<ChainHead>,
         get_signing_keys: this.txFromJSON<Array<Buffer>>,
+        get_trace_commit: this.txFromJSON<Option<TraceCommit>>,
         get_trace_ledger: this.txFromJSON<Option<u32>>,
         reactivate_agent: this.txFromJSON<Result<void>>,
         set_action_grace: this.txFromJSON<Result<void>>,
@@ -961,29 +1177,41 @@ export class Client extends ContractClient {
         agent_batch_count: this.txFromJSON<u64>,
         agent_trace_count: this.txFromJSON<u64>,
         clear_unavailable: this.txFromJSON<Result<void>>,
+        is_commit_chained: this.txFromJSON<boolean>,
         key_affected_from: this.txFromJSON<Result<u64>>,
         other_action_rule: this.txFromJSON<Option<OtherRule>>,
         register_consumer: this.txFromJSON<Result<void>>,
         signature_verdict: this.txFromJSON<Result<SignatureVerdict>>,
+        trace_flag_window: this.txFromJSON<Result<FlagWindow>>,
         verify_commitment: this.txFromJSON<boolean>,
+        mark_reveal_missed: this.txFromJSON<Result<u64>>,
         market_trace_count: this.txFromJSON<u64>,
         report_unavailable: this.txFromJSON<Result<void>>,
         retire_signing_key: this.txFromJSON<Result<void>>,
         revoke_signing_key: this.txFromJSON<Result<void>>,
         compute_merkle_root: this.txFromJSON<Result<Buffer>>,
         get_trace_signature: this.txFromJSON<Option<readonly [Buffer, Buffer]>>,
+        missed_reveal_limit: this.txFromJSON<u32>,
         publish_trace_batch: this.txFromJSON<Result<u64>>,
         signing_key_history: this.txFromJSON<Result<Array<SigningKeyRecord>>>,
         unregister_consumer: this.txFromJSON<Result<void>>,
         agent_chain_trace_at: this.txFromJSON<Result<u64>>,
+        commit_chained_trace: this.txFromJSON<Result<u64>>,
         publish_trace_signed: this.txFromJSON<Result<u64>>,
+        reveal_chained_trace: this.txFromJSON<Result<u64>>,
         availability_reporter: this.txFromJSON<boolean>,
         cancel_admin_transfer: this.txFromJSON<Result<void>>,
+        get_availability_flag: this.txFromJSON<Option<TraceFlag>>,
         publish_chained_trace: this.txFromJSON<Result<u64>>,
+        forgive_missed_reveals: this.txFromJSON<Result<void>>,
+        is_trace_revealed_late: this.txFromJSON<boolean>,
         market_action_trace_at: this.txFromJSON<Result<u64>>,
         verify_trace_inclusion: this.txFromJSON<Result<boolean>>,
         verify_trace_signature: this.txFromJSON<Result<boolean>>,
+        set_missed_reveal_limit: this.txFromJSON<Result<void>>,
         traces_by_market_action: this.txFromJSON<Result<TracePage>>,
+        trace_availability_flags: this.txFromJSON<Result<Array<TraceFlag>>>,
+        agent_missed_reveal_count: this.txFromJSON<u64>,
         market_action_trace_count: this.txFromJSON<u64>,
         set_availability_reporter: this.txFromJSON<Result<void>>,
         signing_key_history_count: this.txFromJSON<u32>,

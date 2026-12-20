@@ -54,7 +54,7 @@ async function main(): Promise<void> {
 
   if (args.command === "plan") {
     const state = await provider.readState(manifest, record);
-    const plan = computePlan(manifest, state, { allowRedeploy: args.allowRedeploy });
+    const plan = computePlan(manifest, state, { allowRedeploy: args.allowRedeploy, baseDir: BASE_DIR });
     console.log(formatPlanDiff(plan));
     process.exitCode = plan.exitCode;
     return;
@@ -73,7 +73,7 @@ async function main(): Promise<void> {
 
   if (args.command === "verify") {
     const state = await provider.readState(manifest, record);
-    const result = verifyDeployment(manifest, state);
+    const result = verifyDeployment(manifest, state, { baseDir: BASE_DIR, record });
     console.log(formatVerificationReport(result));
     process.exitCode = result.ok ? 0 : 1;
     return;
@@ -82,9 +82,9 @@ async function main(): Promise<void> {
   if (args.command === "migrate-record") {
     const state = await provider.readState(manifest, record);
     const meta: Record<string, ContractMeta> = {};
-    for (const name of ["market_core", "resolver", "treasury", "reasoning_registry"] as ContractName[]) {
+    for (const name of Object.keys(manifest.contracts) as ContractName[]) {
       const live = state.contracts[name];
-      if (live.status === "present") {
+      if (live?.status === "present") {
         meta[name] = {
           wasm_hash: live.wasmHash ?? state.localWasmHashes[name] ?? "",
           deployed_ledger: 0,

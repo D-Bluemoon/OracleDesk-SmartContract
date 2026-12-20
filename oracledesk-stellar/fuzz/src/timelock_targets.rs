@@ -3,7 +3,7 @@
 //! Each target records every call it receives so the harness can verify
 //! the timelock only invokes it after the delay elapses.
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol};
+use soroban_sdk::{contract, contractimpl, symbol_short, testutils::Address as _, Address, Env, Symbol};
 
 #[derive(Clone, Debug, Default)]
 pub struct CallRecord {

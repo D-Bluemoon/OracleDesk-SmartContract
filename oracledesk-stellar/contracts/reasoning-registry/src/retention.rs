@@ -64,7 +64,8 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::NextBatchId
         | DataKey::ConsumerScoping
         | DataKey::ActionGrace
-        | DataKey::OtherActions => RetentionClass::Instance,
+        | DataKey::OtherActions
+        | DataKey::MissedRevealLimit => RetentionClass::Instance,
 
         DataKey::Agent(_)
         | DataKey::AgentHead(_)
@@ -97,7 +98,11 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::MarketClose(_)
         | DataKey::TraceLate(_)
         | DataKey::AvailabilityToggle(_)
-        | DataKey::AvailabilityFlag(_) => RetentionClass::Audit,
+        | DataKey::AvailabilityFlag(_)
+        | DataKey::AvailState(_)
+        | DataKey::AvailHistoryCount(_)
+        | DataKey::AvailHistory(_, _)
+        | DataKey::TraceRevealedLate(_) => RetentionClass::Audit,
 
         DataKey::MarketTraceCount(_)
         | DataKey::MarketTrace(_, _)
@@ -112,9 +117,11 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::AgentCommitCount(_)
         | DataKey::AgentCommitAt(_, _) => RetentionClass::Index,
 
-        DataKey::Batch(_) | DataKey::BatchConsumer(_) | DataKey::TraceCommit(_) => {
-            RetentionClass::Batch
-        }
+        DataKey::Batch(_)
+        | DataKey::BatchConsumer(_)
+        | DataKey::TraceCommit(_)
+        | DataKey::CommitMissed(_)
+        | DataKey::CommitChained(_) => RetentionClass::Batch,
     }
 }
 

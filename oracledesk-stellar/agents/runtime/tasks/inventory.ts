@@ -48,13 +48,15 @@ export async function inventoryTick(deps: InventoryDeps, ctx: TaskContext): Prom
         maxDaily: caps.maxDaily, dailyUsed: caps.dailyUsed, dailyHeadroom: caps.dailyHeadroom, availableCapital: caps.availableCapital ?? 0n,
       }, deps.policy, { ...deps.hedge, nowSecs: Math.floor(ctx.now() / 1000), closeTimeSecs: Number(c.closeTime), feeBps: c.pool.feeBps });
       if (action.kind === "none") { ctx.log.info("INVENTORY_NO_HEDGE", { market: c.marketId, reason: action.reason }); return; }
+      const deadline = BigInt(Math.floor(ctx.now() / 1000) + deps.deadlineSecs);
       const built = buildTrace({ agent: "trader", marketId: Number(c.marketId), action: action.kind, reasoning: "bounded inventory hedge", inputs: { before: inv, action, band: deps.hedge } });
       const stored = await deps.traceStore.put(built.hash, built.json);
       if (deps.adapter.mode === "live") {
-        // The hedge trades only once its trace is on-chain.
+        // The hedge trades only once its trace is on-chain. #479: the trace
+        // publish inherits the trade's priority and deadline.
         const pending = { agent: deps.adapter.agent, marketId: c.marketId, action: action.kind, traceHash: built.hash, cid: stored.cid };
         recordPendingTrace(ctx, pending);
-        await publishChain(ctx, deps.adapter, deps.traceChain);
+        await publishChain(ctx, deps.adapter, deps.traceChain, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
         const status = ctx.state.get<PendingTrace>(TRACES, traceKey(pending))?.status;
         if (status !== "published") {
           ctx.log.warn("INVENTORY_TRACE_NOT_PUBLISHED", { market: c.marketId, status });
@@ -62,10 +64,9 @@ export async function inventoryTick(deps: InventoryDeps, ctx: TaskContext): Prom
         }
       }
       if (deps.dryRun) return;
-      const deadline = BigInt(Math.floor(ctx.now() / 1000) + deps.deadlineSecs);
       await ctx.submit(async () => action.kind === "buy"
         ? deps.adapter.agentBuyV2({ market_id: c.marketId, outcome: { tag: action.outcome, values: undefined }, collateral_in: action.collateralIn, min_shares_out: action.minSharesOut, limit_price_bps: action.limitPriceBps, deadline })
-        : deps.adapter.agentSellV2({ market_id: c.marketId, outcome: { tag: action.outcome, values: undefined }, collateral_out: action.collateralOut, max_shares_in: action.maxSharesIn, limit_price_bps: action.limitPriceBps, deadline }), `inventory:${c.marketId}`);
+        : deps.adapter.agentSellV2({ market_id: c.marketId, outcome: { tag: action.outcome, values: undefined }, collateral_out: action.collateralOut, max_shares_in: action.maxSharesIn, limit_price_bps: action.limitPriceBps, deadline }), `inventory:${c.marketId}`, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
     });
   }
 }

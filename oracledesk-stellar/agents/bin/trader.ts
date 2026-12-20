@@ -52,7 +52,7 @@ export async function main(
   const runtime = new Runtime({
     tasks: [traderTask(traderDeps(run, adapter, deployments, now, dueDiligence), { intervalMs: 0 }), ...arbTasks(run, adapter, now, 0)],
     state: await createStateStore(adapter.mode, run.env, deployments?.contracts.treasury ?? "unbound"),
-    lease: createLease(run.env),
+    lease: createLease(run.env, adapter.agent),
     ...runtimeOptions(run.env),
   });
   await runtime.runOnce();
@@ -81,7 +81,7 @@ export async function follow(cfg: AgentConfig, adapter: StellarAdapter, now: () 
   const runtime = new Runtime({
     tasks: [task, ...arbTasks(cfg, adapter, now, cfg.events.pollIntervalMs)],
     state: await createStateStore(cfg.mode, cfg.env, cfg.deployments.contracts.treasury),
-    lease: createLease(cfg.env),
+    lease: createLease(cfg.env, cfg.agentAddress),
     log,
     ...runtimeOptions(cfg.env),
   });

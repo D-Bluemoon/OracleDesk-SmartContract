@@ -30,6 +30,7 @@ import { combineVerdicts, type OutcomeSource, type OutcomeVerdict, type WatchedM
 import { buildTrace, type TraceStore } from "../../core/trace.js";
 import { NotSubmittedError, type StellarAdapter } from "../../stellar/adapter.js";
 import { AbortedError, type Task, type TaskContext } from "../runtime.js";
+import { DeadlineMissedError } from "../scheduler.js";
 import type { StateStore } from "../state.js";
 import { recordPendingTrace, traceKey, TRACES, type PendingTrace } from "./traces.js";
 import { publishChain, type TraceChainConfig } from "./trace-chain.js";
@@ -374,10 +375,16 @@ export function createWatcher(d: WatcherDeps): Watcher {
       const { cid } = await d.traceStore.put(trace.hash, trace.json);
       if (live) {
         recordPendingTrace(ctx, { agent: d.adapter.agent, marketId, action: "other:dispute", traceHash: trace.hash, cid });
-        await publishChain(ctx, d.adapter, d.traceChain); // the trace goes on-chain before the dispute
+        // #482: publish just the dispute trace; unrelated stuck traces must
+        // not block it, but the dispute still waits for its own trace.
+        const disputeKey = traceKey({ marketId, action: "other:dispute", traceHash: trace.hash });
+        // #479: the dispute trace inherits the dispute's priority and must
+        // land early enough that the dispute itself can still make minLeadSecs.
+        const disputeDeadlineMs = Number(current.proposedAt + current.disputeWindow - d.policy.minLeadSecs) * 1000;
+        await publishChain(ctx, d.adapter, d.traceChain, { only: disputeKey, priority: "protective", deadlineMs: disputeDeadlineMs });
         // The chain publisher defers a transient failure instead of throwing;
         // the dispute must still wait for its trace.
-        if (ctx.state.get<PendingTrace>(TRACES, traceKey({ marketId, action: "other:dispute", traceHash: trace.hash }))?.status === "pending") {
+        if (ctx.state.get<PendingTrace>(TRACES, disputeKey)?.status === "pending") {
           throw new Error(`dispute trace for market ${marketId} is not published yet`);
         }
       }
@@ -388,6 +395,9 @@ export function createWatcher(d: WatcherDeps): Watcher {
         const res = await ctx.submit(
           () => d.adapter.dispute({ market_id: marketId, alternative: alternativeFor(verdict.outcome) }),
           `dispute:${key}`,
+          // #479: protective class + it must reach the lane head with
+          // minLeadSecs still left in the dispute window.
+          { priority: "protective", deadlineMs: Number(current.proposedAt + current.disputeWindow - d.policy.minLeadSecs) * 1000 },
         );
         if (res.dryRun) {
           d.budget(ctx.state).release(marketId);
@@ -399,6 +409,15 @@ export function createWatcher(d: WatcherDeps): Watcher {
         ctx.state.delete(TRACKED, key);
         ctx.log.info("WATCHER_DISPUTED", { market: marketId, bond: t.disputeBond, txHash: res.txHash });
       } catch (err) {
+        if (err instanceof DeadlineMissedError) {
+          // #479: never reached the lane head — nothing was sent, so the
+          // committed bond is freed and the proposal stays tracked.
+          d.budget(ctx.state).release(marketId);
+          ctx.state.delete(DISPUTES, key);
+          ctx.state.set<TrackedProposal>(TRACKED, key, { ...current, retry: true });
+          ctx.log.warn("WATCHER_DISPUTE_DEADLINE_MISSED", { market: marketId, err });
+          return;
+        }
         if (err instanceof NotSubmittedError) {
           // Certainly not on chain: free the bond.
           d.budget(ctx.state).release(marketId);

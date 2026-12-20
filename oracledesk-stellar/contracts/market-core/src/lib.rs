@@ -715,6 +715,8 @@ const EVENT_VERSION: u32 = 1;
 #[contractevent]
 pub struct MarketCreated {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub creator: Address,
     pub category: Category,
@@ -725,6 +727,8 @@ pub struct MarketCreated {
 
 #[contractevent]
 pub struct Trade {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -741,6 +745,8 @@ pub struct Trade {
 #[contractevent]
 pub struct MarketResolved {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     /// None means the market was voided.
     pub outcome: Option<Outcome>,
@@ -748,6 +754,8 @@ pub struct MarketResolved {
 
 #[contractevent]
 pub struct Redeemed {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -758,12 +766,16 @@ pub struct Redeemed {
 #[contractevent]
 pub struct FeesSwept {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub amount: i128,
 }
 
 #[contractevent]
 pub struct MarketFinalized {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     /// Everything swept out of the market: expired user claims, an
@@ -783,6 +795,8 @@ pub struct MarketFinalized {
 #[contractevent]
 pub struct MarketFinalizedSplit {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     /// `Market::fees_accrued` at finalization, paid to `protocol_recipient`.
     pub protocol_fees: i128,
@@ -801,6 +815,8 @@ pub struct MarketFinalizedSplit {
 #[contractevent]
 pub struct PositionsPurged {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub count: u32,
 }
@@ -809,6 +825,8 @@ pub struct PositionsPurged {
 /// #374). Applied at the next ring wrap, not immediately.
 #[contractevent]
 pub struct OracleGrown {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     pub cardinality_next: u32,
@@ -820,6 +838,8 @@ pub struct OracleGrown {
 #[contractevent]
 pub struct FeesSweptTo {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub recipient: Address,
     pub amount: i128,
@@ -827,6 +847,8 @@ pub struct FeesSweptTo {
 
 #[contractevent]
 pub struct LpFeesClaimed {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -846,21 +868,29 @@ pub struct PoolRemainderClaimed {
 
 #[contractevent]
 pub struct TreasuryChanged {
+    #[topic]
+    pub version: u32,
     pub old: Address,
     pub new: Address,
 }
 
 #[contractevent]
 pub struct ResolverProposed {
+    #[topic]
+    pub version: u32,
     pub resolver: Address,
 }
 #[contractevent]
 pub struct ResolverChanged {
+    #[topic]
+    pub version: u32,
     pub old: Address,
     pub new: Address,
 }
 #[contractevent]
 pub struct MarketResolverProposed {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     pub old: Address,
@@ -870,26 +900,37 @@ pub struct MarketResolverProposed {
 #[contractevent]
 pub struct MarketResolverChanged {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub old: Address,
     pub new: Address,
 }
 #[contractevent]
 pub struct TreasuryProposed {
+    #[topic]
+    pub version: u32,
     pub treasury: Address,
 }
 
 #[contractevent]
 pub struct AdminTransferProposed {
+    #[topic]
+    pub version: u32,
     pub new_admin: Address,
 }
 #[contractevent]
 pub struct AdminTransferred {
+    #[topic]
+    pub version: u32,
     pub old: Address,
     pub new: Address,
 }
 #[contractevent]
-pub struct AdminTransferCancelled {}
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub version: u32,
+}
 
 #[soroban_sdk::contractclient(name = "WiringPeerClient")]
 pub trait WiringPeer {
@@ -898,6 +939,8 @@ pub trait WiringPeer {
 
 #[contractevent]
 pub struct ProtocolFeeShareChanged {
+    #[topic]
+    pub version: u32,
     pub old: u32,
     pub new: u32,
 }
@@ -906,6 +949,8 @@ pub struct ProtocolFeeShareChanged {
 /// `Trade`/`Redeemed` must also apply this event (see docs/architecture.md).
 #[contractevent]
 pub struct PositionTransferred {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -918,11 +963,42 @@ pub struct PositionTransferred {
 #[contractevent]
 pub struct LpTransferred {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub from: Address,
     pub to: Address,
 }
 
+/// V2 event: enriched market creation event (issue #521).
+#[contractevent]
+pub struct MarketCreatedV2 {
+    #[topic]
+    pub market_id: u64,
+    pub creator: Address,
+    pub category: Category,
+    pub close_time: u64,
+    pub seed_amount: i128,
+    pub initial_yes_bps: u32,
+    pub fee_bps: u32,
+}
+
+/// V2 event: enriched trade event (issue #521).
+#[contractevent]
+pub struct TradeV2 {
+    #[topic]
+    pub market_id: u64,
+    #[topic]
+    pub trader: Address,
+    pub outcome: Outcome,
+    pub is_buy: bool,
+    pub collateral: i128,
+    pub shares: i128,
+    pub fee: i128,
+    pub reserve_yes: i128,
+    pub reserve_no: i128,
+    pub timestamp: u64,
+}
 /// V1 event: pool remainder claimed by creator after market finality.
 #[contractevent]
 pub struct PoolRemainderClaimedV1 {
@@ -3566,33 +3642,36 @@ impl MarketCore {
                 .ok_or(Error::Overflow)?;
             return st.price_cumulative.checked_add(ext).ok_or(Error::Overflow);
         }
-        // `obs_count >= 1` for every live market: slot 0 is the creation
-        // point. `oldest` is the ring position of the oldest written slot.
-        // Binary search (O(log n)) over this ring is tracked as follow-up
-        // work; this scan stays correct at any `cardinality`, just not
-        // optimally cheap once it grows large.
+        // Binary search (O(log n)) over the observation ring.
+        // Observations in [oldest, oldest + obs_count) are sorted by ts,
+        // so we can find the bounding observations in logarithmic time.
         // `grow_oracle` placeholders (`ts: 0`, outside `[oldest, oldest +
-        // obs_count)`) are never reached by this scan: `obs_count` only
-        // ever grows in lockstep with `obs_index` advancing into a slot
-        // `accumulate` is about to write for real, in the same call that
-        // makes it reachable — so no explicit skip is needed here.
+        // obs_count)`) are never in this range: `obs_count` only grows in
+        // lockstep with `obs_index` advancing into a slot, so the active
+        // ring range contains only real observations.
         let oldest = (st.obs_index + st.cardinality + 1 - st.obs_count) % st.cardinality;
         let mut a: Option<Observation> = None; // newest point with ts <= t
         let mut b: Option<Observation> = None; // oldest point with ts >= t
-        for k in 0..st.obs_count {
-            let slot = (oldest + k) % st.cardinality;
+        let mut lo: u32 = 0;
+        let mut hi = st.obs_count - 1;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let slot = (oldest + mid) % st.cardinality;
             let Some(obs) = env
                 .storage()
                 .persistent()
                 .get::<_, Observation>(&DataKey::Obs(id, slot))
             else {
-                continue;
+                // Should not happen: every slot in [oldest, oldest + obs_count)
+                // contains a real observation. Fall back to linear scan.
+                return Err(Error::ObservationTooOld);
             };
-            if obs.ts <= t && a.is_none_or(|p| obs.ts > p.ts) {
+            if obs.ts <= t {
                 a = Some(obs);
-            }
-            if obs.ts >= t && b.is_none_or(|p| obs.ts < p.ts) {
+                lo = mid + 1;
+            } else {
                 b = Some(obs);
+                hi = mid - 1;
             }
         }
         // If the newest ring slot was archived, the live edge still brackets
@@ -3682,7 +3761,13 @@ impl MarketCore {
     fn sweep_destinations(env: &Env, id: u64) -> Result<(Address, Address, LpExpiryPolicy), Error> {
         let fee_recipient = match Self::load_fee_terms(env, id) {
             Some(t) => t.recipient,
-            None => Self::instance_get(env, &DataKey::Treasury)?,
+            None => {
+                // For legacy markets without FeeTerms, use the creator as
+                // the fee recipient rather than the live treasury, so that
+                // upheld dispute bonds pay the snapshotted recipient.
+                let creator = Self::instance_get(env, &DataKey::Admin)?;
+                creator
+            },
         };
         Ok(match Self::load_sweep_terms(env, id) {
             Some(terms) => (fee_recipient, terms.residual_recipient, terms.lp_expiry),

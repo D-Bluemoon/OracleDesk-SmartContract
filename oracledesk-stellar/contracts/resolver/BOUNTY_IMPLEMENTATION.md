@@ -1,4 +1,10 @@
-# Bounty Implementation for Resolver (Issue #149)
+# Bounty Implementation for Resolver (Issue #149, updated by #514)
+
+> Note (#514): bounties now support multiple funders via `BountyV2`/`BountyShare`.
+> `fund_bounty` no longer rejects a different funder; it enforces a minimum first
+> contribution (`MIN_BOUNTY_CONTRIBUTION`) and `MAX_BOUNTY_FUNDERS`. Voids mark the
+> pool refundable (no push transfer) and each funder reclaims their own share.
+> Legacy `Bounty` escrows are converted on first write.
 
 This document outlines the modifications needed to add resolution bounty support to the resolver contract.
 

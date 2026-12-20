@@ -111,10 +111,16 @@ export const DEFAULT_ACTION_GRACE_SECS = 3_600n;
  * (retrying the same trace is pointless). Mirrors the registry `Error` enum.
  */
 export const TERMINAL_TRACE_ERRORS = {
+  3004: "AgentNotRegistered",
+  3006: "EmptyAction",
+  3007: "EmptyCid",
   3016: "UnknownMarket",
   3017: "MarketRequired",
   3018: "ProposalMustUseNoMarket",
   3019: "UseCanonicalAction",
+  3028: "AgentNotActive",
+  3029: "ActionTooLong",
+  3030: "CidTooLong",
   3050: "MarketClosed",
   3051: "MarketNotFinal",
   3052: "NotMarketCreator",
@@ -122,6 +128,9 @@ export const TERMINAL_TRACE_ERRORS = {
   3054: "MarketNotClosed",
   3055: "UnknownOtherAction",
 } as const;
+
+/** Terminal errors that mean the *agent* itself is unusable, not just this trace. */
+export const AGENT_LEVEL_TRACE_ERRORS: ReadonlySet<TraceRejection> = new Set(["AgentNotRegistered", "AgentNotActive"]);
 
 export type TraceRejection = (typeof TERMINAL_TRACE_ERRORS)[keyof typeof TERMINAL_TRACE_ERRORS];
 

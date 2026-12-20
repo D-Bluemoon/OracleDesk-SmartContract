@@ -8,7 +8,22 @@
     "kind": "self-issued",
     "code": "USDC"
   },
+  "admin": {
+    "handover": true,
+    "to": "${contracts.timelock}"
+  },
   "contracts": {
+    "timelock": {
+      "wasm": "target/wasm32v1-none/release/timelock.wasm",
+      "args": {
+        "admin": "${identities.deployer}",
+        "proposer": "${identities.deployer}",
+        "canceller": "${identities.deployer}",
+        "executor": "${identities.deployer}",
+        "emergency": "${identities.deployer}",
+        "default_delay": "86400"
+      }
+    },
     "market_core": {
       "wasm": "target/wasm32v1-none/release/market_core.wasm",
       "args": {
@@ -36,13 +51,58 @@
         "market_core": "${contracts.market_core}",
         "max_trade": "2000000000",
         "max_market": "5000000000",
-        "max_daily": "10000000000"
+        "max_daily": "10000000000",
+        "max_net_exposure": "10000000000",
+        "config_delay": "86400",
+        "max_drawdown": "50000000000",
+        "window_days": 7,
+        "creation_policy": {
+          "max_seed": "5000000000",
+          "max_markets_per_window": 20,
+          "creation_window_secs": "86400",
+          "min_close_horizon": "60",
+          "max_close_horizon": "7776000",
+          "allowed_categories": 63
+        }
       }
     },
     "reasoning_registry": {
       "wasm": "target/wasm32v1-none/release/reasoning_registry.wasm",
       "args": {
-        "admin": "${identities.deployer}"
+        "admin": "${identities.deployer}",
+        "market_core": "${contracts.market_core}"
+      }
+    },
+    "signer_stake": {
+      "wasm": "target/wasm32v1-none/release/signer_stake.wasm",
+      "args": {
+        "admin": "${contracts.timelock}",
+        "token": "${contracts.usdc}",
+        "resolver": "${contracts.resolver}",
+        "min_stake": "100000000",
+        "unbond_delay": "86400",
+        "equivocation_slash_bps": 5000,
+        "liveness_slash_bps": 1000,
+        "reporter_reward_bps": 1000,
+        "slash_recipient": "${identities.deployer}"
+      }
+    },
+    "router": {
+      "wasm": "target/wasm32v1-none/release/router.wasm",
+      "args": {
+        "market_core": "${contracts.market_core}",
+        "resolver": "${contracts.resolver}",
+        "reasoning_registry": "${contracts.reasoning_registry}"
+      }
+    },
+    "test_oracle": {
+      "wasm": "target/wasm32v1-none/release/test_oracle.wasm",
+      "args": {
+        "admin": "${identities.deployer}",
+        "base": { "Other": "USD" },
+        "decimals": 14,
+        "resolution": 300,
+        "period": "86400"
       }
     }
   },
