@@ -12,8 +12,9 @@
 //! - See `docs/fpmm-economics.md` for the proofs of the rounding, LP-loss and
 //!   no-arbitrage claims made here (checked by `model/fpmm_bounds.py`).
 //! - `MAX_SETS` bounds market size so that any product of two quantities
-//!   (both <= 1e15) is <= 1e30, far below `i128::MAX` (~1.7e38). Every
-//!   multiplication is still `checked_*` as a second line of defence.
+//!   (both <= 1_000_000_000_000_000 = 1e15) is <= 1e30, far below
+//!   `i128::MAX` (~1.7e38). Every multiplication is still `checked_*` as a
+//!   second line of defence.
 //!
 //! Headroom for `calc_sell_shares`: with b = shares_in + r_sold + r_other
 //! and every term <= MAX_SETS = 1e15, b <= 3e15 and b^2 <= 9e30. The
@@ -21,7 +22,7 @@
 //! The 256-bit widening issue must revisit this bound if MAX_SETS grows.
 
 pub const BPS: i128 = 10_000;
-pub const MAX_SETS: i128 = 1_000_000_000_000_000_000; // 1e15 = 100M USDC (7 dp)
+pub const MAX_SETS: i128 = 1_000_000_000_000_000; // 1e15 = 100M USDC (7 dp)
 pub const MIN_PROB_BPS: u32 = 100; // 1%
 pub const MAX_PROB_BPS: u32 = 9_900; // 99%
 
@@ -278,7 +279,7 @@ pub fn calc_sell_shares(
     if shares_in <= 0 || r_sold <= 0 || r_other <= 0 || (fee_bps as i128) >= BPS {
         return Err(MathError::InvalidInput);
     }
-    // b = r_sold + shares_in + r_other, all terms <= MAX_SETS, so b <= 3e15.
+    // b = r_sold + shares_in + r_other, all terms <= MAX_SETS = 1e15, so b <= 3e15.
     let b = r_sold
         .checked_add(shares_in.checked_add(r_other).ok_or(MathError::Overflow)?)
         .ok_or(MathError::Overflow)?;

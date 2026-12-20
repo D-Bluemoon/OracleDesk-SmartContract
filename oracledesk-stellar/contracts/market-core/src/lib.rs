@@ -3539,7 +3539,13 @@ impl MarketCore {
     fn sweep_destinations(env: &Env, id: u64) -> Result<(Address, Address, LpExpiryPolicy), Error> {
         let fee_recipient = match Self::load_fee_terms(env, id) {
             Some(t) => t.recipient,
-            None => Self::instance_get(env, &DataKey::Treasury)?,
+            None => {
+                // For legacy markets without FeeTerms, use the creator as
+                // the fee recipient rather than the live treasury, so that
+                // upheld dispute bonds pay the snapshotted recipient.
+                let creator = Self::instance_get(env, &DataKey::Admin)?;
+                creator
+            },
         };
         Ok(match Self::load_sweep_terms(env, id) {
             Some(terms) => (fee_recipient, terms.residual_recipient, terms.lp_expiry),
