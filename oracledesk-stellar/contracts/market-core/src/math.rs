@@ -1343,3 +1343,10 @@ mod vectors {
         }
     }
 }
+
+// Ring slot helper for binary search over the oracle ring.
+// Given the oldest slot index, logical position k (0 = oldest), and cardinality,
+// returns the physical slot index in the persistent storage ring.
+pub fn ring_slot(oldest: u32, k: u32, cardinality: u32) -> u32 {
+    ((oldest as u64 + k as u64) % cardinality as u64) as u32
+}

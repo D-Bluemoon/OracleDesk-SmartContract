@@ -327,8 +327,18 @@ impl SignerStakeContract {
         }
 
         let mut bond = Self::get_bond(&env, &signer);
-        let slash_amount = bond
+        // Only the available (non-unbonded) stake can be slashed.
+        // `request_unbond` moves stake from `amount` into `unbond_amount`,
+        // which remains locked until `unbond_at`. Slashing the full `amount`
+        // would make the stake un-slashable during the unbonding window;
+        // instead we slash from the available portion.
+        let available = bond
             .amount
+            .checked_sub(bond.unbond_amount)
+            .unwrap_or_else(|| {
+                panic_with_error!(&env, Error::InsufficientSlashAmount);
+            });
+        let slash_amount = available
             .checked_mul(bps as i128)
             .unwrap_or_else(|| {
                 panic_with_error!(&env, Error::SlashAmountTooLarge);
@@ -338,8 +348,8 @@ impl SignerStakeContract {
                 panic_with_error!(&env, Error::InsufficientSlashAmount);
             });
 
-        if slash_amount <= 0 || slash_amount > bond.amount {
-            panic_with_error!(&env, Error::SlashAmountTooLarge);
+        if slash_amount <= 0 {
+            panic_with_error!(&env, Error::InsufficientSlashAmount);
         }
 
         bond.amount = bond.amount.checked_sub(slash_amount).unwrap_or_else(|| {
@@ -358,11 +368,32 @@ impl SignerStakeContract {
             .extend_ttl(&DataKey::Bond(signer.clone()), BUMP_THRESHOLD, BUMP_TO);
 
         let token_client = token::Client::new(&env, &config.token);
+        // Pay the slash recipient.
         token_client.transfer(
             &env.current_contract_address(),
             &config.slash_recipient,
             &slash_amount,
         );
+
+        // Pay reporter reward if a reporter was provided.
+        if let Some(reporter) = reporter {
+            let reward = slash_amount
+                .checked_mul(config.reporter_reward_bps as i128)
+                .unwrap_or_else(|| {
+                    panic_with_error!(&env, Error::SlashAmountTooLarge);
+                })
+                .checked_div(10_000)
+                .unwrap_or_else(|| {
+                    panic_with_error!(&env, Error::InsufficientSlashAmount);
+                });
+            if reward > 0 {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &reporter,
+                    &reward,
+                );
+            }
+        }
 
         let reason = Symbol::new(&env, "slashed");
         Slashed {
