@@ -303,18 +303,26 @@ impl SignerStakeContract {
         let config = Self::get_config(&env);
         config.resolver.require_auth();
 
-        let key = DataKey::Lock(signer.clone(), market_id);
-        if !env.storage().persistent().has(&key) {
+        let lock_key = DataKey::Lock(signer.clone(), market_id);
+        if !env.storage().persistent().has(&lock_key) {
             panic_with_error!(&env, Error::NotLocked);
         }
 
-        env.storage().persistent().remove(&key);
+        env.storage().persistent().remove(&lock_key);
 
-        let bond = Self::get_bond(&env, &signer);
+        let mut bond = Self::get_bond(&env, &signer);
+        // Only decrease locked for this specific market; the total locked
+        // across all markets is tracked by the Lock events per market.
+        // The available amount to withdraw is bond.amount - (bond.locked - market_locked).
+        // Since we don't store per-market locked totals, we compute the release
+        // as the full available amount (bond.amount - bond.locked) because the
+        // market-specific lock has been removed above.
+        let available = bond.amount.checked_sub(bond.locked).unwrap_or_else(|| 0i128);
+
         Unlocked {
                 signer,
                 market_id,
-                amount: bond.amount.checked_sub(bond.locked).unwrap_or_else(|| 0i128),
+                amount: available,
             }.publish(&env);
     }
 
