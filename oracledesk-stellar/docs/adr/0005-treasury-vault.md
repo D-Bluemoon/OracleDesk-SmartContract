@@ -409,6 +409,26 @@ The successor indexes received markets immediately, so their carried positions
 and cost basis are valued from the first ledger. Packets are versioned,
 authenticated by the predecessor, and idempotent.
 
+#### NAV during migration
+
+`compute_nav` adds a *carried* term for whatever the successor reports as this
+vault's balance (`assets_of`). The successor is chosen by an admin call, so
+that term is bounded by `MigrationCarriedBasis`: the floor value of every
+packet `migrate_markets` sent plus the idle collateral `migrate_idle` sent.
+The carried value is `min(successor_reported, basis)`, and the read goes
+through `try_assets_of`, so a trapping, malformed or negative report
+contributes zero instead of bricking withdrawals and settlement. Over-reporting
+emits `MigrationCarriedCapped { reported, basis }` from `request_withdraw`,
+`migrate_markets` and `migrate_idle`; `migration_carried()` exposes
+`(basis, reported, carried_used)` for operators.
+
+Using the packet's own floor as the basis means NAV cannot jump at the moment
+of migration in either direction. The asymmetry is deliberate: if migrated
+positions later resolve in the vault's favour the successor's honest report
+exceeds the basis and the old vault under-reports, but remaining holders
+realise that gain through `exit_to_successor`, which is share-based and
+ignores NAV.
+
 
 ### Core switches and retirement (#320)
 

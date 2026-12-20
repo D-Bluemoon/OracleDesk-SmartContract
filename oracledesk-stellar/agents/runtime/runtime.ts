@@ -237,6 +237,7 @@ export class Runtime {
       this.inFlight++;
       this.pending.set(id, intent);
       try {
+        return await fn();
         return await submitScope.run(
           { intent, source, task: opts?.task ?? intent, actionClass: opts?.actionClass },
           () => fn(),

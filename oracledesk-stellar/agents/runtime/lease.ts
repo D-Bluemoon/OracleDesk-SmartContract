@@ -33,6 +33,8 @@ export interface LeaseRecord {
   token: string;
   /** Monotonic local fencing epoch. */
   epoch?: string;
+  /** Last envelope hash this holder was about to send (OC29 recovery input). */
+  inflight?: { epoch: string; hash: string | null; at: number };
 }
 
 export interface Fence {
@@ -174,7 +176,21 @@ export class FileLease implements FencedLease {
     }
   }
 
-  async noteInflight(_f: Fence, _hash: string | null): Promise<void> {}
+  /**
+   * Records the envelope this holder is about to send, but only while it still
+   * holds `f`: `assertHeld` reads the file, so a takeover throws before the
+   * write and the record never claims an inflight we do not own.
+   */
+  async noteInflight(f: Fence, hash: string | null): Promise<void> {
+    await this.assertHeld(f);
+    if (!this.record) throw new FenceLostError(f);
+    const next: LeaseRecord = {
+      ...this.record,
+      inflight: { epoch: f.epoch.toString(), hash, at: this.now() },
+    };
+    await this.replace(next);
+    this.record = next;
+  }
 
   /** Rewrites the heartbeat; reports loss if someone else now holds the file. */
   async heartbeat(): Promise<void> {

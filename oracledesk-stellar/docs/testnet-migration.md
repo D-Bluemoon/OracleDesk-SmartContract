@@ -29,6 +29,21 @@ already migrated.
 
 The migration journal is `deployments/testnet-migration.json`. Completed steps are skipped on rerun. A step is successful only after its postcondition check passes.
 
+## Custody-migration checks
+
+When a treasury hands its book to a successor vault (`begin_migration` →
+`migrate_markets` → `migrate_idle`):
+
+- Read `migration_carried()` after every step. `reported` must be greater than
+  or equal to `basis` before any withdrawals are encouraged; a lower value
+  means the successor holds less than this vault sent it, and a higher one is
+  capped away by NAV.
+- A `MigrationCarriedCapped { reported, basis }` event means the successor is
+  over-reporting. Stop, investigate the successor, and do not price burns at
+  the inflated NAV until the report matches reality.
+- `basis` is zero until assets actually move, and `cancel_migration` only
+  works in that `Announced` phase.
+
 ## Rollback
 
 - Before generation 2 deployment: unpause the legacy treasury and stop using the reviewed settlement plan if no state-changing step has committed.
