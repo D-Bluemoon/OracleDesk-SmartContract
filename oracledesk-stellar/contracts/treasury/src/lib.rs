@@ -290,6 +290,50 @@ pub struct PendingConfig {
     pub executable_at: u64,
 }
 
+/// How long a delayed admin op stays executable after `executable_at`
+/// before it lapses (#500).
+pub const OP_EXPIRY_SECS: u64 = 7 * DAY_SECONDS;
+
+/// Capital-moving and breaker-weakening admin powers. Each goes through
+/// `propose_op` -> `config_delay()` -> `execute_op` (#500) and is
+/// re-validated against current state when it executes.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdminOp {
+    /// Point the vault at a lending pool with an allocation ceiling.
+    SetYieldVenue(Address, i128),
+    /// Supply idle collateral to the venue that was live at proposal time.
+    AllocateToYield(i128),
+    /// `(max_drawdown, window_days)`.
+    SetDrawdownConfig(i128, u32),
+    /// Zero the realized-PnL window. Refused while the breaker is tripped.
+    ResetPnlWindow,
+    /// Raise (or, with 0, remove) the network-wide data-budget ceiling.
+    RaiseDataGlobalCap(i128),
+}
+
+impl AdminOp {
+    /// The `DataKey::PendingOp` slot: one pending op per kind.
+    pub fn kind(&self) -> u32 {
+        match self {
+            AdminOp::SetYieldVenue(..) => 0,
+            AdminOp::AllocateToYield(_) => 1,
+            AdminOp::SetDrawdownConfig(..) => 2,
+            AdminOp::ResetPnlWindow => 3,
+            AdminOp::RaiseDataGlobalCap(_) => 4,
+        }
+    }
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingAdminOp {
+    pub op: AdminOp,
+    pub proposed_at: u64,
+    pub executable_at: u64,
+    pub expires_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingAgent {
@@ -806,8 +850,12 @@ pub enum DataKey {
     ExitFloor(u64),
     DefaultExitFloor,
     Unwound(u64),
-    // Delayed admin operations (#250), keyed by op-kind discriminant.
+    // Delayed admin operations (#250, #500), keyed by `AdminOp::kind`.
     PendingOp(u32),
+    /// Monotonic id handed out by `propose_op` (#500).
+    OpNonce,
+    /// The yield pool a pending `AllocateToYield` was proposed against (#500).
+    PendingOpVenue,
     // Correlation caps and exposure (#259).
     CorrelationCaps,
     PendingCorrelation,
@@ -1227,6 +1275,9 @@ pub enum Error {
     /// The trace's agent passed the registry's missed-reveal limit
     /// (registry `RevealPenaltyActive = 3063`).
     TraceRevealPenalty = 2133,
+    /// A pending `AllocateToYield` was proposed against a different yield
+    /// venue than the one now configured (#500).
+    VenueChanged = 2134,
 }
 
 #[contractevent]
@@ -1743,6 +1794,43 @@ pub struct YieldRebalanced {
 pub struct VenueImpaired {
     pub impaired: bool,
     pub failures: u32,
+}
+
+/// A delayed admin op was queued (#500). `nonce` tells two proposals of the
+/// same kind apart.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminOpProposed {
+    #[topic]
+    pub kind: u32,
+    pub nonce: u64,
+    pub op: AdminOp,
+    pub executable_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminOpExecuted {
+    #[topic]
+    pub kind: u32,
+    pub op: AdminOp,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminOpCancelled {
+    #[topic]
+    pub kind: u32,
+    pub op: AdminOp,
+}
+
+/// A pending op was executed after `expires_at`: cleared, never applied.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminOpExpired {
+    #[topic]
+    pub kind: u32,
+    pub op: AdminOp,
 }
 
 #[contractevent]
@@ -2539,20 +2627,24 @@ impl Treasury {
         Ok(())
     }
 
-    /// Sets the network-wide global ceiling for all data budgets. Admin only.
-    /// Setting `cap` to 0 removes the ceiling.
+    /// Lowers the network-wide ceiling for all data budgets. Admin only and
+    /// instant, because it only tightens: `cap` must be positive and below
+    /// the current ceiling (any positive cap tightens "no ceiling").
+    /// Raising or removing the ceiling is `AdminOp::RaiseDataGlobalCap`,
+    /// which waits `config_delay()` (#500).
     pub fn set_data_global_cap(env: Env, cap: i128) -> Result<(), Error> {
         Self::require_admin(&env)?;
         if cap < 0 {
             return Err(Error::InvalidConfig);
         }
-        if cap == 0 {
-            env.storage().persistent().remove(&DataKey::DataGlobalCap);
-        } else {
-            env.storage()
-                .persistent()
-                .set(&DataKey::DataGlobalCap, &cap);
+        let current: Option<i128> = env.storage().persistent().get(&DataKey::DataGlobalCap);
+        let lowers = cap > 0 && current.is_none_or(|c| cap < c);
+        if !lowers {
+            return Err(Error::PolicyLoosening);
         }
+        env.storage()
+            .persistent()
+            .set(&DataKey::DataGlobalCap, &cap);
         Ok(())
     }
 
@@ -4876,46 +4968,6 @@ impl Treasury {
         Ok(())
     }
 
-    pub fn reset_pnl_window(env: Env) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        let cfg = Self::load_drawdown_cfg(&env)?;
-        let head_day = env.ledger().timestamp() / DAY_SECONDS;
-        env.storage().instance().set(
-            &DataKey::PnlDays,
-            &Self::empty_pnl_days(&env, head_day, cfg.window_days),
-        );
-        let admin = env.storage().instance().get(&DataKey::Admin).unwrap();
-        PnlWindowReset { admin }.publish(&env);
-        Ok(())
-    }
-
-    pub fn set_drawdown_config(
-        env: Env,
-        max_drawdown: i128,
-        window_days: u32,
-    ) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        Self::validate_drawdown_config(max_drawdown, window_days)?;
-        let prev_window = env
-            .storage()
-            .instance()
-            .get::<_, DrawdownConfig>(&DataKey::DrawdownCfg)
-            .map(|c| c.window_days);
-        let cfg = DrawdownConfig {
-            max_drawdown,
-            window_days,
-        };
-        env.storage().instance().set(&DataKey::DrawdownCfg, &cfg);
-        if prev_window != Some(window_days) || !env.storage().instance().has(&DataKey::PnlDays) {
-            let head_day = env.ledger().timestamp() / DAY_SECONDS;
-            env.storage().instance().set(
-                &DataKey::PnlDays,
-                &Self::empty_pnl_days(&env, head_day, window_days),
-            );
-        }
-        Ok(())
-    }
-
     pub fn get_creation_policy(env: Env) -> Result<CreationPolicy, Error> {
         Self::load_creation_policy(&env)
     }
@@ -4963,43 +5015,99 @@ impl Treasury {
         Ok(())
     }
 
-    // ----- Blend lending & yield ---------------------------------------------
+    // ----- delayed admin ops (#500) -------------------------------------------
 
-    pub fn set_yield_venue(env: Env, pool: Address, max_allocation: i128) -> Result<(), Error> {
+    /// Queues a capital-moving or breaker-weakening admin op. It becomes
+    /// executable after `config_delay()` (the same floor as `propose_config`)
+    /// and lapses `OP_EXPIRY_SECS` later. Only static checks run here; every
+    /// op is re-validated against live state by `execute_op`.
+    pub fn propose_op(env: Env, op: AdminOp) -> Result<u64, Error> {
         Self::require_admin(&env)?;
-        if max_allocation <= 0 {
-            return Err(Error::InvalidAmount);
+        Self::validate_op(&env, &op)?;
+        let kind = op.kind();
+        let key = DataKey::PendingOp(kind);
+        if env.storage().instance().has(&key) {
+            return Err(Error::ProposalPending);
         }
-        let principal: i128 = env
+        if let AdminOp::AllocateToYield(_) = op {
+            // Bind the allocation to the venue live now, so a later
+            // `SetYieldVenue` cannot redirect it.
+            let venue = Self::venue(&env).ok_or(Error::YieldDisabled)?;
+            env.storage()
+                .instance()
+                .set(&DataKey::PendingOpVenue, &venue.pool);
+        }
+        let executable_at = Self::unlock_time(&env)?;
+        let pending = PendingAdminOp {
+            op: op.clone(),
+            proposed_at: env.ledger().timestamp(),
+            executable_at,
+            expires_at: executable_at.saturating_add(OP_EXPIRY_SECS),
+        };
+        env.storage().instance().set(&key, &pending);
+        let nonce: u64 = env
             .storage()
             .instance()
-            .get(&DataKey::YieldPrincipal)
-            .unwrap_or(0);
-        if principal > 0 {
-            return Err(Error::VenueHasPrincipal);
-        }
-        let venue = YieldVenue {
-            pool: pool.clone(),
-            max_allocation,
-            enabled: true,
-        };
-        env.storage().instance().set(&DataKey::YieldVenue, &venue);
-        // A new venue starts with a clean health record (#366).
-        env.storage().instance().set(
-            &DataKey::VenueHealth,
-            &VenueHealth {
-                failures: 0,
-                window_start: env.ledger().timestamp(),
-                impaired: false,
-            },
-        );
-        YieldVenueSet {
-            pool,
-            max_allocation,
+            .get::<_, u64>(&DataKey::OpNonce)
+            .unwrap_or(0)
+            .saturating_add(1);
+        env.storage().instance().set(&DataKey::OpNonce, &nonce);
+        AdminOpProposed {
+            kind,
+            nonce,
+            op,
+            executable_at,
         }
         .publish(&env);
+        Ok(nonce)
+    }
+
+    /// Applies a pending op once its delay has passed. Permissionless: the
+    /// admin's authority was exercised at proposal time. An op past
+    /// `expires_at` is cleared and reported with `AdminOpExpired` and
+    /// returns `Ok(())` so the removal persists; it is never applied.
+    pub fn execute_op(env: Env, kind: u32) -> Result<(), Error> {
+        let key = DataKey::PendingOp(kind);
+        let p: PendingAdminOp = env
+            .storage()
+            .instance()
+            .get(&key)
+            .ok_or(Error::NoPendingOp)?;
+        let now = env.ledger().timestamp();
+        if now < p.executable_at {
+            return Err(Error::OpNotReady);
+        }
+        if now > p.expires_at {
+            Self::clear_op(&env, kind);
+            AdminOpExpired { kind, op: p.op }.publish(&env);
+            return Ok(());
+        }
+        // Apply before clearing: `AllocateToYield` reads its bound venue
+        // from the pending slot. A failed apply reverts, leaving it pending.
+        Self::apply_op(&env, &p.op)?;
+        Self::clear_op(&env, kind);
+        AdminOpExecuted { kind, op: p.op }.publish(&env);
         Ok(())
     }
+
+    /// Drops a pending op. Admin only.
+    pub fn cancel_op(env: Env, kind: u32) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        let p: PendingAdminOp = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingOp(kind))
+            .ok_or(Error::NoPendingOp)?;
+        Self::clear_op(&env, kind);
+        AdminOpCancelled { kind, op: p.op }.publish(&env);
+        Ok(())
+    }
+
+    pub fn pending_op(env: Env, kind: u32) -> Option<PendingAdminOp> {
+        env.storage().instance().get(&DataKey::PendingOp(kind))
+    }
+
+    // ----- Blend lending & yield ---------------------------------------------
 
     /// #366: the active liquidity policy (bands, floor, impairment trigger).
     pub fn liquidity_policy(env: Env) -> LiquidityPolicy {
@@ -5093,13 +5201,6 @@ impl Treasury {
         }
         .publish(&env);
         Ok(())
-    }
-
-    /// Admin supply into Blend: a thin gate over the keeper-callable
-    /// `supply_to_yield`, which enforces the caps and the liquidity policy.
-    pub fn allocate_to_yield(env: Env, amount: i128) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        Self::supply_to_yield(&env, amount)
     }
 
     /// #366: admin recall. Routes through `recall_up_to`, so a pool that can
@@ -5206,21 +5307,6 @@ impl Treasury {
         }
         .publish(&env);
         Ok(report)
-    }
-
-    pub fn withdraw(env: Env, to: Address, amount: i128) -> Result<(), Error> {
-        Self::require_admin(&env)?;
-        if amount <= 0 {
-            return Err(Error::InvalidAmount);
-        }
-        let global = Self::load_global(&env)?;
-        Self::ensure_spendable(&env, &global, amount)?;
-        token::TokenClient::new(&env, &global.collateral).transfer(
-            &env.current_contract_address(),
-            &to,
-            &amount,
-        );
-        Ok(())
     }
 
     // ----- migration ---------------------------------------------------------
@@ -7709,6 +7795,158 @@ impl Treasury {
         Ok(())
     }
 
+    /// Static checks for `propose_op`; live-state checks are in `apply_op`.
+    fn validate_op(_env: &Env, op: &AdminOp) -> Result<(), Error> {
+        match op {
+            AdminOp::SetYieldVenue(_, max) if *max <= 0 => Err(Error::InvalidAmount),
+            AdminOp::AllocateToYield(amount) if *amount <= 0 => Err(Error::InvalidAmount),
+            AdminOp::SetDrawdownConfig(max, days) => Self::validate_drawdown_config(*max, *days),
+            AdminOp::RaiseDataGlobalCap(cap) if *cap < 0 => Err(Error::InvalidConfig),
+            _ => Ok(()),
+        }
+    }
+
+    fn clear_op(env: &Env, kind: u32) {
+        env.storage().instance().remove(&DataKey::PendingOp(kind));
+        if kind == (AdminOp::AllocateToYield(0)).kind() {
+            env.storage().instance().remove(&DataKey::PendingOpVenue);
+        }
+    }
+
+    /// Applies a matured op after re-validating it against live state.
+    fn apply_op(env: &Env, op: &AdminOp) -> Result<(), Error> {
+        match op.clone() {
+            AdminOp::SetYieldVenue(pool, max_allocation) => {
+                Self::apply_set_yield_venue(env, pool, max_allocation)
+            }
+            AdminOp::AllocateToYield(amount) => Self::apply_allocate_to_yield(env, amount),
+            AdminOp::SetDrawdownConfig(max_drawdown, window_days) => {
+                Self::apply_set_drawdown_config(env, max_drawdown, window_days)
+            }
+            AdminOp::ResetPnlWindow => Self::apply_reset_pnl_window(env),
+            AdminOp::RaiseDataGlobalCap(cap) => {
+                if cap == 0 {
+                    env.storage().persistent().remove(&DataKey::DataGlobalCap);
+                } else {
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::DataGlobalCap, &cap);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_set_yield_venue(env: &Env, pool: Address, max_allocation: i128) -> Result<(), Error> {
+        if max_allocation <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        // Principal may have been supplied to the old venue after this op
+        // was proposed; switching now would strand it.
+        if Self::yield_principal(env) > 0 {
+            return Err(Error::VenueHasPrincipal);
+        }
+        let venue = YieldVenue {
+            pool: pool.clone(),
+            max_allocation,
+            enabled: true,
+        };
+        env.storage().instance().set(&DataKey::YieldVenue, &venue);
+        // A new venue starts with a clean health record (#366).
+        env.storage().instance().set(
+            &DataKey::VenueHealth,
+            &VenueHealth {
+                failures: 0,
+                window_start: env.ledger().timestamp(),
+                impaired: false,
+            },
+        );
+        YieldVenueSet {
+            pool,
+            max_allocation,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    fn apply_allocate_to_yield(env: &Env, amount: i128) -> Result<(), Error> {
+        let bound: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingOpVenue)
+            .ok_or(Error::VenueChanged)?;
+        let venue = Self::venue(env).ok_or(Error::YieldDisabled)?;
+        if venue.pool != bound {
+            return Err(Error::VenueChanged);
+        }
+        Self::assert_not_paused(env)?;
+        // Collateral reserved for queued withdrawal tickets never goes to yield.
+        let global = Self::load_global(env)?;
+        if Self::idle(env, &global).saturating_sub(amount) < Self::reserved(env) {
+            return Err(Error::CapitalReserved);
+        }
+        // Enabled, impairment, allocation cap and the idle floor.
+        Self::supply_to_yield(env, amount)
+    }
+
+    fn apply_set_drawdown_config(env: &Env, max_drawdown: i128, window_days: u32) -> Result<(), Error> {
+        Self::validate_drawdown_config(max_drawdown, window_days)?;
+        let old_cfg: Option<DrawdownConfig> = env.storage().instance().get(&DataKey::DrawdownCfg);
+        let now_day = env.ledger().timestamp() / DAY_SECONDS;
+        let days = match (old_cfg, env.storage().instance().get::<_, PnlDays>(&DataKey::PnlDays)) {
+            (Some(old), Some(mut days)) => {
+                // Realized-loss history is carried, never wiped: an active
+                // trip stays tripped and keeps the losses behind it.
+                Self::advance_pnl_days(&mut days, now_day, old.window_days);
+                Self::resize_pnl_days(env, &days, old.window_days, window_days)
+            }
+            _ => Self::empty_pnl_days(env, now_day, window_days),
+        };
+        env.storage().instance().set(
+            &DataKey::DrawdownCfg,
+            &DrawdownConfig {
+                max_drawdown,
+                window_days,
+            },
+        );
+        env.storage().instance().set(&DataKey::PnlDays, &days);
+        Ok(())
+    }
+
+    /// Rebuilds the PnL ring for `new_len` days, keeping the newest
+    /// `min(old_len, new_len)` buckets: walks back from `head_idx`.
+    fn resize_pnl_days(env: &Env, days: &PnlDays, old_len: u32, new_len: u32) -> PnlDays {
+        let mut out = Self::empty_pnl_days(env, days.head_day, new_len);
+        let keep = old_len.min(new_len);
+        for back in 0..keep {
+            let src = (days.head_idx + old_len - back) % old_len;
+            let dst = (new_len - back) % new_len;
+            out.amounts.set(dst, days.amounts.get(src).unwrap_or(0));
+        }
+        out
+    }
+
+    fn apply_reset_pnl_window(env: &Env) -> Result<(), Error> {
+        // A reset must not launder an active halt.
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::DrawdownTripped)
+            .unwrap_or(false)
+        {
+            return Err(Error::DrawdownTripped);
+        }
+        let cfg = Self::load_drawdown_cfg(env)?;
+        let head_day = env.ledger().timestamp() / DAY_SECONDS;
+        env.storage().instance().set(
+            &DataKey::PnlDays,
+            &Self::empty_pnl_days(env, head_day, cfg.window_days),
+        );
+        let admin = env.storage().instance().get(&DataKey::Admin).unwrap();
+        PnlWindowReset { admin }.publish(env);
+        Ok(())
+    }
+
     fn validate_drawdown_config(max_drawdown: i128, window_days: u32) -> Result<(), Error> {
         if max_drawdown <= 0 {
             return Err(Error::InvalidDrawdownConfig);
@@ -8696,6 +8934,35 @@ mod test {
         token: Address,
         market_core: MarketCoreClient<'static>,
         market_id: u64,
+    }
+
+    /// Runs a delayed admin op the way production does (#500): propose as
+    /// admin, move the clock past `config_delay()`, execute permissionlessly.
+    fn try_run_op(f: &Fixture, op: AdminOp) -> Result<(), Error> {
+        let kind = op.kind();
+        f.treasury.propose_op(&op);
+        let p = f.treasury.pending_op(&kind).unwrap();
+        if f.env.ledger().timestamp() < p.executable_at {
+            f.env.ledger().set_timestamp(p.executable_at);
+        }
+        match f.treasury.try_execute_op(&kind) {
+            Ok(_) => Ok(()),
+            Err(Ok(e)) => Err(e),
+            Err(Err(e)) => panic!("execute_op host error: {e:?}"),
+        }
+    }
+
+    fn run_op(f: &Fixture, op: AdminOp) {
+        try_run_op(f, op).unwrap();
+    }
+
+    /// Moves collateral out of the treasury to shrink idle liquidity in
+    /// tests (there is no admin withdraw since #500).
+    fn drain_idle(f: &Fixture, amount: i128) {
+        let sink = Address::generate(&f.env);
+        f.env.as_contract(&f.treasury_id, || {
+            token::TokenClient::new(&f.env, &f.token).transfer(&f.treasury_id, &sink, &amount);
+        });
     }
 
     fn fixture() -> Fixture {
@@ -13007,7 +13274,7 @@ mod test {
     fn drawdown_breach_pauses_buys_but_allows_reduce_only_sells() {
         let f = fixture_with_caps(200 * USDC, 500 * USDC, 600 * USDC);
         // Lower max_drawdown to 15 USDC
-        f.treasury.set_drawdown_config(&(15 * USDC), &7u32);
+        run_op(&f, AdminOp::SetDrawdownConfig(15 * USDC, 7u32));
 
         // Buy on market 1 (to lose) and market 2 (to sell)
         let cost = 20 * USDC;
@@ -13071,7 +13338,7 @@ mod test {
     #[test]
     fn resume_requires_acknowledgement_after_drawdown() {
         let f = fixture();
-        f.treasury.set_drawdown_config(&(15 * USDC), &7u32);
+        run_op(&f, AdminOp::SetDrawdownConfig(15 * USDC, 7u32));
         let cost = 20 * USDC;
         f.treasury
             .agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &cost, &0);
@@ -13152,10 +13419,11 @@ mod test {
     }
 
     #[test]
-    fn set_drawdown_config_wrong_caller_rejected() {
+    fn admin_op_propose_wrong_caller_rejected() {
         let f = fixture();
         f.env.set_auths(&[]);
         let bad = Address::generate(&f.env);
+        let op = AdminOp::SetDrawdownConfig(50 * USDC, 7u32);
         assert!(f
             .treasury
             .mock_auths(&[MockAuth {
@@ -13163,12 +13431,13 @@ mod test {
                 invoke: &MockAuthInvoke {
                     contract: &f.treasury_id,
                     sub_invokes: &[],
-                    fn_name: "set_drawdown_config",
-                    args: (50 * USDC, 7u32).into_val(&f.env),
+                    fn_name: "propose_op",
+                    args: (op.clone(),).into_val(&f.env),
                 },
             }])
-            .try_set_drawdown_config(&(50 * USDC), &7u32)
+            .try_propose_op(&op)
             .is_err());
+        assert_eq!(f.treasury.pending_op(&op.kind()), None);
     }
 
     #[test]
@@ -13180,11 +13449,12 @@ mod test {
         let before = f.treasury.window_pnl();
         assert_eq!(before, -(25 * USDC));
 
-        f.treasury.set_drawdown_config(&(80 * USDC), &7u32);
+        run_op(&f, AdminOp::SetDrawdownConfig(80 * USDC, 7u32));
         assert_eq!(f.treasury.window_pnl(), before);
 
-        f.treasury.set_drawdown_config(&(80 * USDC), &8u32);
-        assert_eq!(f.treasury.window_pnl(), 0);
+        // #500: a resize carries the newest days instead of wiping them.
+        run_op(&f, AdminOp::SetDrawdownConfig(80 * USDC, 8u32));
+        assert_eq!(f.treasury.window_pnl(), before);
     }
 
     #[test]
@@ -13675,9 +13945,9 @@ mod test {
     fn allocate_moves_tokens_to_pool_and_updates_principal() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(200 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
 
-        f.treasury.allocate_to_yield(&(100 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
         let breakdown = f.treasury.capital_breakdown();
         assert_eq!(breakdown.yield_principal, 100 * USDC);
         assert_eq!(breakdown.yield_value, 100 * USDC);
@@ -13690,10 +13960,10 @@ mod test {
     fn allocate_rejects_above_max_allocation() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(50 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 50 * USDC));
 
-        let err = f.treasury.try_allocate_to_yield(&(60 * USDC));
-        assert_eq!(err, Err(Ok(Error::YieldCapExceeded)));
+        let err = try_run_op(&f, AdminOp::AllocateToYield(60 * USDC));
+        assert_eq!(err, Err(Error::YieldCapExceeded));
     }
 
     #[test]
@@ -13702,19 +13972,19 @@ mod test {
         let pool = f.env.register(MockBlendPool, ());
         // total treasury balance is 1000 USDC, max_daily is 60 USDC
         // max allocation set to 1000 USDC, but allocating 960 USDC leaves only 40 USDC < 60 USDC max_daily
-        f.treasury.set_yield_venue(&pool, &(1000 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 1000 * USDC));
 
-        let err = f.treasury.try_allocate_to_yield(&(950 * USDC));
-        assert_eq!(err, Err(Ok(Error::DailyCapExceeded)));
+        let err = try_run_op(&f, AdminOp::AllocateToYield(950 * USDC));
+        assert_eq!(err, Err(Error::DailyCapExceeded));
     }
 
     #[test]
     fn agent_buy_withdraws_shortfall_from_yield_atomically() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
         // Allocate 940 USDC to yield, leaving only 60 USDC liquid
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
 
         // Buy with 20 USDC
         let shares = f
@@ -13727,11 +13997,11 @@ mod test {
     fn agent_buy_reverts_entirely_when_pool_withdraw_fails() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
 
         // Withdraw 50 USDC from treasury so liquid is only 10 USDC (less than 20 USDC needed)
-        f.treasury.withdraw(&f.admin, &(50 * USDC));
+        drain_idle(&f, 50 * USDC);
 
         // Set mock pool to fail withdrawals
         MockBlendPoolClient::new(&f.env, &pool).set_fail_withdraw(&true);
@@ -13747,8 +14017,8 @@ mod test {
     fn cap_failure_after_jit_withdraw_reverts_withdraw_too() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
 
         // Max trade is 20 USDC. Try buying 25 USDC (> max_trade)
         let err = f
@@ -13761,9 +14031,9 @@ mod test {
     fn under_delivering_pool_is_handled_by_buffer() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
-        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
+        drain_idle(&f, 50 * USDC); // 10 USDC liquid
 
         // Pool under-delivers by 1 stroop
         MockBlendPoolClient::new(&f.env, &pool).set_under_deliver(&true);
@@ -13779,8 +14049,8 @@ mod test {
     fn available_capital_includes_supplied_value() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(200 * USDC));
-        f.treasury.allocate_to_yield(&(100 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
 
         assert_eq!(f.treasury.available_capital(), 1000 * USDC);
         assert_eq!(f.treasury.liquid_capital(), 900 * USDC);
@@ -13790,10 +14060,11 @@ mod test {
     fn wrong_caller_cannot_allocate_or_recall() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(200 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
 
         f.env.set_auths(&[]);
         let bad = Address::generate(&f.env);
+        let op = AdminOp::AllocateToYield(100 * USDC);
         assert!(f
             .treasury
             .mock_auths(&[MockAuth {
@@ -13801,11 +14072,11 @@ mod test {
                 invoke: &MockAuthInvoke {
                     contract: &f.treasury_id,
                     sub_invokes: &[],
-                    fn_name: "allocate_to_yield",
-                    args: (100 * USDC,).into_val(&f.env),
+                    fn_name: "propose_op",
+                    args: (op.clone(),).into_val(&f.env),
                 },
             }])
-            .try_allocate_to_yield(&(100 * USDC))
+            .try_propose_op(&op)
             .is_err());
     }
 
@@ -13813,8 +14084,8 @@ mod test {
     fn pitfall_jit_withdraw_requires_nested_transfer_preauth() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(200 * USDC));
-        f.treasury.allocate_to_yield(&(100 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
         f.treasury.recall_from_yield(&(50 * USDC));
         assert_eq!(f.treasury.capital_breakdown().yield_principal, 50 * USDC);
     }
@@ -13824,11 +14095,11 @@ mod test {
         let f = fixture();
         let pool1 = f.env.register(MockBlendPool, ());
         let pool2 = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool1, &(200 * USDC));
-        f.treasury.allocate_to_yield(&(100 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool1.clone(), 200 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
 
-        let err = f.treasury.try_set_yield_venue(&pool2, &(200 * USDC));
-        assert_eq!(err, Err(Ok(Error::VenueHasPrincipal)));
+        let err = try_run_op(&f, AdminOp::SetYieldVenue(pool2.clone(), 200 * USDC));
+        assert_eq!(err, Err(Error::VenueHasPrincipal));
     }
 
     // ── #366: Blend liquidity shortfalls never block settlement ────────────
@@ -13836,6 +14107,336 @@ mod test {
     /// Queue one withdrawal ticket worth about `assets` of collateral by
     /// asking `owner` (the admin, whose shares cover the whole vault) to
     /// redeem while most idle capital sits in Blend.
+    // ----- delayed admin ops (#500) ------------------------------------------
+
+    fn propose(f: &Fixture, op: &AdminOp) -> (u64, PendingAdminOp) {
+        let nonce = f.treasury.propose_op(op);
+        (nonce, f.treasury.pending_op(&op.kind()).unwrap())
+    }
+
+    fn pnl_days(f: &Fixture) -> PnlDays {
+        f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().instance().get(&DataKey::PnlDays).unwrap()
+        })
+    }
+
+    fn data_cap(f: &Fixture) -> Option<i128> {
+        f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().persistent().get(&DataKey::DataGlobalCap)
+        })
+    }
+
+    #[test]
+    fn admin_op_executes_only_after_delay() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        let op = AdminOp::SetYieldVenue(pool.clone(), 200 * USDC);
+        let executable_at = f.env.ledger().timestamp() + f.treasury.config_delay();
+        let nonce = f.treasury.propose_op(&op);
+        assert!(has_event(
+            &f,
+            &AdminOpProposed {
+                kind: 0,
+                nonce: 1,
+                op: op.clone(),
+                executable_at,
+            }
+        ));
+        let p = f.treasury.pending_op(&0).unwrap();
+        assert_eq!(nonce, 1);
+        assert_eq!(p.op, op);
+        assert_eq!(p.executable_at, p.proposed_at + f.treasury.config_delay());
+        assert_eq!(p.expires_at, p.executable_at + OP_EXPIRY_SECS);
+        assert_eq!(f.treasury.try_execute_op(&0), Err(Ok(Error::OpNotReady)));
+        f.env.ledger().set_timestamp(p.executable_at - 1);
+        assert_eq!(f.treasury.try_execute_op(&0), Err(Ok(Error::OpNotReady)));
+        assert!(f.treasury.capital_breakdown().yield_principal == 0);
+    }
+
+    #[test]
+    fn admin_op_execute_is_permissionless() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        let op = AdminOp::SetYieldVenue(pool.clone(), 200 * USDC);
+        let (_, p) = propose(&f, &op);
+        f.env.ledger().set_timestamp(p.executable_at);
+        f.env.set_auths(&[]);
+        f.treasury.execute_op(&0);
+        assert!(f.env.auths().is_empty());
+        assert!(has_event(&f, &AdminOpExecuted { kind: 0, op }));
+        assert_eq!(f.treasury.pending_op(&0), None);
+        // The venue is live: an allocation through the queue reaches it.
+        f.env.mock_all_auths();
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
+        assert_eq!(f.treasury.capital_breakdown().yield_principal, 100 * USDC);
+    }
+
+    #[test]
+    fn admin_op_expired_is_cleared_not_applied() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        let op = AdminOp::SetYieldVenue(pool.clone(), 200 * USDC);
+        let (_, p) = propose(&f, &op);
+        f.env.ledger().set_timestamp(p.expires_at + 1);
+        f.treasury.execute_op(&0);
+        assert!(has_event(&f, &AdminOpExpired { kind: 0, op }));
+        assert_eq!(f.treasury.pending_op(&0), None);
+        // Not applied: an allocation has no venue to go to.
+        assert_eq!(
+            f.treasury.try_propose_op(&AdminOp::AllocateToYield(USDC)),
+            Err(Ok(Error::YieldDisabled))
+        );
+        // Executable on the last second of the window.
+        let (_, p) = propose(&f, &AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
+        f.env.ledger().set_timestamp(p.expires_at);
+        f.treasury.execute_op(&0);
+        assert!(f.treasury.try_propose_op(&AdminOp::AllocateToYield(USDC)).is_ok());
+    }
+
+    #[test]
+    fn admin_op_set_venue_rechecks_principal_at_execution() {
+        let f = fixture();
+        let a = f.env.register(MockBlendPool, ());
+        let b = f.env.register(MockBlendPool, ());
+        run_op(&f, AdminOp::SetYieldVenue(a.clone(), 200 * USDC));
+        // Proposed while nothing is allocated…
+        let (_, p) = propose(&f, &AdminOp::SetYieldVenue(b.clone(), 200 * USDC));
+        // …but principal reaches venue A before it matures.
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
+        f.env.ledger().set_timestamp(p.executable_at.max(f.env.ledger().timestamp()));
+        assert_eq!(
+            f.treasury.try_execute_op(&0),
+            Err(Ok(Error::VenueHasPrincipal))
+        );
+        // The failed execution reverted: the op is still pending.
+        assert!(f.treasury.pending_op(&0).is_some());
+    }
+
+    #[test]
+    fn admin_op_allocation_is_bound_to_the_proposed_venue() {
+        let f = fixture();
+        let a = f.env.register(MockBlendPool, ());
+        let b = f.env.register(MockBlendPool, ());
+        run_op(&f, AdminOp::SetYieldVenue(a.clone(), 200 * USDC));
+        let (_, p) = propose(&f, &AdminOp::AllocateToYield(100 * USDC));
+        // The venue is swapped to B before the allocation matures.
+        run_op(&f, AdminOp::SetYieldVenue(b.clone(), 200 * USDC));
+        f.env.ledger().set_timestamp(p.executable_at.max(f.env.ledger().timestamp()));
+        assert_eq!(f.treasury.try_execute_op(&1), Err(Ok(Error::VenueChanged)));
+        assert_eq!(f.treasury.capital_breakdown().yield_principal, 0);
+        // Proposing without any venue is refused up front.
+        f.treasury.cancel_op(&1);
+        assert_eq!(f.treasury.pending_op(&1), None);
+    }
+
+    #[test]
+    fn admin_op_allocation_never_moves_queue_reserved_collateral() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 2_000 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
+        let reserved = queue_ticket_worth(&f, 200 * USDC);
+        assert!(reserved > 0);
+        let idle = token::TokenClient::new(&f.env, &f.token).balance(&f.treasury_id);
+        let principal = f.treasury.capital_breakdown().yield_principal;
+        // Leave one unit less than the reservation idle.
+        let amount = (idle - reserved + 1).max(1);
+        assert_eq!(
+            try_run_op(&f, AdminOp::AllocateToYield(amount)),
+            Err(Error::CapitalReserved)
+        );
+        assert_eq!(f.treasury.capital_breakdown().yield_principal, principal);
+    }
+
+    #[test]
+    fn admin_op_reset_pnl_window_refused_while_tripped() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
+            f.env.storage().instance().set(&DataKey::DrawdownTripped, &true);
+        });
+        let before = pnl_days(&f);
+        assert_eq!(
+            try_run_op(&f, AdminOp::ResetPnlWindow),
+            Err(Error::DrawdownTripped)
+        );
+        assert_eq!(pnl_days(&f), before);
+        assert_eq!(f.treasury.window_pnl(), -(25 * USDC));
+    }
+
+    #[test]
+    fn admin_op_reset_pnl_window_applies_when_not_tripped() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
+        });
+        run_op(&f, AdminOp::ResetPnlWindow);
+        assert_eq!(f.treasury.window_pnl(), 0);
+    }
+
+    #[test]
+    fn admin_op_drawdown_shrink_keeps_newest_days() {
+        let f = fixture();
+        let start = f.env.ledger().timestamp();
+        // Seven consecutive days of losses: day k loses k USDC.
+        for k in 1..=7i128 {
+            f.env
+                .ledger()
+                .set_timestamp(start + (k as u64 - 1) * DAY_SECONDS);
+            f.env.as_contract(&f.treasury_id, || {
+                Treasury::add_daily_pnl(&f.env, -(k * USDC)).unwrap();
+            });
+        }
+        assert_eq!(f.treasury.window_pnl(), -(28 * USDC));
+        let (_, p) = propose(&f, &AdminOp::SetDrawdownConfig(500 * USDC, 3));
+        // Execute within the same day as the newest bucket.
+        assert!(p.executable_at / DAY_SECONDS == f.env.ledger().timestamp() / DAY_SECONDS
+            || f.treasury.config_delay() >= DAY_SECONDS);
+        let exec_at = p.executable_at;
+        let day_shift = exec_at / DAY_SECONDS - f.env.ledger().timestamp() / DAY_SECONDS;
+        f.env.ledger().set_timestamp(exec_at);
+        f.treasury.execute_op(&2);
+        // The newest three days survive; days that have rolled out of the
+        // window since then are gone.
+        let expected: i128 = (5..=7i128)
+            .filter(|k| (7 - k) as u64 + day_shift < 3)
+            .map(|k| -(k * USDC))
+            .sum();
+        assert_eq!(f.treasury.window_pnl(), expected);
+        let days = pnl_days(&f);
+        assert_eq!(days.amounts.len(), 3);
+        assert_eq!(f.treasury.drawdown_status().max_drawdown, 500 * USDC);
+    }
+
+    #[test]
+    fn resize_pnl_days_walks_back_from_head() {
+        let env = Env::default();
+        let mut amounts = Vec::new(&env);
+        // Ring of 7 with head at index 2: newest = 30, then 20, 10, 70, 60…
+        for v in [10i128, 20, 30, 40, 50, 60, 70] {
+            amounts.push_back(v);
+        }
+        let days = PnlDays {
+            head_day: 100,
+            amounts,
+            head_idx: 2,
+        };
+        let out = Treasury::resize_pnl_days(&env, &days, 7, 3);
+        assert_eq!(out.head_idx, 0);
+        assert_eq!(out.head_day, 100);
+        assert_eq!(out.amounts.get(0), Some(30));
+        assert_eq!(out.amounts.get(2), Some(20));
+        assert_eq!(out.amounts.get(1), Some(10));
+        let grown = Treasury::resize_pnl_days(&env, &days, 7, 9);
+        let sum: i128 = grown.amounts.iter().sum();
+        assert_eq!(sum, 280);
+        assert_eq!(grown.amounts.get(0), Some(30));
+        assert_eq!(grown.amounts.get(8), Some(20));
+    }
+
+    #[test]
+    fn admin_op_drawdown_config_keeps_an_active_trip() {
+        let f = fixture();
+        f.env.as_contract(&f.treasury_id, || {
+            Treasury::add_daily_pnl(&f.env, -(25 * USDC)).unwrap();
+            f.env.storage().instance().set(&DataKey::DrawdownTripped, &true);
+        });
+        run_op(&f, AdminOp::SetDrawdownConfig(500 * USDC, 7));
+        let status = f.treasury.drawdown_status();
+        assert!(status.tripped);
+        assert_eq!(status.window_pnl, -(25 * USDC));
+    }
+
+    #[test]
+    fn admin_op_data_cap_lowers_instantly_raises_after_delay() {
+        let f = fixture();
+        f.treasury.set_data_global_cap(&(10 * USDC));
+        assert_eq!(data_cap(&f), Some(10 * USDC));
+        f.treasury.set_data_global_cap(&(5 * USDC));
+        assert_eq!(data_cap(&f), Some(5 * USDC));
+        for loosen in [5 * USDC, 6 * USDC, 0] {
+            assert_eq!(
+                f.treasury.try_set_data_global_cap(&loosen),
+                Err(Ok(Error::PolicyLoosening))
+            );
+        }
+        assert_eq!(
+            f.treasury.try_set_data_global_cap(&-1),
+            Err(Ok(Error::InvalidConfig))
+        );
+        let (_, p) = propose(&f, &AdminOp::RaiseDataGlobalCap(20 * USDC));
+        assert_eq!(data_cap(&f), Some(5 * USDC));
+        f.env.ledger().set_timestamp(p.executable_at);
+        f.treasury.execute_op(&4);
+        assert_eq!(data_cap(&f), Some(20 * USDC));
+        // Removing the ceiling is a raise too.
+        run_op(&f, AdminOp::RaiseDataGlobalCap(0));
+        assert_eq!(data_cap(&f), None);
+    }
+
+    #[test]
+    fn admin_op_one_pending_per_kind_and_cancel() {
+        let f = fixture();
+        let op = AdminOp::SetDrawdownConfig(500 * USDC, 7);
+        let (n1, _) = propose(&f, &op);
+        assert_eq!(
+            f.treasury.try_propose_op(&AdminOp::SetDrawdownConfig(400 * USDC, 7)),
+            Err(Ok(Error::ProposalPending))
+        );
+        // Kinds are independent slots, and nonces keep counting.
+        let n2 = f.treasury.propose_op(&AdminOp::ResetPnlWindow);
+        assert_eq!(n2, n1 + 1);
+        f.treasury.cancel_op(&2);
+        assert!(has_event(&f, &AdminOpCancelled { kind: 2, op }));
+        assert_eq!(f.treasury.pending_op(&2), None);
+        assert!(f.treasury.pending_op(&3).is_some());
+        assert_eq!(f.treasury.try_cancel_op(&2), Err(Ok(Error::NoPendingOp)));
+        assert_eq!(f.treasury.try_execute_op(&2), Err(Ok(Error::NoPendingOp)));
+        let n3 = f.treasury.propose_op(&AdminOp::SetDrawdownConfig(400 * USDC, 7));
+        assert_eq!(n3, n2 + 1);
+    }
+
+    #[test]
+    fn admin_op_static_validation_at_proposal() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        for (op, err) in [
+            (AdminOp::SetYieldVenue(pool.clone(), 0), Error::InvalidAmount),
+            (AdminOp::AllocateToYield(0), Error::InvalidAmount),
+            (AdminOp::SetDrawdownConfig(0, 7), Error::InvalidDrawdownConfig),
+            (AdminOp::SetDrawdownConfig(USDC, 31), Error::InvalidDrawdownConfig),
+            (AdminOp::RaiseDataGlobalCap(-1), Error::InvalidConfig),
+        ] {
+            assert_eq!(f.treasury.try_propose_op(&op), Err(Ok(err)));
+        }
+    }
+
+    #[test]
+    fn admin_op_risk_reducing_powers_stay_instant() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(100 * USDC));
+        let t = f.env.ledger().timestamp();
+        f.treasury.recall_from_yield(&(40 * USDC));
+        f.treasury.disable_yield();
+        f.treasury.set_paused(&true);
+        assert_eq!(f.env.ledger().timestamp(), t);
+        assert!(f.treasury.capital_breakdown().yield_principal <= 60 * USDC);
+    }
+
+    #[test]
+    fn admin_op_allocation_refused_while_paused() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 200 * USDC));
+        let (_, p) = propose(&f, &AdminOp::AllocateToYield(100 * USDC));
+        f.treasury.set_paused(&true);
+        f.env.ledger().set_timestamp(p.executable_at);
+        assert!(f.treasury.try_execute_op(&1).is_err());
+        assert_eq!(f.treasury.capital_breakdown().yield_principal, 0);
+    }
+
     fn queue_ticket_worth(f: &Fixture, assets: i128) -> i128 {
         let nav = f.treasury.nav().max(1);
         let supply = f.treasury.total_shares().max(1);
@@ -13849,9 +14450,9 @@ mod test {
     fn buy_succeeds_with_partial_pool_liquidity_when_enough_for_trade() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
-        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
+        drain_idle(&f, 50 * USDC); // 10 USDC idle
 
         // The pool can only return exactly the shortfall (+ rounding).
         MockBlendPoolClient::new(&f.env, &pool).set_available(&(6 * USDC));
@@ -13867,12 +14468,12 @@ mod test {
     fn buy_with_queued_ticket_recalls_amount_plus_reserved() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC)); // 60 USDC idle
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC)); // 60 USDC idle
         let reserved = queue_ticket_worth(&f, 100 * USDC);
         assert!(reserved > 0);
         assert_eq!(f.treasury.queue_reserved(), reserved);
-        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+        drain_idle(&f, 50 * USDC); // 10 USDC idle
 
         // Enough free pool liquidity to cover trade + reservation.
         MockBlendPoolClient::new(&f.env, &pool).set_available(&(60 * USDC));
@@ -13888,11 +14489,11 @@ mod test {
     fn create_market_and_buy_use_same_spendable_check() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
         let reserved = queue_ticket_worth(&f, 100 * USDC);
         assert!(reserved > 0);
-        f.treasury.withdraw(&f.admin, &(55 * USDC)); // 5 USDC idle
+        drain_idle(&f, 55 * USDC); // 5 USDC idle
 
         MockBlendPoolClient::new(&f.env, &pool).set_available(&(60 * USDC));
         let close = f.env.ledger().timestamp() + 5_000;
@@ -13917,8 +14518,8 @@ mod test {
     fn rebalance_serves_queue_fifo_with_partial_liquidity() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
         let reserved = queue_ticket_worth(&f, 200 * USDC);
         assert!(reserved > 0);
 
@@ -13936,7 +14537,7 @@ mod test {
     fn rebalance_supplies_excess_above_high_watermark_only() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(2_000 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 2_000 * USDC));
 
         let before = f.treasury.capital_breakdown().yield_principal;
         let report = f.treasury.rebalance_yield(&8u32);
@@ -13956,9 +14557,9 @@ mod test {
     fn repeated_short_recalls_mark_venue_impaired_and_block_allocate() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
-        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
+        drain_idle(&f, 50 * USDC); // 10 USDC idle
 
         // Three buys whose recalls all come back short (1 USDC available).
         MockBlendPoolClient::new(&f.env, &pool).set_available(&(1 * USDC));
@@ -13969,8 +14570,8 @@ mod test {
         }
         assert!(f.treasury.venue_health().impaired);
         assert_eq!(
-            f.treasury.try_allocate_to_yield(&(10 * USDC)),
-            Err(Ok(Error::VenueImpaired))
+            try_run_op(&f, AdminOp::AllocateToYield(10 * USDC)),
+            Err(Error::VenueImpaired)
         );
     }
 
@@ -13978,9 +14579,9 @@ mod test {
     fn full_recall_clears_impairment() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
-        f.treasury.withdraw(&f.admin, &(50 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
+        drain_idle(&f, 50 * USDC);
 
         let client = MockBlendPoolClient::new(&f.env, &pool);
         client.set_available(&(1 * USDC));
@@ -14001,15 +14602,15 @@ mod test {
     fn disable_yield_still_allows_recall_and_rebalance() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
         let reserved = queue_ticket_worth(&f, 200 * USDC);
         assert!(reserved > 0);
 
         f.treasury.disable_yield();
         assert_eq!(
-            f.treasury.try_allocate_to_yield(&(10 * USDC)),
-            Err(Ok(Error::YieldDisabled))
+            try_run_op(&f, AdminOp::AllocateToYield(10 * USDC)),
+            Err(Error::YieldDisabled)
         );
 
         // Disabled means "stop allocating": recalls still work…
@@ -14025,9 +14626,9 @@ mod test {
     fn principal_reduced_by_actual_delta_on_partial_recall() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
-        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC idle
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
+        drain_idle(&f, 50 * USDC); // 10 USDC idle
 
         // Shortfall is 5 USDC for a 15 USDC buy; the pool can only return 6.
         MockBlendPoolClient::new(&f.env, &pool).set_available(&(6 * USDC));
@@ -14043,8 +14644,8 @@ mod test {
     fn rebalance_cool_down_blocks_same_ledger_ping_pong() {
         let f = fixture();
         let pool = f.env.register(MockBlendPool, ());
-        f.treasury.set_yield_venue(&pool, &(950 * USDC));
-        f.treasury.allocate_to_yield(&(940 * USDC));
+        run_op(&f, AdminOp::SetYieldVenue(pool.clone(), 950 * USDC));
+        run_op(&f, AdminOp::AllocateToYield(940 * USDC));
 
         let _ = f.treasury.rebalance_yield(&8u32);
         assert_eq!(

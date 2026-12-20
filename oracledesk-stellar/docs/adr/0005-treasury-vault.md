@@ -13,7 +13,8 @@ entry/exit fees remain future work.
 
 `Treasury::deposit(from, amount)` used to accept collateral from anyone and
 record nothing: no shares, no receipt, no way back out. Only the admin could
-move funds out, through `withdraw(to, amount)`. A deposit from anyone other
+move funds out, through `withdraw(to, amount)` (removed in #500, see "Delayed
+admin ops" below). A deposit from anyone other
 than the operator was a donation to the admin key, so outside funders could
 not back an agent and share in its results.
 
@@ -555,6 +556,36 @@ persistent storage, not in the shared instance entry, so an hourly
 deployments move their existing instance records with the permissionless
 `migrate_epochs(max)` until it returns 0 (`epoch_migration_status` reports the
 cursor); closed epochs archive naturally once no settlement extends their TTL.
+
+### Delayed admin ops (#500)
+
+Depositor collateral has no admin exit: `withdraw` is gone, and the powers
+that could move collateral or weaken the drawdown breaker are queued
+`AdminOp`s rather than entrypoints.
+
+| `AdminOp` (kind) | Checked again at execution |
+|---|---|
+| `SetYieldVenue(pool, max)` (0) | `max > 0`; no outstanding yield principal (`VenueHasPrincipal`). Resets venue health. |
+| `AllocateToYield(amount)` (1) | The venue still is the pool recorded at proposal (`VenueChanged`); not paused; `idle - amount >= QueueReserved` (`CapitalReserved`); venue enabled and not impaired; allocation cap; `idle - amount >= max(max_daily, min_idle)`. |
+| `SetDrawdownConfig(max, days)` (2) | `validate_drawdown_config`. The PnL ring is rebuilt for the new length keeping the newest `min(old, new)` days, walking back from `head_idx`; `DrawdownTripped` is never cleared. |
+| `ResetPnlWindow` (3) | Refused with `DrawdownTripped` while a trip is active. |
+| `RaiseDataGlobalCap(cap)` (4) | `cap >= 0`; `0` removes the ceiling. |
+
+`propose_op(op)` (admin) runs the static checks, refuses a second pending op
+of the same kind (`ProposalPending`), stores `PendingAdminOp { op,
+proposed_at, executable_at = now + config_delay(), expires_at = executable_at
++ OP_EXPIRY_SECS }` under `PendingOp(kind)` and returns a monotonic nonce
+(`OpNonce`), published in `AdminOpProposed`. `execute_op(kind)` is
+permissionless from `executable_at`; past `expires_at` it clears the op,
+publishes `AdminOpExpired` and returns `Ok(())` so the removal persists,
+without applying it. A failed execution reverts and leaves the op pending.
+`cancel_op(kind)` (admin) publishes `AdminOpCancelled`. The op slots are their
+own key space, separate from `PendingConfig`, `PendingPrice`, `PendingAgent`
+and `PendingDataBudget`.
+
+Instant, because they only reduce risk: `recall_from_yield`, `disable_yield`,
+pausing, `set_data_global_cap` (only below the current ceiling, else
+`PolicyLoosening`) and tightening through `propose_config`.
 
 ## Consequences
 

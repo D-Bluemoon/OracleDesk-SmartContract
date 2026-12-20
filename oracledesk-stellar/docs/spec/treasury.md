@@ -9,6 +9,7 @@ This document specifies the treasury contract, which manages agent risk limits a
 | `DAY_SECONDS` | 86400 | Rolling window for daily usage cap. |
 | `DAY_IN_LEDGERS` | 17280 | Approximately 24 hours / 5-second slot. |
 | `BUMP_EXPOSURE_ENTRY` | 2592000 | TTL bump for exposure ledger (30 days). |
+| `OP_EXPIRY_SECS` | 604800 | A pending admin op lapses this long after `executable_at` (#500). |
 
 ## Instance Storage
 
@@ -22,6 +23,9 @@ This document specifies the treasury contract, which manages agent risk limits a
 | `I[CurrentEpoch]` | `u64` | Epoch `close_epoch` closes next. |
 | `I[EpochMigrationCursor]` | `u64` | Next epoch id that may still live in instance storage; removed once the migration finishes. |
 | `I[EpochsMigrated]` | `bool` | Set when every `Epoch(n)` record has been moved to persistent storage. |
+| `I[PendingOp(kind)]` | `PendingAdminOp` | At most one pending delayed admin op per `AdminOp::kind` (0..=4) (#500). |
+| `I[OpNonce]` | `u64` | Last nonce handed out by `propose_op`. |
+| `I[PendingOpVenue]` | `Address` | Yield pool a pending `AllocateToYield` is bound to. |
 
 ---
 
@@ -276,18 +280,57 @@ price others transact at.
 
 ---
 
-### `withdraw`
+### `withdraw` (Removed, Issue #500)
 
-Withdraws collateral from the treasury.
+There is no admin withdraw. No entrypoint transfers collateral to an
+admin-chosen address; `set_yield_venue`, `allocate_to_yield`,
+`set_drawdown_config` and `reset_pnl_window` are removed too and replaced by
+the delayed `AdminOp`s below.
 
-**TR-WITHDRAW-AUTH-1** `auth(admin)`.
+---
 
-**TR-WITHDRAW-PRE-1** `I[TreasuryBalance] >= amount` else `InsufficientBalance(2)`.
+### `propose_op(op: AdminOp) -> u64` (New, Issue #500)
 
-**TR-WITHDRAW-POST-1** `collateral.transfer(treasury, recipient, amount)` executed.
-**TR-WITHDRAW-POST-2** `I[TreasuryBalance]` -= `amount`.
+`AdminOp` is one of `SetYieldVenue(Address, i128)` (kind 0),
+`AllocateToYield(i128)` (1), `SetDrawdownConfig(i128, u32)` (2),
+`ResetPnlWindow` (3), `RaiseDataGlobalCap(i128)` (4).
 
-**TR-WITHDRAW-EVT-1** `Withdrawn { recipient, amount }`.
+**TR-PROPOSE_OP-AUTH-1** `auth(admin)`.
+
+**TR-PROPOSE_OP-PRE-1** Static checks: venue `max > 0` and allocation `amount > 0` else `InvalidAmount`; drawdown config valid else `InvalidDrawdownConfig`; data cap `>= 0` else `InvalidConfig`.
+**TR-PROPOSE_OP-PRE-2** No op of the same kind pending else `ProposalPending`.
+**TR-PROPOSE_OP-PRE-3** `AllocateToYield`: a yield venue is configured else `YieldDisabled`; its pool is recorded in `I[PendingOpVenue]`.
+
+**TR-PROPOSE_OP-POST-1** `I[PendingOp(kind)] = { op, proposed_at: now, executable_at: now + config_delay(), expires_at: executable_at + OP_EXPIRY_SECS }`.
+**TR-PROPOSE_OP-POST-2** Returns `I[OpNonce] + 1` and stores it.
+
+**TR-PROPOSE_OP-EVT-1** `AdminOpProposed { kind (topic), nonce, op, executable_at }`.
+
+### `execute_op(kind: u32)` (New, Issue #500)
+
+**TR-EXECUTE_OP-AUTH-1** None (permissionless): the admin's authority was exercised at proposal.
+
+**TR-EXECUTE_OP-PRE-1** An op is pending for `kind` else `NoPendingOp`.
+**TR-EXECUTE_OP-PRE-2** `now >= executable_at` else `OpNotReady`.
+
+**TR-EXECUTE_OP-POST-1** If `now > expires_at`: the op is cleared, `AdminOpExpired { kind, op }` is published and the call returns `Ok(())` without applying it.
+**TR-EXECUTE_OP-POST-2** Otherwise the op is re-validated and applied (see ADR 0005, "Delayed admin ops"): `SetYieldVenue` needs zero yield principal (`VenueHasPrincipal`); `AllocateToYield` needs the recorded venue (`VenueChanged`), an unpaused treasury, and `idle - amount >= QueueReserved` (`CapitalReserved`) on top of the usual venue, cap and idle-floor checks; `ResetPnlWindow` is refused while tripped (`DrawdownTripped`); `SetDrawdownConfig` keeps the newest days and any trip; `RaiseDataGlobalCap(0)` removes the ceiling.
+**TR-EXECUTE_OP-POST-3** A failed application reverts and leaves the op pending.
+
+**TR-EXECUTE_OP-EVT-1** `AdminOpExecuted { kind (topic), op }`.
+
+### `cancel_op(kind: u32)` (New, Issue #500)
+
+**TR-CANCEL_OP-AUTH-1** `auth(admin)`.
+**TR-CANCEL_OP-PRE-1** An op is pending for `kind` else `NoPendingOp`.
+**TR-CANCEL_OP-EVT-1** `AdminOpCancelled { kind (topic), op }`.
+
+### `pending_op(kind: u32) -> Option<PendingAdminOp>` (View, New, Issue #500)
+
+### `set_data_global_cap(cap)` (Changed, Issue #500)
+
+**TR-SET_DATA_GLOBAL_CAP-AUTH-1** `auth(admin)`.
+**TR-SET_DATA_GLOBAL_CAP-PRE-1** `cap >= 0` else `InvalidConfig`; `cap > 0` and below the current ceiling (any positive cap when none is set) else `PolicyLoosening`. Raising or removing the ceiling is `AdminOp::RaiseDataGlobalCap`.
 
 ---
 
@@ -478,6 +521,9 @@ View: returns the current daily usage for an agent.
 | 106 | `EpochNotClosed` | Settle/cancel before the target epoch closed (or a priced, unpaused deposit cancel). |
 | 117 | `PendingNotSettled` | New `request_*` while an earlier pending one targets another epoch. |
 | 118 | `EpochPricingActive` | Spot `deposit`/`request_withdraw` after `enable_epoch_pricing`. |
+| 2093 | `OpNotReady` | `execute_op` before `executable_at`. |
+| 2095 | `NoPendingOp` | `execute_op`/`cancel_op` with nothing pending for that kind. |
+| 2134 | `VenueChanged` | A pending `AllocateToYield` executes against a different venue than it was proposed for. |
 
 ---
 

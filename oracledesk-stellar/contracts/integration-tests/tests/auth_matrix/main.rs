@@ -1041,13 +1041,13 @@ fn auth_treasury_admin_actions_and_role_separation() {
             address: &w.agent,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "withdraw",
-                args: (w.random.clone(), 1i128).into_val(&w.env),
+                fn_name: "propose_op",
+                args: (treasury::AdminOp::AllocateToYield(1i128),).into_val(&w.env),
                 sub_invokes: &[],
             },
         }])
-        .try_withdraw(&w.random, &1i128);
-    assert!(result.is_err(), "agent must not withdraw vault capital");
+        .try_propose_op(&treasury::AdminOp::AllocateToYield(1i128));
+    assert!(result.is_err(), "agent must not queue capital-moving admin ops");
 
     w.env.set_auths(&[]);
     let result = w
@@ -1082,28 +1082,30 @@ fn auth_treasury_admin_actions_and_role_separation() {
 }
 
 #[test]
-fn auth_treasury_admin_withdraw_and_collect_market_fees() {
+fn auth_treasury_admin_propose_op_and_collect_market_fees() {
+    // There is no admin withdraw (#500): capital-moving powers are queued.
     let w = World::new();
     w.env.set_auths(&[]);
-    let args: Vec<Val> = (w.random.clone(), 1i128).into_val(&w.env);
+    let op = treasury::AdminOp::SetDrawdownConfig(1_000i128, 7u32);
+    let args: Vec<Val> = (op.clone(),).into_val(&w.env);
     w.treasury
         .mock_auths(&[soroban_sdk::testutils::MockAuth {
             address: &w.admin,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "withdraw",
+                fn_name: "propose_op",
                 args: args.clone(),
                 sub_invokes: &[],
             },
         }])
-        .withdraw(&w.random, &1i128);
+        .propose_op(&op);
     assert_eq!(
         w.env.auths(),
         vec![invocation(
             &w.env,
             &w.admin,
             &w.treasury_id,
-            "withdraw",
+            "propose_op",
             args.clone(),
             vec![],
         )]
@@ -1467,7 +1469,7 @@ fn resolve_price(w: &World) {
 }
 
 #[test]
-fn treasury_admin_cannot_trade_and_agent_cannot_withdraw() {
+fn treasury_admin_cannot_trade_and_agent_cannot_queue_capital_ops() {
     // Covered from both directions in the two tests above; keep the named
     // acceptance check as a single, obvious regression.
     let w = World::new();
@@ -1500,19 +1502,19 @@ fn treasury_admin_cannot_trade_and_agent_cannot_withdraw() {
     assert!(admin_trade.is_err());
 
     w.env.set_auths(&[]);
-    let agent_withdraw = w
+    let agent_op = w
         .treasury
         .mock_auths(&[soroban_sdk::testutils::MockAuth {
             address: &w.agent,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "withdraw",
-                args: (w.random.clone(), 1i128).into_val(&w.env),
+                fn_name: "propose_op",
+                args: (treasury::AdminOp::AllocateToYield(1i128),).into_val(&w.env),
                 sub_invokes: &[],
             },
         }])
-        .try_withdraw(&w.random, &1i128);
-    assert!(agent_withdraw.is_err());
+        .try_propose_op(&treasury::AdminOp::AllocateToYield(1i128));
+    assert!(agent_op.is_err());
 }
 
 

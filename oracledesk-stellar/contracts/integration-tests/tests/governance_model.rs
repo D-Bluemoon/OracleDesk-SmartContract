@@ -494,3 +494,163 @@ fn model_trace_timelock_cannot_accept_its_own_admin() {
         "got {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Treasury admin-op queue (#500)
+// ---------------------------------------------------------------------------
+
+/// A "yield pool" the admin controls: it takes whatever the treasury lets it
+/// pull. If any path could point the vault at it and fund it without the
+/// delay, this is the contract an attacker would register.
+#[contract]
+pub struct SinkPool;
+
+#[soroban_sdk::contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlendRequest {
+    pub request_type: u32,
+    pub address: Address,
+    pub amount: i128,
+}
+
+#[soroban_sdk::contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlendPositions {
+    pub supply_shares: i128,
+    pub liabilities: i128,
+}
+
+#[contractimpl]
+impl SinkPool {
+    pub fn submit(
+        env: Env,
+        _from: Address,
+        spender: Address,
+        _to: Address,
+        requests: Vec<BlendRequest>,
+    ) -> BlendPositions {
+        spender.require_auth();
+        let mut total = 0i128;
+        for req in requests.iter() {
+            if req.request_type == 0 {
+                soroban_sdk::token::TokenClient::new(&env, &req.address).transfer(
+                    &spender,
+                    env.current_contract_address(),
+                    &req.amount,
+                );
+                total += req.amount;
+            }
+        }
+        BlendPositions {
+            supply_shares: total,
+            liabilities: 0,
+        }
+    }
+
+    pub fn get_positions(_env: Env, _address: Address) -> BlendPositions {
+        BlendPositions {
+            supply_shares: 0,
+            liabilities: 0,
+        }
+    }
+
+    pub fn available(_env: Env, _asset: Address) -> i128 {
+        0
+    }
+}
+
+fn propose_as_admin(
+    w: &integration_tests::world::World,
+    op: &integration_tests::treasury::AdminOp,
+) -> u64 {
+    w.env.set_auths(&[]);
+    w.treasury
+        .mock_auths(&[MockAuth {
+            address: &w.admin,
+            invoke: &MockAuthInvoke {
+                contract: &w.treasury_id,
+                fn_name: "propose_op",
+                args: (op.clone(),).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .propose_op(op)
+}
+
+/// Model: propose -> wait `config_delay` -> execute. No collateral leaves the
+/// treasury except through `AllocateToYield` into a venue that was itself
+/// proposed at least `config_delay` earlier, and nothing moves at proposal
+/// time, before the delay, or through the removed `withdraw`.
+#[test]
+fn model_trace_admin_op_queue_is_the_only_capital_exit() {
+    use integration_tests::treasury::AdminOp;
+    let w = integration_tests::world::World::new();
+    let pool = w.env.register(SinkPool, ());
+    let delay = w.treasury.config_delay();
+    let vault = |w: &integration_tests::world::World| w.token.balance(&w.treasury_id);
+    // Lift idle collateral above the `max_daily` floor so an allocation is
+    // possible at all.
+    w.mint_to(&w.treasury_id, 5_000 * integration_tests::world::USDC);
+    let start = vault(&w);
+
+    // The instant exits are gone: the functions no longer exist.
+    w.env.set_auths(&[]);
+    let direct = w.env.try_invoke_contract::<Val, soroban_sdk::Error>(
+        &w.treasury_id,
+        &Symbol::new(&w.env, "withdraw"),
+        (w.random.clone(), 1i128).into_val(&w.env),
+    );
+    assert!(direct.is_err());
+    for removed in ["set_yield_venue", "allocate_to_yield"] {
+        let r = w.env.try_invoke_contract::<Val, soroban_sdk::Error>(
+            &w.treasury_id,
+            &Symbol::new(&w.env, removed),
+            (pool.clone(), 1i128).into_val(&w.env),
+        );
+        assert!(r.is_err(), "{removed} must not be exported");
+    }
+
+    // Point the vault at the sink: queued, nothing applied yet.
+    let venue_proposed_at = w.env.ledger().timestamp();
+    propose_as_admin(&w, &AdminOp::SetYieldVenue(pool.clone(), 1_000_000_000_000));
+    // No venue yet, so an allocation cannot even be proposed.
+    w.env.set_auths(&[]);
+    assert!(w
+        .treasury
+        .mock_auths(&[MockAuth {
+            address: &w.admin,
+            invoke: &MockAuthInvoke {
+                contract: &w.treasury_id,
+                fn_name: "propose_op",
+                args: (AdminOp::AllocateToYield(1),).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_propose_op(&AdminOp::AllocateToYield(1))
+        .is_err());
+    w.env.set_auths(&[]);
+    assert!(w.treasury.try_execute_op(&0).is_err(), "before the delay");
+    assert_eq!(vault(&w), start);
+
+    // After the delay anyone can execute, with no signature at all.
+    w.env.ledger().set_timestamp(venue_proposed_at + delay);
+    w.env.set_auths(&[]);
+    w.treasury.execute_op(&0);
+    assert!(w.env.auths().is_empty());
+    assert_eq!(vault(&w), start);
+
+    // Funding the venue is a second delayed step.
+    let amount = 1_000_000;
+    let alloc_proposed_at = w.env.ledger().timestamp();
+    propose_as_admin(&w, &AdminOp::AllocateToYield(amount));
+    assert_eq!(vault(&w), start);
+    w.env.set_auths(&[]);
+    assert!(w.treasury.try_execute_op(&1).is_err(), "before the delay");
+    w.env.ledger().set_timestamp(alloc_proposed_at + delay);
+    w.env.set_auths(&[]);
+    w.treasury.execute_op(&1);
+    assert_eq!(vault(&w), start - amount);
+    assert_eq!(w.token.balance(&pool), amount);
+    // The only collateral that left went to the venue proposed >= delay ago.
+    assert!(w.env.ledger().timestamp() >= venue_proposed_at + 2 * delay);
+}
