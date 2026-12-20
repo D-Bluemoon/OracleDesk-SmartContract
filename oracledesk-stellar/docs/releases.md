@@ -51,3 +51,21 @@ cd oracledesk-stellar
 ```
 
 `verify-release.sh` fetches the on-chain executable WASM via `stellar contract fetch`, hashes it, compares against the release's `SHA256SUMS`, verifies the SLSA provenance attestation via `gh attestation verify`, prints the embedded `contractmetav0` fields, and exits non-zero on any mismatch.
+
+## Core package semver (`@oracledesk/core`)
+
+`packages/core` (`@oracledesk/core`) owns the off-chain FPMM math, trace
+canonicalization and hashing, decision hashing, and pure Merkle hashing shared
+by `agents/` and `x402/`. Its outputs are consensus-relevant: every hash,
+canonical JSON string, and quote it produces must stay byte-identical for
+existing inputs.
+
+- Any change to an output value is a **major** bump, even when function
+  signatures do not change.
+- Additive exports are a minor bump; fixes that do not change outputs are a
+  patch.
+- The golden vectors in `packages/core/vectors/` are part of the public
+  contract: a major bump must update them in the same change.
+
+`agents/core/fpmm.ts` is a generated copy of `packages/core/src/fpmm.ts`; CI
+runs `node scripts/sync-core-copies.mjs --check` to catch drift.

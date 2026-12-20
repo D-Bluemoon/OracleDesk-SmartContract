@@ -1421,6 +1421,24 @@
         ]
       }
     },
+    "epoch_migration_status": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "`(cursor, current_epoch)`: the next epoch id that may still live in instance storage (past the end once migration finished) and the epoch `close_epoch` will close next.",
+        "inputs": [],
+        "name": "epoch_migration_status",
+        "outputs": [
+          {
+            "tuple": {
+              "value_types": [
+                "u64",
+                "u64"
+              ]
+            }
+          }
+        ]
+      }
+    },
     "estimated_unlock": {
       "kind": "function_v0",
       "spec": {
@@ -1912,6 +1930,28 @@
         "name": "max_mark_age_ledgers",
         "outputs": [
           "u32"
+        ]
+      }
+    },
+    "migrate_epochs": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Moves up to `min(max, MAX_EPOCH_MIGRATE_BATCH)` epoch records from instance storage into persistent storage, oldest first. Permissionless: it only relocates records and never changes their content. Returns how many records still need moving (0 once the migration is complete).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "max",
+            "type_": "u32"
+          }
+        ],
+        "name": "migrate_epochs",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u32"
+            }
+          }
         ]
       }
     },
@@ -6195,6 +6235,82 @@
         ],
         "prefix_topics": [
           "emergency_withdrawn"
+        ]
+      }
+    },
+    "EpochClosed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: an epoch was closed and its NAV/supply snapshot written.",
+        "lib": "",
+        "name": "EpochClosed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "nav",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "supply",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "starts_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "closed_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "epoch_closed"
+        ]
+      }
+    },
+    "EpochsMigrated": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: epoch records relocated from instance to persistent storage.",
+        "lib": "",
+        "name": "EpochsMigrated",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "from",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "to",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "remaining",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "epochs_migrated"
         ]
       }
     },

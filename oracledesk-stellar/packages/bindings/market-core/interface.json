@@ -4209,6 +4209,68 @@
         ]
       }
     },
+    "DefaultBreakerSet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: default breaker for new markets changed.",
+        "lib": "",
+        "name": "DefaultBreakerSet",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "max_impact_bps",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "band_bps",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "default_breaker_set"
+        ]
+      }
+    },
+    "DefaultBreakerV2Set": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: V2 breaker defaults for new markets changed.",
+        "lib": "",
+        "name": "DefaultBreakerV2Set",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "breaker",
+            "type_": {
+              "udt": {
+                "name": "BreakerConfigV2"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "default_breaker_v2_set"
+        ]
+      }
+    },
     "DefaultFeeSet": {
       "kind": "event_v0",
       "spec": {
@@ -4238,6 +4300,100 @@
         ],
         "prefix_topics": [
           "default_fee_set"
+        ]
+      }
+    },
+    "DefaultLpExpirySet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: default LP-expiry policy for new markets changed.",
+        "lib": "",
+        "name": "DefaultLpExpirySet",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "policy",
+            "type_": {
+              "udt": {
+                "name": "LpExpiryPolicy"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "default_lp_expiry_set"
+        ]
+      }
+    },
+    "DefaultOracleBucketSet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: default oracle bucket seconds changed.",
+        "lib": "",
+        "name": "DefaultOracleBucketSet",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old_secs",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_secs",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "default_oracle_bucket_set"
+        ]
+      }
+    },
+    "DefaultRedeemHorizonSet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: default redeem horizon seconds changed.",
+        "lib": "",
+        "name": "DefaultRedeemHorizonSet",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old_secs",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_secs",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "default_redeem_horizon_set"
         ]
       }
     },
@@ -4542,6 +4698,38 @@
         ],
         "prefix_topics": [
           "market_resolved"
+        ]
+      }
+    },
+    "MarketResolverCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: pending per-market resolver migration cancelled.",
+        "lib": "",
+        "name": "MarketResolverCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "pending",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "market_resolver_cancelled"
         ]
       }
     },
@@ -4895,6 +5083,32 @@
         ]
       }
     },
+    "ResolverProposalCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: pending global resolver proposal cancelled.",
+        "lib": "",
+        "name": "ResolverProposalCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "resolver",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "resolver_proposal_cancelled"
+        ]
+      }
+    },
     "ResolverProposed": {
       "kind": "event_v0",
       "spec": {
@@ -5010,6 +5224,32 @@
         ],
         "prefix_topics": [
           "treasury_changed"
+        ]
+      }
+    },
+    "TreasuryProposalCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "V1 event: pending treasury proposal cancelled.",
+        "lib": "",
+        "name": "TreasuryProposalCancelled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "version",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "treasury",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "treasury_proposal_cancelled"
         ]
       }
     },

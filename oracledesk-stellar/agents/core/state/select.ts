@@ -28,11 +28,9 @@ export function heldMarkets(snapshot: Snapshot): ChainMarket[] {
   });
 }
 
-/** Available capital the agent can deploy. */
+/** Deployable capital from the treasury view; daily caps live in the risk snapshot. */
 export function availableCapital(snapshot: Snapshot): bigint {
-  const { availableCapital, daily, config } = snapshot.portfolio;
-  const dailyRemaining = config.maxDaily - daily.amount;
-  return availableCapital < dailyRemaining ? availableCapital : dailyRemaining;
+  return snapshot.portfolio.availableCapital;
 }
 
 /** All unique question hashes already on-chain, used to skip duplicate market proposals. */
