@@ -36,7 +36,7 @@ never marks real work as done.
 
 A create or trade that fails after its intent was recorded is left as
 *intent*: it may or may not have landed, so it is never blindly retried. The
-transaction journal (a separate issue) or an operator reconciles it. Until the
+transaction journal or an operator reconciles it. Until the
 commit/reveal flow is wired into the maker (`MakerDeps.reveal`), its markets
 stay *created*, and the trader correctly leaves them alone.
 
@@ -575,7 +575,8 @@ it simulates, detects a restore requirement and prices it before signing.
 - A failure classified `archived_entry` (an entry archived between simulation
   and apply) is retried by fresh simulation up to `RESTORE_MAX_RETRIES`; the
   retry journal id carries `:retry-N`. Ambiguous submissions stay `uncertain`
-  and are never retried as if they had not landed.
+  and are reconciled by hash at startup; unresolved entries block submission
+  until resolved unless `AGENT_JOURNAL_FORCE=1`.
 - Raw ledger reads check `liveUntilLedgerSeq` against the response's
   `latestLedger`. An archived entry is never returned as a live value: market
   reads surface a `market-archived` error, and `marketExposureState()` returns
@@ -595,9 +596,11 @@ treasury — `dispute`, `expire_dispute`, `unwind_sell` — and any submission
 queued with `priority: "protective"` (e.g. the watcher's dispute and its
 trace).
 The simulated Soroban resource fee is increased by `resourceMarginBps` before
-signing. Per-transaction and rolling daily caps are enforced; a JSON
+signing. Per-transaction and persistent UTC-day caps are enforced; a JSON
 `FEE_POLICY_FILE` can override any class, and `AGENT_FEE_PAYER_SECRET` names the
 separate key that signs fee bumps.
+Daily reservations are shared by all adapters in the process, flushed before
+broadcast, and reconciled to the actual charged fee after confirmation.
 
 Fee bumps keep the signed inner transaction and sequence number unchanged:
 only the outer fee-bump envelope changes, so a bump has a new outer hash. The

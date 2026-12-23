@@ -1,7 +1,8 @@
-import { open, readFile, mkdir, truncate } from "node:fs/promises";
+import { open, readFile, mkdir, truncate, rename } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
-export type JournalStage = "signed" | "submitting" | "submitted" | "bumped" | "confirmed" | "failed" | "uncertain" | "cancelled" | "fenced";
+export type JournalStage = "signed" | "submitting" | "submitted" | "bumped" | "confirmed" | "failed" | "uncertain" | "expired" | "cancelled" | "fenced";
 
 export interface TransactionJournalRecord {
   version: 1 | 2;
@@ -17,6 +18,8 @@ export interface TransactionJournalRecord {
   feeOffered?: string;
   feeCharged?: string;
   fence?: { name: string; epoch: string };
+  dependsOn?: string;
+  kind?: "action" | "restore";
 }
 
 export interface TransactionJournalOptions {
@@ -32,6 +35,7 @@ const stages = new Set<JournalStage>([
   "confirmed",
   "failed",
   "uncertain",
+  "expired",
   "cancelled",
   "fenced",
 ]);
@@ -79,6 +83,8 @@ function validateRecord(record: TransactionJournalRecord): void {
 export class TransactionJournal {
   private queue: Promise<void> = Promise.resolve();
   private readonly warn: (message: string) => void;
+  private latest = new Map<string, TransactionJournalRecord>();
+  private opened = false;
 
   constructor(readonly path: string, options: TransactionJournalOptions = {}) {
     this.warn = options.warn ?? ((message) => console.warn(message));
@@ -86,7 +92,10 @@ export class TransactionJournal {
 
   append(record: TransactionJournalRecord): Promise<void> {
     validateRecord(record);
-    const operation = this.queue.then(() => this.appendSerialized(record));
+    const operation = this.queue.then(async () => {
+      if (!this.opened) await this.open();
+      await this.appendSerialized(record);
+    });
     this.queue = operation.then(
       () => undefined,
       () => undefined,
@@ -96,6 +105,10 @@ export class TransactionJournal {
 
   async readAll(): Promise<TransactionJournalRecord[]> {
     await this.queue;
+    return this.readAllUnlocked(true);
+  }
+
+  private async readAllUnlocked(warnTorn = false): Promise<TransactionJournalRecord[]> {
     let content: string;
     try {
       content = await readFile(this.path, "utf8");
@@ -122,16 +135,26 @@ export class TransactionJournal {
         if (!isIncompleteTail) {
           throw new Error(`invalid transaction journal record at line ${index + 1}`, { cause: error });
         }
-        this.warn(`Ignoring torn final transaction journal record in ${this.path}`);
+        if (warnTorn) this.warn(`Ignoring torn final transaction journal record in ${this.path}`);
       }
     }
     return records;
   }
 
   async latestById(): Promise<Map<string, TransactionJournalRecord>> {
-    const latest = new Map<string, TransactionJournalRecord>();
-    for (const record of await this.readAll()) latest.set(record.id, record);
-    return latest;
+    await this.queue;
+    if (!this.opened) await this.open();
+    return new Map(this.latest);
+  }
+
+  async open(): Promise<this> {
+    if (this.opened) return this;
+    const records = await this.readAllUnlocked();
+    this.latest.clear();
+    for (const record of records) this.latest.set(record.id, record);
+    await this.truncateTornTail();
+    this.opened = true;
+    return this;
   }
 
   /**
@@ -147,46 +170,77 @@ export class TransactionJournal {
 
   private async appendSerialized(record: TransactionJournalRecord): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
-    let existing = "";
-    try {
-      existing = await readFile(this.path, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    const lastCompleteRecordEnd = existing.endsWith("\n")
-      ? existing.length - 1
-      : existing.lastIndexOf("\n");
-    if (lastCompleteRecordEnd >= 0) {
-      const completeRecords = existing.slice(0, lastCompleteRecordEnd).split("\n");
-      for (let index = 0; index < completeRecords.length; index += 1) {
-        try {
-          const value: unknown = JSON.parse(completeRecords[index]);
-          if (!isJournalRecord(value)) throw new Error("invalid record fields");
-        } catch (error) {
-          throw new Error(`invalid transaction journal record at line ${index + 1}`, { cause: error });
-        }
-      }
-    }
-    let separator = "";
-    if (existing.length > 0 && !existing.endsWith("\n")) {
-      const lastLineStart = existing.lastIndexOf("\n") + 1;
-      const tail = existing.slice(lastLineStart);
-      try {
-        const value: unknown = JSON.parse(tail);
-        if (!isJournalRecord(value)) throw new Error("invalid record fields");
-        separator = "\n";
-      } catch {
-        this.warn(`Discarding torn final transaction journal record in ${this.path}`);
-        await truncate(this.path, Buffer.byteLength(existing.slice(0, lastLineStart), "utf8"));
-      }
-    }
     const handle = await open(this.path, "a");
     try {
-      await handle.writeFile(`${separator}${JSON.stringify(record)}\n`, "utf8");
+      await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
       await handle.sync();
     } finally {
       await handle.close();
     }
+    this.latest.set(record.id, record);
+  }
+
+  private async truncateTornTail(): Promise<void> {
+    let content: string;
+    try {
+      content = await readFile(this.path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    if (content.length === 0 || content.endsWith("\n")) return;
+    const lastLineStart = content.lastIndexOf("\n") + 1;
+    const tail = content.slice(lastLineStart);
+    try {
+      const value: unknown = JSON.parse(tail);
+      if (!isJournalRecord(value)) throw new Error("invalid journal record");
+    } catch {
+      this.warn(`Discarding torn final transaction journal record in ${this.path}`);
+      await truncate(this.path, Buffer.byteLength(content.slice(0, lastLineStart), "utf8"));
+    }
+  }
+
+  async compact(opts: { keepDays: number; unresolvedIds: ReadonlySet<string> }): Promise<void> {
+    const operation = this.queue.then(async () => {
+      if (!this.opened) await this.open();
+      const records = await this.readAllUnlocked();
+      const cutoff = Date.now() - opts.keepDays * 86_400_000;
+      const latest = new Map<string, TransactionJournalRecord>();
+      for (const record of records) latest.set(record.id, record);
+      const kept: TransactionJournalRecord[] = [];
+      for (const record of latest.values()) {
+        const timestamp = Date.parse(record.timestamp);
+        const final = record.stage === "confirmed" || record.stage === "failed" ||
+          record.stage === "expired" || record.stage === "cancelled" || record.stage === "fenced";
+        const keepDependency = opts.unresolvedIds.has(record.id) ||
+          [...opts.unresolvedIds].some((id) => record.dependsOn === id);
+        if (keepDependency || (!final && opts.keepDays >= 0) || (!final && !Number.isFinite(timestamp)) ||
+          (final && (!Number.isFinite(timestamp) || timestamp >= cutoff))) {
+          kept.push(record);
+        }
+      }
+      await mkdir(dirname(this.path), { recursive: true });
+      const temp = `${this.path}.${randomBytes(6).toString("hex")}.tmp`;
+      const handle = await open(temp, "wx");
+      try {
+        await handle.writeFile(kept.map((record) => `${JSON.stringify(record)}\n`).join(""), "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(temp, this.path);
+      try {
+        const dir = await open(dirname(this.path), "r");
+        await dir.sync();
+        await dir.close();
+      } catch {
+        // Directory fsync is not available on every platform.
+      }
+      this.latest.clear();
+      for (const record of kept) this.latest.set(record.id, record);
+    });
+    this.queue = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 }
 

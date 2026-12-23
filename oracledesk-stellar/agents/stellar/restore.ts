@@ -11,6 +11,7 @@
 import { rpc, xdr } from "@stellar/stellar-sdk";
 import type { RestoreConfig } from "../core/config.js";
 import type { StateStore } from "../runtime/state.js";
+import { budgetDay } from "./fee-budget.js";
 
 export type RestorePlan =
   | { kind: "none" }
@@ -159,7 +160,7 @@ export class RestoreBudget {
   }
 
   private day(): number {
-    return Math.floor(this.nowUnix() / 86_400);
+    return budgetDay(this.nowUnix());
   }
 
   private key(task: string): string {

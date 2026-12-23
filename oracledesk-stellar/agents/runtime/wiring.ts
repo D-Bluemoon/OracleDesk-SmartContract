@@ -37,6 +37,8 @@ import { localTraceSigner, remoteTraceSigner } from "../stellar/signers/trace-si
 import type { WatcherTaskDeps } from "./tasks/watcher.js";
 import { fixtureCandidates, type TraderCandidate, type TraderDeps, type TraderRiskCheck } from "./tasks/trader.js";
 import { inventoryTask, type InventoryCandidate, type InventoryDeps } from "./tasks/inventory.js";
+import { FeeBudget } from "../stellar/fee-budget.js";
+import type { TransactionJournal } from "../stellar/journal.js";
 
 /** Placeholder signal source until a real one is wired in (see docs/wave-issues).
  * Deterministic so dry-runs are reproducible. */
@@ -61,7 +63,12 @@ export const demoSignalSource: SignalSource = {
 export function buildAdapter(
   cfg: AgentConfig,
   sendGuard?: { check?: () => void | Promise<void> },
-  opts?: { requireSubmitScope?: boolean },
+  opts?: {
+    requireSubmitScope?: boolean;
+    state?: StateStore;
+    journal?: TransactionJournal;
+    feeBudget?: FeeBudget;
+  },
 ): StellarAdapter {
   const common = {
     networkPassphrase: cfg.networkPassphrase,
@@ -70,6 +77,11 @@ export function buildAdapter(
     deployments: cfg.deployments,
     beforeSend: () => sendGuard?.check?.(),
     requireSubmitScope: opts?.requireSubmitScope,
+    feePolicy: opts?.feeBudget ? cfg.fee : undefined,
+    state: opts?.state,
+    journal: opts?.journal,
+    feeBudget: opts?.feeBudget,
+    nowUnix: () => Math.floor(Date.now() / 1000),
   };
   switch (cfg.mode) {
     case "live":

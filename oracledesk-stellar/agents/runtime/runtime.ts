@@ -80,6 +80,8 @@ export interface RuntimeOptions {
   killSwitch?: KillSwitch;
   /** #546: when configured, submit acquires a channel lease instead of using the agent account. */
   channels?: ChannelPool;
+  /** Runs once after the runtime lease is acquired and before task loops. */
+  onStart?: () => Promise<void>;
 }
 
 export class AbortedError extends Error {
@@ -361,6 +363,7 @@ export class Runtime {
       if (reason) return;
     }
     await this.o.lease.acquire();
+    if (this.o.onStart) await this.o.onStart();
     this.log.info("RUNTIME_START", { tasks: this.o.tasks.map((t) => t.name) });
     for (const task of this.o.tasks) this.loops.set(task.name, this.loop(task));
     await this.finished;
@@ -373,6 +376,7 @@ export class Runtime {
       if (reason) return;
     }
     await this.o.lease.acquire();
+    if (this.o.onStart) await this.o.onStart();
     let firstError: unknown;
     try {
       for (const task of this.o.tasks) {

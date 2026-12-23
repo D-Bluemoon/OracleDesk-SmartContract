@@ -99,6 +99,13 @@ export function isArchivalError(value: unknown): boolean {
   return kind === "archived_entry" || kind === "restore_failed";
 }
 
+export class NotSubmittedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "NotSubmittedError";
+  }
+}
+
 export class SorobanSubmissionError extends Error {
   readonly classification: SorobanErrorClassification;
   readonly transactionHash?: string;

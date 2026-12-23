@@ -51,6 +51,9 @@ import { makerTask } from "../runtime/tasks/maker.js";
 import { traderTask } from "../runtime/tasks/trader.js";
 import { inventoryTask } from "../runtime/tasks/inventory.js";
 import type { StellarAdapter } from "../stellar/adapter.js";
+import { FeeBudget } from "../stellar/fee-budget.js";
+import { TransactionJournal } from "../stellar/journal.js";
+import { reconcileJournal } from "../stellar/reconcile.js";
 import { watcherTask } from "../runtime/tasks/watcher.js";
 import { ensureTraceChainReady, TraceChainConfigError } from "../runtime/tasks/trace-chain.js";
 import { loadAgentConfig, DeploymentsSchema } from "../core/config.js";
@@ -204,6 +207,10 @@ type SendGuard = { check?: () => void | Promise<void> };
 interface RuntimeScope {
   treasury?: string;
   adapter?: StellarAdapter;
+  state?: StateStore;
+  journal?: TransactionJournal;
+  feeBudget?: FeeBudget;
+  networkPassphrase?: string;
   traceStore?: TraceStore;
   /** #487: every agent address a task signs as (lease keys). */
   agentAddresses?: Set<string>;
@@ -220,6 +227,18 @@ function defaultFactories(
   /** One store for the whole process: every published CID is one this task can re-pin. */
   const storeFor = (cfg: Awaited<ReturnType<typeof loadAgentConfig>>): TraceStore =>
     (scope.traceStore ??= sharedTraceStore(cfg, undefined));
+  const sharedResources = async (cfg: Awaited<ReturnType<typeof loadAgentConfig>>) => {
+    if (cfg.mode !== "live") return { state: undefined, journal: undefined, feeBudget: undefined };
+    scope.networkPassphrase ??= cfg.networkPassphrase;
+    scope.state ??= await createStateStore(cfg.mode, cfg.env, cfg.deployments.contracts.treasury);
+    scope.journal ??= new TransactionJournal(
+      cfg.env.AGENT_JOURNAL_PATH || join(dirname(cfg.env.AGENT_STATE_PATH || "./.agent-state/state.json"), "journal.jsonl"),
+    );
+    await scope.journal.open();
+    scope.feeBudget ??= new FeeBudget(scope.state, cfg.fee.maxDailyFees, () => Math.floor(Date.now() / 1000));
+    scope.feeBudget.prune();
+    return { state: scope.state, journal: scope.journal, feeBudget: scope.feeBudget };
+  };
   /**
    * #349: before a live task publishes, legacy mode must not face an agent
    * that already chains, and chained mode needs a signer bound on-chain.
@@ -257,8 +276,9 @@ function defaultFactories(
   return {
     maker: async (env) => {
       const cfg = await loadAgentConfig({ role: "maker", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard, scoped);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
       claimAgent(cfg, "MARKET_MAKER");
       await traceChainReady(cfg, adapter);
@@ -269,8 +289,9 @@ function defaultFactories(
     },
     trader: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard, scoped);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
       await traceChainReady(cfg, adapter);
@@ -281,8 +302,9 @@ function defaultFactories(
     },
     inventory: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard, scoped);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
       await traceChainReady(cfg, adapter);
@@ -294,9 +316,10 @@ function defaultFactories(
     // The proposal watcher (#275): a dedicated key, off unless WATCHER_ENABLED.
     watcher: async (env) => {
       const cfg = await loadAgentConfig({ role: "watcher", env, argv: [] });
+      const resources = await sharedResources(cfg);
       if (!cfg.watcher.enabled) throw new ConfigError("the watcher task needs WATCHER_ENABLED=1");
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, undefined, scoped);
+      const adapter = buildAdapter(cfg, undefined, { ...scoped, ...resources });
       claimAgent(cfg, "ALL", false);
       await traceChainReady(cfg, adapter);
       return lane(await watcherTask(watcherDeps(cfg, adapter, storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 }), cfg.agentAddress);
@@ -316,9 +339,10 @@ function defaultFactories(
     // Cross-market arbitrage (#108/#368): registered, off unless ARB_ENABLED=1.
     arbitrage: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       if (!cfg.arb.enabled) throw new ConfigError("the arbitrage task needs ARB_ENABLED=1");
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard, scoped);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       claimAgent(cfg, "TRADER");
       return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
         intervalMs: intEnv(env, "ARB_INTERVAL_MS", 60_000),
@@ -326,8 +350,9 @@ function defaultFactories(
     },
     guard: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard, scoped);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
       return lane(guardTask({ adapter }, { intervalMs: intEnv(env, "GUARD_INTERVAL_MS", 30_000) }), cfg.agentAddress);
@@ -399,7 +424,7 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
       }),
     );
     const scope = o.taskFactories ? "agentd" : real.treasury ?? "agentd";
-    const state = o.state ?? await createStateStore(mode, env, scope);
+    const state = o.state ?? real.state ?? await createStateStore(mode, env, scope);
     // #487: the Backend agent_controls pause channel, scoped to the tasks this
     // runtime actually runs. Absent AGENT_CONTROLS_PG_URL there is none.
     const controlScopes = [...(real.controlScopes ?? new Set<AgentControlScope>())];
@@ -452,6 +477,40 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
       killSwitch,
       log,
       ...runtimeOptions(env),
+      onStart: async () => {
+        if (!real.journal || !real.adapter || !real.networkPassphrase) return;
+        const report = await reconcileJournal(real.journal, real.adapter.rpcServer(), {
+          networkPassphrase: real.networkPassphrase,
+          nowUnix: () => Math.floor(Date.now() / 1000),
+        });
+        for (const outcome of report) {
+          log.info("JOURNAL_RECONCILED", {
+            id: outcome.id,
+            result: outcome.result,
+            ...(outcome.hash ? { hash: outcome.hash } : {}),
+            ...(outcome.feeCharged !== undefined ? { feeCharged: outcome.feeCharged } : {}),
+          });
+          if (outcome.result === "confirmed" || outcome.result === "failed") {
+            if (outcome.feeCharged !== undefined) real.feeBudget?.settle(outcome.id, outcome.feeCharged);
+            else real.feeBudget?.release(outcome.id);
+          } else if (outcome.result === "expired") {
+            real.feeBudget?.release(outcome.id);
+          }
+        }
+        const unresolved = report.filter((item) => item.result === "unresolved");
+        for (const outcome of unresolved) log.error("JOURNAL_UNRESOLVED", {
+          id: outcome.id,
+          result: outcome.result,
+          ...(outcome.hash ? { hash: outcome.hash } : {}),
+        });
+        await real.journal.compact({
+          keepDays: intEnv(env, "AGENT_JOURNAL_RETENTION_DAYS", 7, 0),
+          unresolvedIds: new Set(unresolved.map((item) => item.id)),
+        });
+        if (unresolved.length > 0 && env.AGENT_JOURNAL_FORCE !== "1" && env.AGENT_JOURNAL_FORCE !== "true") {
+          throw new Error(`unresolved journal entries: ${unresolved.map((item) => item.id).join(", ")}`);
+        }
+      },
     });
     log.info("AGENT_OWNERSHIP", {
       mode: env.AGENT_OWNERSHIP ?? "exclusive",

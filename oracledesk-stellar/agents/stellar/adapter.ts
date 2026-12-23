@@ -35,7 +35,8 @@ import {
   type FeeStatsResponse,
 } from "./fees.js";
 import { feeChargedOf, submitSorobanTransaction, type ReplacementPolicy } from "./submit.js";
-import { isArchivalError } from "./errors.js";
+import { isArchivalError, NotSubmittedError, SorobanPendingError, SorobanSubmissionError } from "./errors.js";
+export { NotSubmittedError } from "./errors.js";
 import {
   RestoreBudget,
   restoreKeysOf,
@@ -48,6 +49,7 @@ import type { StateStore } from "../runtime/state.js";
 import type { StellarSigner } from "./signers/types.js";
 import type { FencedLease } from "../runtime/lease.js";
 import { assertInSubmit, currentSubmitScope, OutsideSubmitError } from "../runtime/submit-context.js";
+import { FeeBudget } from "./fee-budget.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // HERE is agents/stellar/ — the repo root is two levels up.
@@ -137,6 +139,7 @@ interface CommonAdapterOptions {
   task?: string;
   onFeeCharged?: (report: FeeReport) => void;
   nowUnix?: () => number;
+  feeBudget?: FeeBudget;
   /** Persists the per-task restore spend (#323). */
   state?: StateStore;
   /** Overrides for the archival restore caps. */
@@ -298,12 +301,6 @@ export interface MarketRead {
  * on-chain effect. Anything else thrown by a live call may or may not have
  * landed.
  */
-export class NotSubmittedError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = "NotSubmittedError";
-  }
-}
 
 /**
  * Thin, mode-aware wrapper. Each method builds the same call regardless of
@@ -315,7 +312,6 @@ export class StellarAdapter {
   private readonly publicKey?: string;
   private readonly agentKeypair?: Keypair;
   private readonly feePayerKeypair?: Keypair;
-  private readonly feeSpent = new Map<string, bigint>();
   private feeStatsCache?: { ledger: number; stats: FeeStatsResponse };
   private readonly restoreBudget: RestoreBudget;
   /** Last non-restore resource fee per contract method, for inline rent estimates. */
@@ -359,6 +355,7 @@ export class StellarAdapter {
         }
         if (opts.feePolicy) {
           if (!opts.journal) throw new Error("feePolicy requires a transaction journal in live mode");
+          if (!opts.feeBudget) throw new Error("feePolicy requires a shared FeeBudget in live mode");
           for (const rule of Object.values(opts.feePolicy.policies)) {
             if (rule.bumpMultiplier < 10) throw new Error("fee bump multiplier must be at least 10");
           }
@@ -437,22 +434,6 @@ export class StellarAdapter {
       options.timeoutInSeconds = Math.max(1, Number(deadlineUnix - BigInt(this.nowUnix())));
     }
     return options;
-  }
-
-  private checkFeeCap(actionClass: ActionClass, fee: bigint, rule: FeeRule): void {
-    if (!this.opts.feePolicy) return;
-    if (fee > rule.maxTotalFee) throw new NotSubmittedError("fee cap");
-    const day = Math.floor(this.nowUnix() / 86_400);
-    const used = this.feeSpent.get(`${day}:${actionClass}`) ?? 0n;
-    if (used + rule.maxTotalFee > this.opts.feePolicy.maxDailyFees[actionClass]) {
-      throw new NotSubmittedError("fee cap");
-    }
-  }
-
-  private reserveDailyFee(actionClass: ActionClass, rule: FeeRule): void {
-    const day = Math.floor(this.nowUnix() / 86_400);
-    const key = `${day}:${actionClass}`;
-    this.feeSpent.set(key, (this.feeSpent.get(key) ?? 0n) + rule.maxTotalFee);
   }
 
   private replacementFor(
@@ -641,34 +622,53 @@ export class StellarAdapter {
     const rule = this.opts.feePolicy?.policies[actionClass];
     const built = assembled.built ?? assembled.signed;
     if (rule && built && this.agentKeypair && this.opts.journal) {
-      this.checkFeeCap(actionClass, BigInt(built.fee), rule);
+      if (BigInt(built.fee) > rule.maxTotalFee) throw new NotSubmittedError("fee cap");
       const prepared = applyResourceMargin(built, rule.resourceMarginBps);
       if (prepared.signatures.length === 0) prepared.sign(this.agentKeypair);
-      this.checkFeeCap(actionClass, BigInt(prepared.fee), rule);
-      this.reserveDailyFee(actionClass, rule);
+      if (BigInt(prepared.fee) > rule.maxTotalFee) throw new NotSubmittedError("fee cap");
+      const feeBudget = this.opts.feeBudget;
+      if (!feeBudget) throw new Error("feePolicy requires a shared FeeBudget in live mode");
+      await feeBudget.reserve(actionClass, decisionId, rule.maxTotalFee);
 
       const stats = await this.feeStats();
       const counter = { count: 0 };
-      const result = await submitSorobanTransaction({
-        id: decisionId,
-        transaction: prepared,
-        server: this.rpcServer(),
-        journal: this.opts.journal,
-        maxAttempts: 4 + rule.maxBumps,
-        maxPollsPerAttempt: Math.max(5, 2 * rule.maxBumps + 3),
-        retryDelayMs: 250,
-        beforeSend: (hash, attempt) => this.fenceGuard(hash, attempt),
-        replacement: this.replacementFor(
-          prepared,
-          rule,
-          stats,
-          opts.deadlineUnix === undefined ? undefined : Number(opts.deadlineUnix),
-          counter,
-        ),
-        nowUnix: this.opts.nowUnix,
-        kind: "action",
-        ...(attempt > 0 && { dependsOn: `${decisionId.replace(/:retry-\d+$/, "")}` }),
-      });
+      let result: Awaited<ReturnType<typeof submitSorobanTransaction>>;
+      try {
+        result = await submitSorobanTransaction({
+          id: decisionId,
+          transaction: prepared,
+          server: this.rpcServer(),
+          journal: this.opts.journal,
+          maxAttempts: 4 + rule.maxBumps,
+          maxPollsPerAttempt: Math.max(5, 2 * rule.maxBumps + 3),
+          retryDelayMs: 250,
+          beforeSend: (hash, attempt) => this.fenceGuard(hash, attempt),
+          replacement: this.replacementFor(
+            prepared,
+            rule,
+            stats,
+            opts.deadlineUnix === undefined ? undefined : Number(opts.deadlineUnix),
+            counter,
+          ),
+          nowUnix: this.opts.nowUnix,
+          kind: "action",
+          ...(attempt > 0 && { dependsOn: `${decisionId.replace(/:retry-\d+$/, "")}` }),
+        });
+        const charged = feeChargedOf(result);
+        feeBudget.settle(decisionId, charged === undefined ? BigInt(prepared.fee) : BigInt(charged));
+      } catch (err) {
+        if (err instanceof SorobanPendingError) {
+          feeBudget.markUncertain(decisionId);
+        } else if (err instanceof SorobanSubmissionError && err.transactionHash) {
+          const latest = (await this.opts.journal.latestById()).get(decisionId);
+          const charged = latest?.feeCharged;
+          if (charged !== undefined) feeBudget.settle(decisionId, BigInt(charged));
+          else feeBudget.release(decisionId);
+        } else {
+          feeBudget.release(decisionId);
+        }
+        throw err;
+      }
       const fee: FeeReport = {
         task: this.taskName,
         decisionId,
@@ -736,17 +736,40 @@ export class StellarAdapter {
       if (!signer) throw new NotSubmittedError("a restore preamble needs a local key or a transaction signer");
       tx = await signer(tx);
     }
-    await submitSorobanTransaction({
-      id: `${actionId}:restore`,
-      transaction: tx,
-      server: this.rpcServer(),
-      journal,
-      maxAttempts: 3,
-      maxPollsPerAttempt: 5,
-      beforeSend: this.opts.beforeSend,
-      nowUnix: this.opts.nowUnix,
-      kind: "restore",
-    });
+    const restoreId = `${actionId}:restore`;
+    const feeBudget = this.opts.feeBudget;
+    if (rule && feeBudget) {
+      if (BigInt(tx.fee) > rule.maxTotalFee) throw new NotSubmittedError("fee cap");
+      await feeBudget.reserve("maintenance", restoreId, rule.maxTotalFee);
+    }
+    try {
+      const result = await submitSorobanTransaction({
+        id: restoreId,
+        transaction: tx,
+        server: this.rpcServer(),
+        journal,
+        maxAttempts: 3,
+        maxPollsPerAttempt: 5,
+        beforeSend: this.opts.beforeSend,
+        nowUnix: this.opts.nowUnix,
+        kind: "restore",
+        dependsOn: actionId,
+      });
+      if (feeBudget) {
+        const charged = feeChargedOf(result);
+        feeBudget.settle(restoreId, charged === undefined ? BigInt(tx.fee) : BigInt(charged));
+      }
+    } catch (err) {
+      if (feeBudget) {
+        if (err instanceof SorobanPendingError) feeBudget.markUncertain(restoreId);
+        else if (err instanceof SorobanSubmissionError && err.transactionHash) {
+          const latest = (await journal.latestById()).get(restoreId);
+          if (latest?.feeCharged !== undefined) feeBudget.settle(restoreId, BigInt(latest.feeCharged));
+          else feeBudget.release(restoreId);
+        } else feeBudget.release(restoreId);
+      }
+      throw err;
+    }
   }
 
   /** Simulates a call (never signs) and returns its restore plan (#323). */
